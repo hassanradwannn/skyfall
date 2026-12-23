@@ -23,6 +23,18 @@ from .types import Frame
 
 
 def _grab_pil_sync() -> Image.Image | None:
+    # Fast native cross-platform capture via `mss` (~12ms on Windows, Linux X11, macOS, zero external binaries)
+    try:
+        import mss  # type: ignore[import-not-found]
+
+        sct_cls = getattr(mss, "MSS", mss.mss)
+        with sct_cls() as sct:
+            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            raw = sct.grab(mon)
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    except Exception:
+        pass
+
     if os.name == "nt" or os.uname().sysname == "Darwin":  # type: ignore[attr-defined]
         try:
             from PIL import ImageGrab
@@ -31,13 +43,14 @@ def _grab_pil_sync() -> Image.Image | None:
         except Exception:
             return None
 
-    # Linux Wayland / X11 fallback tools
+    # Linux Wayland / fallback CLI tools
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
         path = tmp.name
     try:
         for cmd in (
             (["grim", path] if shutil.which("grim") and os.environ.get("WAYLAND_DISPLAY") else None),
             (["scrot", "-o", path] if shutil.which("scrot") and os.environ.get("DISPLAY") else None),
+            (["gnome-screenshot", "-f", path] if shutil.which("gnome-screenshot") and os.environ.get("DISPLAY") else None),
             (["import", "-window", "root", path] if shutil.which("import") and os.environ.get("DISPLAY") else None),
         ):
             if cmd is None:
@@ -54,6 +67,15 @@ def _grab_pil_sync() -> Image.Image | None:
             os.unlink(path)
         except OSError:
             pass
+
+
+def capture_frame_now(max_edge: int = 1280) -> Frame | None:
+    """Synchronous one-shot screen capture (used if the ring buffer is still empty)."""
+    img = _grab_pil_sync()
+    if img is None:
+        return None
+    jpeg, w, h = encode_jpeg(img, max_edge, 75)
+    return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0)
 
 
 class BackgroundCapturer:

@@ -241,6 +241,8 @@ export const BarApp: React.FC = () => {
   const sendCommand = async (textOverride?: string) => {
     const text = (textOverride ?? input).trim();
     if (!text) return;
+    if (listeningRef.current) stopVoice();
+    setHeardText("");
     if (!textOverride) setInput("");
     await invoke("send_brain_event", {
       eventType: "input.text",
@@ -392,7 +394,6 @@ export const BarApp: React.FC = () => {
     return "";
   })();
   const isWorking = cursorState === "working" || cursorState === "thinking";
-  const showHeardBar = listening || Boolean(voiceStatus) || Boolean(heardText);
 
   return (
     <div
@@ -405,45 +406,39 @@ export const BarApp: React.FC = () => {
         <SkyfallLogo size={20} />
       </div>
 
-      {showHeardBar ? (
-        <div
-          className="sf-bar-heard"
-          onClick={() => {
-            if (!listening) {
-              setHeardText("");
-              inputRef.current?.focus();
-            }
-          }}
-        >
-          {listening && (
-            <span className="sf-voice-bars" aria-hidden="true">
-              <span style={{ transform: `scaleY(${0.35 + micLevel * 0.9})` }} />
-              <span style={{ transform: `scaleY(${0.55 + micLevel * 1.1})` }} />
-              <span style={{ transform: `scaleY(${0.35 + micLevel * 0.8})` }} />
-            </span>
-          )}
-          <span className={`sf-bar-heard-text ${heardText ? "has-text" : ""}`}>
-            {heardText ? `“${heardText}”` : voiceStatus || "Listening… speak now"}
-          </span>
-        </div>
-      ) : (
-        <form
-          className="sf-bar-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            sendCommand();
-          }}
-        >
-          <input
-            ref={inputRef}
-            className="sf-bar-input"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="Ask Skyfall…"
-            autoFocus
-          />
-        </form>
+      {listening && (
+        <span className="sf-voice-bars" aria-hidden="true">
+          <span style={{ transform: `scaleY(${0.35 + micLevel * 0.9})` }} />
+          <span style={{ transform: `scaleY(${0.55 + micLevel * 1.1})` }} />
+          <span style={{ transform: `scaleY(${0.35 + micLevel * 0.8})` }} />
+        </span>
       )}
+
+      <form
+        className="sf-bar-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          sendCommand();
+        }}
+      >
+        <input
+          ref={inputRef}
+          className="sf-bar-input"
+          value={input}
+          onChange={(e) => {
+            setInput(e.target.value);
+            if (heardText) setHeardText("");
+          }}
+          placeholder={
+            heardText
+              ? `“${heardText}”`
+              : listening
+                ? voiceStatus || "Listening… or type here"
+                : "Ask Skyfall…"
+          }
+          autoFocus
+        />
+      </form>
 
       {isWorking ? (
         <span className="sf-bar-pill sf-bar-pill-working" data-tauri-drag-region>

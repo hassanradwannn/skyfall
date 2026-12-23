@@ -14,6 +14,7 @@ import uuid
 from typing import Any, Awaitable, Callable
 
 from .audio.tts import SpeechSynthesizer
+from .capture import capture_frame_now
 from .capture_gate import FrameRingBuffer
 from .clock import ActionClock
 from .commands import Command, StreamLineParser
@@ -54,6 +55,8 @@ You control the computer by emitting ONE command per line using this exact gramm
 
 Rules:
 - Always start with a short, calm `say "..."` line so the user sees your live typed response bubble right next to your cursor immediately.
+- To open, focus, restore, or pull ANY running/minimized/Stage-Manager app (like Discord, Chrome, Brave, Terminal, Files) onto the desktop, ALWAYS use `open "AppName"` first — Skyfall will activate its existing window directly!
+- All `X Y` pixel coordinates MUST be in full screen coordinates (0..{screen_w}, 0..{screen_h}).
 - Prefer accessibility element indices `#N` (e.g. `press #4`, `type #2 "hello"`) when an element matches, because they run cleanly in Background Mode without stealing mouse focus.
 - Use `{primary}` as the primary modifier key on {platform}.
 - In Guide mode, NEVER emit click/type/press/open; only use `say`, `move`, `point`, `circle`, `arrow`, `highlight`, and `done`.
@@ -213,26 +216,46 @@ class SkyfallLoop:
             await self.emit("telemetry.clock", clock.to_payload())
             return
 
-        # Tier 1/2: Read hot cached AX elements immediately (0 ms wait!) and refresh asynchronously
+        # Tier 1/2: Read hot cached AX elements + open windows immediately (fast!)
         await self.emit("cursor.state", {"state": CursorState.THINKING.value, "label": "Thinking"})
         t_obs = time.monotonic()
+        windows = await self.driver.refresh_windows() if self.driver.connected else []
         elements = list(self.driver.elements.values())
         if not elements and self.driver.connected:
             asyncio.create_task(self.driver.refresh_elements())
         latest_frame = self.frames.latest
+        if latest_frame is None:
+            latest_frame = await asyncio.to_thread(capture_frame_now, 1280)
+            if latest_frame is not None:
+                self.frames.push(latest_frame)
         clock.observe_ms = round((time.monotonic() - t_obs) * 1000.0, 2)
 
         primary = "cmd" if self.config.platform == "macos" else "ctrl"
-        sys_prompt = SYSTEM_PROMPT_TEMPLATE.format(platform=self.config.platform, primary=primary)
+        sys_prompt = SYSTEM_PROMPT_TEMPLATE.format(
+            platform=self.config.platform,
+            primary=primary,
+            screen_w=self.driver.screen_width,
+            screen_h=self.driver.screen_height,
+        )
         if self.mode == ExecutionMode.GUIDE:
             sys_prompt += "\nCURRENT MODE: GUIDE (read-only! Do NOT click or type; only draw and explain).\n"
 
+        win_lines = "\n".join(
+            f"- {w.get('app_name', '?')}: \"{w.get('title', '')}\" @ ({w.get('x', 0)}, {w.get('y', 0)}, {w.get('width', 0)}x{w.get('height', 0)})"
+            for w in windows[:18]
+        )
         el_lines = "\n".join(
             f"#{e.index} [{e.role}] \"{e.label}\" @ ({e.x}, {e.y})"
             for e in elements[:40]
             if not e.is_password
         )
-        user_msg = f"User request: {text}\nMode: {self.mode.value}\n"
+        user_msg = (
+            f"User request: {text}\n"
+            f"Mode: {self.mode.value}\n"
+            f"Screen size: {self.driver.screen_width}x{self.driver.screen_height}\n"
+        )
+        if win_lines:
+            user_msg += f"Open application windows:\n{win_lines}\n"
         if el_lines:
             user_msg += f"Visible accessibility elements:\n{el_lines}\n"
 

@@ -17,11 +17,24 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from ..commands import Command
 from ..types import ActionResult, ElementInfo
+
+_SHELL_APP_NAMES = {
+    "gjs",
+    "gnome-shell",
+    "skyfall",
+    "skyfall-desktop",
+    "explorer",
+    "program manager",
+    "dock",
+    "window server",
+}
 
 
 def find_cua_driver(explicit: str = "") -> str | None:
@@ -76,6 +89,9 @@ class CuaDriverBridge:
         self._reader: asyncio.Task[None] | None = None
         self.connected = False
         self.elements: dict[int, ElementInfo] = {}
+        self.windows: list[dict[str, Any]] = []
+        self.screen_width: int = 1920
+        self.screen_height: int = 1080
         self.active_pid: int | None = None
         self.active_window_id: int | None = None
 
@@ -117,6 +133,14 @@ class CuaDriverBridge:
             except Exception:
                 pass
             self.connected = True
+            # Read screen bounds & initial window list asynchronously
+            try:
+                sc = (await self.call_tool("get_screen_size", {"session": self.session_label}, timeout=3.0)).get("structuredContent") or {}
+                if sc.get("width") and sc.get("height"):
+                    self.screen_width = int(sc["width"])
+                    self.screen_height = int(sc["height"])
+            except Exception:
+                pass
             return True
         except Exception:
             await self.close()
@@ -164,19 +188,125 @@ class CuaDriverBridge:
             return {"isError": True, "structuredContent": {"code": "driver_disconnected"}}
         return await self._rpc("tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
 
+    def _is_real_window(self, w: dict[str, Any]) -> bool:
+        app = str(w.get("app_name") or "").strip().lower()
+        title = str(w.get("title") or "").strip().lower()
+        if app in _SHELL_APP_NAMES or title.startswith("@!0,0"):
+            return False
+        if "skyfall" in app or title in ("skyfall", "skyfall overlay"):
+            return False
+        return True
+
+    async def refresh_windows(self) -> list[dict[str, Any]]:
+        """Refresh the list of open application windows (excluding desktop shell & Skyfall)."""
+        if not self.connected:
+            return self.windows
+        try:
+            wins = await self.call_tool("list_windows", {"session": self.session_label}, timeout=2.5)
+            sc = wins.get("structuredContent") or {}
+            raw_list = sc.get("windows") or []
+            filtered = [w for w in raw_list if isinstance(w, dict) and self._is_real_window(w)]
+            self.windows = filtered
+            if filtered and (
+                self.active_pid is None
+                or not any(w.get("window_id") == self.active_window_id for w in filtered)
+            ):
+                self.active_pid = filtered[0].get("pid")
+                self.active_window_id = filtered[0].get("window_id")
+        except Exception:
+            pass
+        return self.windows
+
+    def _window_at(self, x: int, y: int) -> dict[str, Any] | None:
+        """Return the topmost real window whose bounding box contains screen point (x, y)."""
+        for w in self.windows:
+            if not w.get("is_on_screen", True):
+                continue
+            b = w.get("bounds") or w
+            wx = int(b.get("x") or 0)
+            wy = int(b.get("y") or 0)
+            ww = int(b.get("width") or 0)
+            wh = int(b.get("height") or 0)
+            if ww > 10 and wh > 10 and wx <= x <= wx + ww and wy <= y <= wy + wh:
+                return w
+        return None
+
+    async def _activate_existing_window(self, target: str) -> ActionResult | None:
+        """If an app matching `target` is already open (e.g. minimized or in GNOME Stage Manager),
+        activate and bring it straight onto the desktop."""
+        needle = target.strip().lower()
+        if not needle:
+            return None
+        wins = await self.refresh_windows()
+        matched: dict[str, Any] | None = None
+        for w in wins:
+            app = str(w.get("app_name") or "").lower()
+            title = str(w.get("title") or "").lower()
+            if needle == app or needle in app or needle in title:
+                matched = w
+                break
+        if matched is None:
+            return None
+
+        pid = matched.get("pid")
+        wid = matched.get("window_id")
+        self.active_pid = int(pid) if pid is not None else self.active_pid
+        self.active_window_id = int(wid) if wid is not None else self.active_window_id
+
+        if sys.platform.startswith("linux") and wid is not None:
+            hex_wid = hex(int(wid))
+            activated = False
+            if shutil.which("wmctrl"):
+                r = await asyncio.to_thread(
+                    subprocess.run,
+                    ["wmctrl", "-i", "-a", hex_wid],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+                activated = r.returncode == 0
+            if shutil.which("xdotool"):
+                await asyncio.to_thread(
+                    subprocess.run,
+                    ["xdotool", "windowmap", str(int(wid)), "windowactivate", "--sync", str(int(wid))],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                )
+                activated = True
+            if activated:
+                return ActionResult(
+                    ok=True,
+                    route="window_activate",
+                    effect="confirmed",
+                    message=f"Activated {matched.get('title') or matched.get('app_name')}",
+                )
+        elif sys.platform == "win32" and pid is not None:
+            args: dict[str, Any] = {"pid": int(pid), "session": self.session_label}
+            if wid is not None:
+                args["window_id"] = int(wid)
+            res = await self.call_tool("bring_to_front", args, timeout=5.0)
+            if not res.get("isError"):
+                return ActionResult(ok=True, route="bring_to_front", effect="confirmed")
+        elif sys.platform == "darwin":
+            app_name = str(matched.get("app_name") or target)
+            await asyncio.to_thread(
+                subprocess.run,
+                ["open", "-a", app_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+            )
+            return ActionResult(ok=True, route="open_activate", effect="confirmed")
+        return None
+
     async def refresh_elements(self, query: str | None = None) -> list[ElementInfo]:
         """Read bounded accessibility elements from the active window via cua-driver."""
         if not self.connected:
             return list(self.elements.values())
         try:
             if self.active_pid is None or self.active_window_id is None:
-                wins = await self.call_tool("list_windows", {"session": self.session_label}, timeout=2.5)
-                sc = wins.get("structuredContent") or {}
-                wlist = sc.get("windows") or []
-                if wlist:
-                    first = wlist[0]
-                    self.active_pid = first.get("pid")
-                    self.active_window_id = first.get("window_id")
+                await self.refresh_windows()
             if self.active_pid is None or self.active_window_id is None:
                 return []
 
@@ -241,6 +371,10 @@ class CuaDriverBridge:
 
         if cmd.op == "open":
             target = str(cmd.args.get("target") or "")
+            if not target.startswith(("http://", "https://", "mailto:")):
+                activated = await self._activate_existing_window(target)
+                if activated is not None and activated.ok:
+                    return activated
             tool_name = "launch_app"
             if target.startswith(("http://", "https://", "mailto:")):
                 args["urls"] = [target]
@@ -271,29 +405,45 @@ class CuaDriverBridge:
             })
         elif cmd.op in ("click", "double"):
             tool_name = "double_click" if cmd.op == "double" else "click"
-            args.update({
-                "x": cmd.args["x"],
-                "y": cmd.args["y"],
-                "delivery_mode": delivery_mode,
-            })
-            if self.active_pid and self.active_window_id and delivery_mode == "background":
-                args["pid"] = self.active_pid
-                args["window_id"] = self.active_window_id
+            sx = int(cmd.args["x"])
+            sy = int(cmd.args["y"])
+            hit_win = self._window_at(sx, sy) if delivery_mode == "background" else None
+            if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
+                b = hit_win.get("bounds") or hit_win
+                args.update({
+                    "pid": int(hit_win["pid"]),
+                    "window_id": int(hit_win["window_id"]),
+                    "x": max(0, sx - int(b.get("x") or 0)),
+                    "y": max(0, sy - int(b.get("y") or 0)),
+                    "delivery_mode": delivery_mode,
+                })
             else:
-                args["target"] = {"kind": "desktop", "display_id": "primary"}
+                args.update({
+                    "x": sx,
+                    "y": sy,
+                    "scope": "desktop",
+                    "target": {"kind": "desktop", "display_id": "primary"},
+                    "delivery_mode": delivery_mode,
+                })
         elif cmd.op == "scroll":
             tool_name = "scroll"
+            sx = max(0, int(cmd.args["x"]))
+            sy = max(0, int(cmd.args["y"]))
+            hit_win = self._window_at(sx, sy) if delivery_mode == "background" else None
             args.update({
-                "x": max(0, int(cmd.args["x"])),
-                "y": max(0, int(cmd.args["y"])),
                 "delta_x": int(cmd.args["dx"]),
                 "delta_y": int(cmd.args["dy"]),
                 "delivery_mode": delivery_mode,
             })
-            if self.active_pid and self.active_window_id and delivery_mode == "background":
-                args["pid"] = self.active_pid
-                args["window_id"] = self.active_window_id
+            if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
+                b = hit_win.get("bounds") or hit_win
+                args["pid"] = int(hit_win["pid"])
+                args["window_id"] = int(hit_win["window_id"])
+                args["x"] = max(0, sx - int(b.get("x") or 0))
+                args["y"] = max(0, sy - int(b.get("y") or 0))
             else:
+                args["x"] = sx
+                args["y"] = sy
                 args["target"] = {"kind": "desktop", "display_id": "primary"}
         elif cmd.op == "type":
             tool_name = "type_text"
