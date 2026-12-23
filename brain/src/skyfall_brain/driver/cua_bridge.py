@@ -142,14 +142,27 @@ class CuaDriverBridge:
                 )
             except Exception:
                 pass
+            # Disable cua-driver's own cursor overlay across our session, "default", and any
+            # leftover sessions so ONLY Skyfall's black stalkless cursor is ever visible!
+            sessions_to_hide = {self.session_label, "default"}
             try:
-                await self.call_tool(
-                    "set_agent_cursor_enabled",
-                    {"enabled": False, "session": self.session_label},
-                    timeout=5.0,
-                )
+                ls = await self.call_tool("list_sessions", {}, timeout=3.0)
+                for s in (ls.get("structuredContent") or {}).get("sessions") or []:
+                    if isinstance(s, dict) and s.get("session"):
+                        sessions_to_hide.add(str(s["session"]))
+                    elif isinstance(s, str):
+                        sessions_to_hide.add(s)
             except Exception:
                 pass
+            for sname in sessions_to_hide:
+                try:
+                    await self.call_tool(
+                        "set_agent_cursor_enabled",
+                        {"enabled": False, "session": sname},
+                        timeout=3.0,
+                    )
+                except Exception:
+                    pass
             # Read screen bounds & initial window list asynchronously
             try:
                 sc = (await self.call_tool("get_screen_size", {"session": self.session_label}, timeout=3.0)).get("structuredContent") or {}

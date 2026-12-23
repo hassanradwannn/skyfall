@@ -35,6 +35,16 @@ def test_instant_matcher_scroll_and_repeat():
     tab_win = m.match("next tab", platform="windows")
     assert tab_win and tab_win.lines == ["press ctrl+tab"]
 
+    # UI targets like "open orion dm" or "press the send button" must NEVER be hijacked by Tier 0!
+    assert m.match("open orion dm", platform="linux") is None
+    assert m.match("open discord", platform="linux") is None
+    assert m.match("press the send button", platform="linux") is None
+
+    from skyfall_brain.loop import _extract_live_say_preview
+
+    assert _extract_live_say_preview("done") is None
+    assert _extract_live_say_preview('say "Hello there"') == "Hello there"
+
 
 def test_streaming_dsl_parser():
     p = StreamLineParser()
@@ -174,7 +184,7 @@ def test_updater_semver_and_status():
     assert _parse_semver("1.0.0") > _parse_semver("0.9.9")
     upd = SkyfallUpdater()
     d = upd.status.to_dict()
-    assert d["current_version"] == "0.2.4"
+    assert d["current_version"] == "0.2.5"
     assert d["install_kind"] in ("source", "release")
 
 

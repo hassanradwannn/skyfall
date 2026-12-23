@@ -15,11 +15,18 @@ _SCROLL_RE = re.compile(
     r"^(?:please\s+)?scroll\s+(up|down|left|right)(?:\s+(a\s+bit|a\s+little|more|far|\d+))?$",
     re.I,
 )
-_CLICK_NUM_RE = re.compile(r"^(?:click|press|tap|select)\s+(?:number\s+|#)?(\d+)$", re.I)
-_TYPE_RE = re.compile(r'^(?:type|write|enter)\s+"?(.+?)"?$', re.I)
+_CLICK_NUM_RE = re.compile(r"^(?:click|press|tap|select)\s+(?:number\s+|#)(\d+)$", re.I)
+_TYPE_RE = re.compile(r'^(?:type|write)\s+"(.+?)"$', re.I)
 _PRESS_RE = re.compile(r"^(?:press|hit)\s+([a-z0-9_+ -]+)$", re.I)
-_OPEN_RE = re.compile(r"^(?:open|launch|start)\s+(?:the\s+)?(.+?)(?:\s+folder|\s+app)?\.?$", re.I)
+_OPEN_URL_RE = re.compile(r"^(?:open|go\s+to)\s+(https?://\S+)$", re.I)
 _LABEL_RE = re.compile(r"^label\s+(.+)$", re.I)
+
+_VALID_KEYS = {
+    "ctrl", "control", "alt", "option", "shift", "cmd", "command", "super", "meta", "primary",
+    "enter", "return", "tab", "esc", "escape", "space", "backspace", "delete", "del",
+    "up", "down", "left", "right", "home", "end", "pageup", "pagedown",
+    *(f"f{i}" for i in range(1, 13)),
+}
 
 
 @dataclass
@@ -81,57 +88,52 @@ class InstantMatcher:
 
         # Tabs, zoom, common navigation
         fixed_map: dict[str, tuple[list[str], str]] = {
-            "next tab": ([f"press {primary}+tab"], "Switched to next tab"),
-            "previous tab": ([f"press {primary}+shift+tab"], "Switched to previous tab"),
-            "prev tab": ([f"press {primary}+shift+tab"], "Switched to previous tab"),
-            "new tab": ([f"press {primary}+t"], "Opened new tab"),
-            "zoom in": ([f"press {primary}+="], "Zoomed in"),
-            "zoom out": ([f"press {primary}+-"], "Zoomed out"),
-            "reset zoom": ([f"press {primary}+0"], "Reset zoom"),
-            "go back": (["press alt+left" if platform != "macos" else "press cmd+["], "Went back"),
-            "go forward": (["press alt+right" if platform != "macos" else "press cmd+]"], "Went forward"),
-            "copy": ([f"press {primary}+c"], "Copied"),
-            "paste": ([f"press {primary}+v"], "Pasted"),
-            "undo": ([f"press {primary}+z"], "Undid last action"),
-            "select all": ([f"press {primary}+a"], "Selected all"),
-            "show numbers": (["numbers"], "Showing control numbers"),
-            "hide numbers": (["clear"], "Cleared overlay"),
-            "clear": (["clear"], "Cleared overlay"),
-            "click": ([f"click {px} {py} left"], "Clicked"),
-            "double click": ([f"double {px} {py}"], "Double clicked"),
-            "right click": ([f"click {px} {py} right"], "Right clicked"),
+            "next tab": ([f"press {primary}+tab"], ""),
+            "previous tab": ([f"press {primary}+shift+tab"], ""),
+            "prev tab": ([f"press {primary}+shift+tab"], ""),
+            "zoom in": ([f"press {primary}+="], ""),
+            "zoom out": ([f"press {primary}+-"], ""),
+            "reset zoom": ([f"press {primary}+0"], ""),
+            "go back": (["press alt+left" if platform != "macos" else "press cmd+["], ""),
+            "go forward": (["press alt+right" if platform != "macos" else "press cmd+]"], ""),
+            "copy": ([f"press {primary}+c"], ""),
+            "paste": ([f"press {primary}+v"], ""),
+            "undo": ([f"press {primary}+z"], ""),
+            "select all": ([f"press {primary}+a"], ""),
+            "show numbers": (["numbers"], ""),
+            "hide numbers": (["clear"], ""),
+            "clear": (["clear"], ""),
         }
         if low in fixed_map:
             lines, summary = fixed_map[low]
             return InstantMatch(lines, summary)
 
-        # Click numbered Set-of-Mark element: "click 3" / "press #3"
+        # Click numbered Set-of-Mark element: "click #3" / "press number 3"
         if m := _CLICK_NUM_RE.match(low):
             idx = int(m.group(1))
-            return InstantMatch([f"press #{idx}"], f"Clicked element #{idx}")
+            return InstantMatch([f"press #{idx}"], "")
 
-        # Direct press key combo: "press ctrl+t", "press enter"
+        # Direct press key combo ONLY when every token is a real keyboard key (never hijack "press the send button"!)
         if m := _PRESS_RE.match(low):
-            combo = m.group(1).strip().replace(" ", "+").replace("primary", primary)
-            if len(combo) <= 32:
-                return InstantMatch([f"press {combo}"], f"Pressed {combo}")
+            raw_tokens = [t for t in re.split(r"[+\s]+", m.group(1).strip()) if t]
+            if raw_tokens and all(t in _VALID_KEYS or (len(t) == 1 and t.isalnum()) for t in raw_tokens):
+                combo = "+".join(primary if t == "primary" else t for t in raw_tokens)
+                return InstantMatch([f"press {combo}"], "")
 
-        # Direct type: 'type hello world'
+        # Direct quoted type: 'type "hello world"'
         if m := _TYPE_RE.match(raw):
             text = m.group(1).strip().replace('"', '\\"')
             if text and len(text) <= 200:
-                return InstantMatch([f'type "{text}"'], f"Typed {text[:32]}")
+                return InstantMatch([f'type "{text}"'], "")
 
         # Label overlay test: "label Hello"
         if m := _LABEL_RE.match(raw):
             msg = m.group(1).strip().replace('"', '\\"')
             return InstantMatch([f'say "{msg}"'], msg)
 
-        # Simple open app/folder/URL (single noun phrase, no complex multi-step intent)
-        if m := _OPEN_RE.match(raw):
-            target = m.group(1).strip()
-            if target and len(target.split()) <= 3 and " and " not in target.lower():
-                safe = target.replace('"', '\\"')
-                return InstantMatch([f'open "{safe}"', f'say "Opening {safe}"'], f"Opening {target}")
+        # Explicit URL only (never hijack UI targets like "open orion dm" or "open first server"!)
+        if m := _OPEN_URL_RE.match(raw):
+            url = m.group(1).strip()
+            return InstantMatch([f'open "{url}"'], "")
 
         return None

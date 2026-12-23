@@ -211,7 +211,6 @@ class SkyfallLoop:
             for line in match.lines:
                 for cmd in parser.feed(line + "\n"):
                     await self._dispatch_command(cmd)
-            await self.emit("bubble.stream", {"text": match.summary, "streaming": False})
             await self.emit("cursor.state", {"state": CursorState.DONE.value, "label": "Done"})
             await self.emit("telemetry.clock", clock.to_payload())
             return
@@ -303,8 +302,9 @@ class SkyfallLoop:
 
             if not executed_any_command and raw_accum.strip():
                 clean = raw_accum.strip()
-                await self.emit("bubble.stream", {"text": clean, "streaming": False})
-                await self.tts.speak(clean)
+                if clean.lower() not in ("done", "clear", "numbers"):
+                    await self.emit("bubble.stream", {"text": clean, "streaming": False})
+                    await self.tts.speak(clean)
 
             await self.emit("cursor.state", {"state": CursorState.DONE.value, "label": "Done"})
             await self.emit("telemetry.clock", clock.to_payload())
@@ -503,6 +503,7 @@ class SkyfallLoop:
 
 
 def _extract_live_say_preview(raw_accum: str) -> str | None:
+    """Only preview explicit `say "..."` lines in real time — never leak DSL verbs like `done`."""
     last_line = raw_accum.rsplit("\n", 1)[-1].lstrip()
     if last_line.lower().startswith("say "):
         content = last_line[4:].lstrip()
@@ -510,26 +511,5 @@ def _extract_live_say_preview(raw_accum: str) -> str | None:
             content = content[1:]
         if content.endswith('"'):
             content = content[:-1]
-        return content
-    verbs = (
-        "move ",
-        "click ",
-        "double ",
-        "drag ",
-        "scroll ",
-        "type ",
-        "press ",
-        "open ",
-        "wait ",
-        "done ",
-        "circle ",
-        "arrow ",
-        "highlight ",
-        "point ",
-        "clear",
-        "numbers",
-    )
-    if last_line and not last_line.lower().startswith(verbs) and not last_line.startswith("```"):
-        if len(last_line) >= 3:
-            return last_line
+        return content if content else None
     return None
