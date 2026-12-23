@@ -69,19 +69,19 @@ def _grab_pil_sync() -> Image.Image | None:
             pass
 
 
-def capture_frame_now(max_edge: int = 1280) -> Frame | None:
-    """Synchronous one-shot screen capture (used if the ring buffer is still empty)."""
+def capture_frame_now(max_edge: int = 1920) -> Frame | None:
+    """Synchronous one-shot screen capture (native 1:1 up to 1080p for pixel-accurate grounding)."""
     img = _grab_pil_sync()
     if img is None:
         return None
-    jpeg, w, h = encode_jpeg(img, max_edge, 75)
+    jpeg, w, h = encode_jpeg(img, max_edge, 68)
     return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0)
 
 
 class BackgroundCapturer:
     """Continuously maintains a change-gated hot frame ring buffer (~2 Hz max)."""
 
-    def __init__(self, ring: FrameRingBuffer, *, fps: float = 2.0, max_edge: int = 1280) -> None:
+    def __init__(self, ring: FrameRingBuffer, *, fps: float = 2.0, max_edge: int = 1920) -> None:
         self.ring = ring
         self.interval = 1.0 / max(0.5, fps)
         self.max_edge = max_edge
@@ -112,7 +112,7 @@ class BackgroundCapturer:
                     now = time.monotonic()
                     keep, _changed, _score = self.gate.check(img, now)
                     if keep:
-                        jpeg, w, h = await asyncio.to_thread(encode_jpeg, img, self.max_edge, 72)
+                        jpeg, w, h = await asyncio.to_thread(encode_jpeg, img, self.max_edge, 68)
                         self._seq += 1
                         self.ring.push(Frame(jpeg=jpeg, width=w, height=h, ts=now, seq=self._seq))
             except asyncio.CancelledError:

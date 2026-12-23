@@ -514,7 +514,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                 <div className="sf-update-row">
                   <div>
                     <div className="sf-row-title">
-                      Skyfall v{updater?.current_version || "0.2.3"}
+                      Skyfall v{updater?.current_version || "0.2.4"}
                       {updater?.current_commit ? ` (${updater.current_commit})` : ""}
                     </div>
                     <div className="sf-row-sub">

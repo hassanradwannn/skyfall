@@ -108,6 +108,20 @@ async def handle_session(ws: Any, config: Config) -> None:
     esc_watcher = DoubleEscapeWatcher(_on_global_double_esc)
     esc_watcher.start()
 
+    # Pre-warm persistent Antigravity ACP session in the background so even Turn 1 is fast!
+    if config.provider.startswith("antigravity:"):
+        async def _prewarm_agy() -> None:
+            from .providers import create_provider
+
+            try:
+                prov = create_provider(config.provider, config)
+                if hasattr(prov, "prewarm"):
+                    await prov.prewarm()
+            except Exception:
+                pass
+
+        asyncio.create_task(_prewarm_agy())
+
     async def emit_updater(payload: dict[str, Any]) -> None:
         await emit("updater.state", payload)
 

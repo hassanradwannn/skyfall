@@ -31,10 +31,10 @@ _ALLOW_TASK_RE = re.compile(r"\b(allow\s+for\s+task|allow\s+all|always|for\s+thi
 _ALLOW_RE = re.compile(r"\b(allow|yes|yeah|yep|go\s+ahead|sure|ok|okay|do\s+it|approve|proceed|click\s+it)\b", re.I)
 _DENY_RE = re.compile(r"\b(no|nope|cancel|stop|deny|don'?t|skip|keep\s+background|never\s*mind)\b", re.I)
 
-SYSTEM_PROMPT_TEMPLATE = """You are Skyfall, an ultra-fast hands-free desktop AI agent running on {platform}.
-You control the computer by emitting ONE command per line using this exact grammar:
+SYSTEM_PROMPT_TEMPLATE = """You are Skyfall, a fast, natural desktop AI assistant running on {platform}.
+Emit ONE command per line using ONLY this grammar (no markdown fences or extra prose):
 
-  say "short conversational reply shown in the cursor speech bubble"
+  say "natural conversational answer when speaking to the user"
   move X Y
   click X Y [left|right|middle]
   double X Y
@@ -51,16 +51,16 @@ You control the computer by emitting ONE command per line using this exact gramm
   highlight X Y W H
   clear
   wait MS
-  done "brief completion summary"
+  done
 
 Rules:
-- Always start with a short, calm `say "..."` line so the user sees your live typed response bubble right next to your cursor immediately.
-- To open, focus, restore, or pull ANY running/minimized/Stage-Manager app (like Discord, Chrome, Brave, Terminal, Files) onto the desktop, ALWAYS use `open "AppName"` first — Skyfall will activate its existing window directly!
-- All `X Y` pixel coordinates MUST be in full screen coordinates (0..{screen_w}, 0..{screen_h}).
-- Prefer accessibility element indices `#N` (e.g. `press #4`, `type #2 "hello"`) when an element matches, because they run cleanly in Background Mode without stealing mouse focus.
+- When the user asks a conversational question (e.g. "what are you?", "summarize this", "what's on my screen?"), reply naturally and helpfully with a single `say "..."` line just like a normal AI assistant — do NOT move or click anything.
+- When the user asks for a direct UI action (clicking a button, switching servers, scrolling, opening an app, typing), just emit the exact action lines directly — do NOT spam `say "..."` for routine actions unless something fails or needs explanation.
+- NEVER put text after `done` — just end with bare `done` (or omit it).
+- To open, focus, restore, or pull ANY running/minimized/Stage-Manager app (like Discord, Brave, Terminal) onto the desktop, use `open "AppName"`.
+- Coordinates `X Y` MUST be exact pixel positions inside the attached `{img_w}x{img_h}` screenshot image (`0 <= X <= {img_w}`, `0 <= Y <= {img_h}`). Aim dead-center on the target icon or button!
 - Use `{primary}` as the primary modifier key on {platform}.
 - In Guide mode, NEVER emit click/type/press/open; only use `say`, `move`, `point`, `circle`, `arrow`, `highlight`, and `done`.
-- Emit ONLY command lines, no markdown fences or extra prose.
 """
 
 
@@ -225,39 +225,43 @@ class SkyfallLoop:
             asyncio.create_task(self.driver.refresh_elements())
         latest_frame = self.frames.latest
         if latest_frame is None:
-            latest_frame = await asyncio.to_thread(capture_frame_now, 1280)
+            latest_frame = await asyncio.to_thread(capture_frame_now, 1920)
             if latest_frame is not None:
                 self.frames.push(latest_frame)
         clock.observe_ms = round((time.monotonic() - t_obs) * 1000.0, 2)
+
+        img_w = latest_frame.width if latest_frame else self.driver.screen_width
+        img_h = latest_frame.height if latest_frame else self.driver.screen_height
+        scale_x = (self.driver.screen_width / img_w) if img_w > 0 else 1.0
+        scale_y = (self.driver.screen_height / img_h) if img_h > 0 else 1.0
 
         primary = "cmd" if self.config.platform == "macos" else "ctrl"
         sys_prompt = SYSTEM_PROMPT_TEMPLATE.format(
             platform=self.config.platform,
             primary=primary,
-            screen_w=self.driver.screen_width,
-            screen_h=self.driver.screen_height,
+            img_w=img_w,
+            img_h=img_h,
         )
         if self.mode == ExecutionMode.GUIDE:
             sys_prompt += "\nCURRENT MODE: GUIDE (read-only! Do NOT click or type; only draw and explain).\n"
 
         win_lines = "\n".join(
-            f"- {w.get('app_name', '?')}: \"{w.get('title', '')}\" @ ({w.get('x', 0)}, {w.get('y', 0)}, {w.get('width', 0)}x{w.get('height', 0)})"
-            for w in windows[:18]
+            f"- {w.get('app_name', '?')}: \"{w.get('title', '')}\""
+            for w in windows[:15]
         )
         el_lines = "\n".join(
-            f"#{e.index} [{e.role}] \"{e.label}\" @ ({e.x}, {e.y})"
-            for e in elements[:40]
+            f"#{e.index} [{e.role}] \"{e.label}\" @ ({round(e.x / scale_x)}, {round(e.y / scale_y)})"
+            for e in elements[:30]
             if not e.is_password
         )
         user_msg = (
             f"User request: {text}\n"
-            f"Mode: {self.mode.value}\n"
-            f"Screen size: {self.driver.screen_width}x{self.driver.screen_height}\n"
+            f"Mode: {self.mode.value} | Screenshot: {img_w}x{img_h}\n"
         )
         if win_lines:
-            user_msg += f"Open application windows:\n{win_lines}\n"
+            user_msg += f"Open windows:\n{win_lines}\n"
         if el_lines:
-            user_msg += f"Visible accessibility elements:\n{el_lines}\n"
+            user_msg += f"Accessibility elements:\n{el_lines}\n"
 
         try:
             provider = create_provider(active_provider_spec, self.config)
@@ -291,11 +295,11 @@ class SkyfallLoop:
                         clock.transport_ms = provider.timing.transport_ms
                         clock.inference_ms = provider.timing.ttft_ms
                     executed_any_command = True
-                    await self._dispatch_command(cmd)
+                    await self._dispatch_command(cmd, scale_x=scale_x, scale_y=scale_y)
 
             for cmd in parser.flush():
                 executed_any_command = True
-                await self._dispatch_command(cmd)
+                await self._dispatch_command(cmd, scale_x=scale_x, scale_y=scale_y)
 
             if not executed_any_command and raw_accum.strip():
                 clean = raw_accum.strip()
@@ -312,9 +316,18 @@ class SkyfallLoop:
             await self.emit("cursor.state", {"state": CursorState.ERROR.value, "label": "Error"})
             await self.emit("bubble.stream", {"text": f"Unexpected error: {exc}", "streaming": False})
 
-    async def _dispatch_command(self, cmd: Command) -> None:
+    async def _dispatch_command(self, cmd: Command, *, scale_x: float = 1.0, scale_y: float = 1.0) -> None:
         if self._cancel_event.is_set():
             return
+
+        # Map screenshot-space pixel coordinates deterministically onto real OS screen coordinates
+        if scale_x != 1.0 or scale_y != 1.0:
+            for k in ("x", "x1", "x2", "w"):
+                if isinstance(cmd.args.get(k), int):
+                    cmd.args[k] = round(cmd.args[k] * scale_x)
+            for k in ("y", "y1", "y2", "h"):
+                if isinstance(cmd.args.get(k), int):
+                    cmd.args[k] = round(cmd.args[k] * scale_y)
 
         if cmd.op == "say":
             msg = str(cmd.args.get("text") or "")
@@ -323,9 +336,7 @@ class SkyfallLoop:
             return
 
         if cmd.op == "done":
-            summary = str(cmd.args.get("text") or "")
-            if summary:
-                await self.emit("bubble.stream", {"text": summary, "streaming": False})
+            # Never overwrite an existing conversational `say` bubble with a robotic `done` summary!
             return
 
         if cmd.op == "wait":

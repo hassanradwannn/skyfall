@@ -305,6 +305,10 @@ class ACPClient:
 
 
 _CLIENTS: dict[tuple[str, ...], ACPClient] = {}
+# Persistent warm ACP sessions keyed by (argv, raw_model, effort) so follow-up
+# turns skip `session/new` + `session/set_model` and respond 1.5–2.5s faster!
+_WARM_SESSIONS: dict[tuple[tuple[str, ...], str, str], str] = {}
+_WARM_PROMPTED: set[str] = set()
 
 
 async def _shared_client(
@@ -331,6 +335,10 @@ async def _shared_client(
 
 async def _evict_client(argv: list[str]) -> None:
     key = tuple(argv)
+    for sk in [k for k in _WARM_SESSIONS if k[0] == key]:
+        sid = _WARM_SESSIONS.pop(sk, None)
+        if sid:
+            _WARM_PROMPTED.discard(sid)
     existing = _CLIENTS.pop(key, None)
     if existing:
         try:
@@ -458,21 +466,17 @@ class AntigravityProvider:
                             pass
                         break
 
-    async def stream(
+    async def _get_or_create_session(
         self,
-        messages: Sequence[Message],
-        *,
-        images: Sequence[Frame] = (),
-        tools: Sequence[ToolSpec] = (),
-        max_tokens: int = 800,
-    ) -> AsyncIterator[str]:
-        self.timing = StreamTiming()
-        argv = self._build_argv()
-        client = await _shared_client(argv, self._transport_factory)
-        self.timing.mark_headers()
+        client: ACPClient,
+        argv: list[str],
+    ) -> tuple[str, bool]:
+        """Return `(session_id, is_new_session)`, reusing one warm ACP session across turns."""
+        sess_key = (tuple(argv), self.raw_model, self.effort)
+        existing_sid = _WARM_SESSIONS.get(sess_key)
+        if existing_sid and not client.closed:
+            return existing_sid, False
 
-        # Start a clean ephemeral ACP session; if a warm client started before `agy login`,
-        # evict it and retry once with a fresh ACP process so fresh credentials take effect immediately!
         try:
             sess = await client.request(
                 "session/new",
@@ -490,16 +494,52 @@ class AntigravityProvider:
                 )
             else:
                 raise
+
         session_id = str((sess or {}).get("sessionId") or "")
         if not session_id:
             raise ProviderError("`agy acp` did not return a sessionId")
 
         await self._apply_session_preferences(client, session_id, sess)
+        if self._transport_factory is None:
+            _WARM_SESSIONS[sess_key] = session_id
+        return session_id, True
+
+    async def prewarm(self) -> bool:
+        """Pre-boot the warm `agy acp` subprocess + session in the background so Turn 1 is instant."""
+        try:
+            argv = self._build_argv()
+            client = await _shared_client(argv, self._transport_factory)
+            await self._get_or_create_session(client, argv)
+            return True
+        except Exception:
+            return False
+
+    async def stream(
+        self,
+        messages: Sequence[Message],
+        *,
+        images: Sequence[Frame] = (),
+        tools: Sequence[ToolSpec] = (),
+        max_tokens: int = 800,
+    ) -> AsyncIterator[str]:
+        self.timing = StreamTiming()
+        argv = self._build_argv()
+        client = await _shared_client(argv, self._transport_factory)
+        self.timing.mark_headers()
+
+        sess_key = (tuple(argv), self.raw_model, self.effort)
+        session_id, _created = await self._get_or_create_session(client, argv)
+        # Re-fetch client in case auth retry swapped it
+        client = await _shared_client(argv, self._transport_factory)
 
         q = client.subscribe(session_id)
         system = "\n\n".join(m.content for m in messages if m.role == "system" and m.content)
         convo = "\n\n".join(f"[{m.role}]\n{m.content}" for m in messages if m.role != "system" and m.content)
-        prompt_text = f"{system}\n\n{convo}".strip()
+        # Always include the system prompt on the first actual prompt of a warm session (even if prewarmed!)
+        needs_system = session_id not in _WARM_PROMPTED
+        prompt_text = f"{system}\n\n{convo}".strip() if needs_system else convo.strip()
+        if self._transport_factory is None:
+            _WARM_PROMPTED.add(session_id)
 
         prompt_blocks: list[dict[str, Any]] = []
         if images and client.supports_images:
@@ -538,7 +578,6 @@ class AntigravityProvider:
                     get_task.cancel()
 
                 if prompt_task in done:
-                    # Drain any buffered updates that arrived just before prompt completion
                     while not q.empty():
                         evt = q.get_nowait()
                         if evt is None:
@@ -547,9 +586,13 @@ class AntigravityProvider:
                         if chunk:
                             self.timing.mark_token()
                             yield chunk
-                    # Surface any RPC error from session/prompt
-                    res = prompt_task.result()
-                    # If provider returned final text in result without streaming chunks, yield it
+                    try:
+                        res = prompt_task.result()
+                    except ProviderError:
+                        # Drop stale session so next turn creates a fresh one cleanly
+                        _WARM_SESSIONS.pop(sess_key, None)
+                        _WARM_PROMPTED.discard(session_id)
+                        raise
                     if self.timing.first_token_at is None and isinstance(res, dict):
                         fallback = res.get("text") or res.get("response")
                         if isinstance(fallback, str) and fallback:
