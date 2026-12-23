@@ -101,6 +101,11 @@ export const OverlayApp: React.FC = () => {
               setCursorState((cur) => (cur === "done" ? "idle" : cur));
               setStatusLabel("");
             }, 3200);
+          } else if (st === "error") {
+            window.setTimeout(() => {
+              setCursorState((cur) => (cur === "error" ? "idle" : cur));
+              setStatusLabel("");
+            }, 6500);
           }
           break;
         }

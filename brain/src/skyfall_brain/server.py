@@ -23,6 +23,7 @@ from .capture import BackgroundCapturer
 from .capture_gate import FrameRingBuffer
 from .config import Config
 from .driver.cua_bridge import CuaDriverBridge, find_cua_driver
+from .esc_watcher import DoubleEscapeWatcher
 from .loop import SkyfallLoop
 from .providers.antigravity import find_agy
 from .providers.catalog import list_models_for_vendor
@@ -76,6 +77,15 @@ async def handle_session(ws: Any, config: Config) -> None:
 
     loop = SkyfallLoop(config=config, emit=emit, driver=driver, frames=frames)
     updater = SkyfallUpdater()
+
+    async def _on_global_double_esc() -> None:
+        mic.request_stop()
+        pcm_buffer.clear()
+        await emit("voice.listening", {"active": False, "status": ""})
+        await loop.cancel(reason="global_double_escape")
+
+    esc_watcher = DoubleEscapeWatcher(_on_global_double_esc)
+    esc_watcher.start()
 
     async def emit_updater(payload: dict[str, Any]) -> None:
         await emit("updater.state", payload)
@@ -304,6 +314,7 @@ async def handle_session(ws: Any, config: Config) -> None:
             elif mtype == "foreground.reply":
                 loop.resolve_foreground(str(data.get("id") or ""), str(data.get("scope") or "deny"))
     finally:
+        await esc_watcher.stop()
         mic.request_stop()
         if mic_task and not mic_task.done():
             mic_task.cancel()

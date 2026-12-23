@@ -70,7 +70,7 @@ export const BarApp: React.FC = () => {
   // Dock Floating Command Bar cleanly at top-center; center Onboarding & Settings Studio!
   useEffect(() => {
     if (view === "bar") {
-      invoke("resize_main_window", { width: 620, height: 62, dockTop: true }).catch(() => {});
+      invoke("resize_main_window", { width: 620, height: 54, dockTop: true }).catch(() => {});
     } else if (view === "onboarding") {
       invoke("resize_main_window", { width: 640, height: 560, dockTop: false }).catch(() => {});
     } else {
@@ -439,7 +439,7 @@ export const BarApp: React.FC = () => {
             className="sf-bar-input"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder={`Ask Skyfall… (${settings.shortcuts.toggle_listen} to speak)`}
+            placeholder="Ask Skyfall…"
             autoFocus
           />
         </form>

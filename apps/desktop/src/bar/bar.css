@@ -39,27 +39,24 @@ select {
 .sf-bar {
   position: relative;
   width: 100%;
-  height: 54px;
+  height: 100%;
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 0 12px 0 14px;
   border-radius: 14px;
   background: #141518;
-  border: 1px solid #262930;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  border: 1px solid #2b2f38;
   overflow: hidden;
-  transition: border-color 160ms ease, box-shadow 160ms ease;
+  transition: border-color 160ms ease;
 }
 
 .sf-bar.is-working {
-  border-color: rgba(45, 127, 249, 0.55);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(45, 127, 249, 0.18);
+  border-color: rgba(45, 127, 249, 0.7);
 }
 
 .sf-bar.is-listening {
   border-color: #2d7ff9;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 18px rgba(45, 127, 249, 0.22);
 }
 
 .sf-bar-progress {
@@ -318,8 +315,7 @@ select {
   flex-direction: column;
   border-radius: 16px;
   background: #141518;
-  border: 1px solid #262930;
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  border: 1px solid #2b2f38;
   overflow: hidden;
 }
 

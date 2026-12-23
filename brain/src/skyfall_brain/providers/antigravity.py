@@ -357,11 +357,66 @@ class AntigravityProvider:
 
     def _build_argv(self) -> list[str]:
         if self._transport_factory is not None:
-            return ["agy", "acp", "--model", self.resolved_model, "--effort", self.effort]
+            return ["agy", "acp", "--stdio"]
         exe = find_agy(self.agy_bin or "")
         if not exe:
             raise ProviderError(INSTALL_HINT)
-        return [exe, "acp", "--model", self.resolved_model, "--effort", self.effort]
+        return [exe, "acp", "--stdio"]
+
+    async def _apply_session_preferences(
+        self,
+        client: ACPClient,
+        session_id: str,
+        sess_result: Any,
+    ) -> None:
+        """Select requested model & reasoning effort via ACP RPC after `session/new`."""
+        wanted = self.raw_model.lower()
+        target_model_id: str | None = None
+        if isinstance(sess_result, dict):
+            models_obj = sess_result.get("models") or {}
+            avail = models_obj.get("availableModels") or []
+            if isinstance(avail, list):
+                for m in avail:
+                    if not isinstance(m, dict):
+                        continue
+                    mid = str(m.get("modelId") or m.get("id") or "")
+                    name = str(m.get("name") or "").lower()
+                    if wanted and (
+                        mid.lower() == wanted
+                        or wanted in mid.lower()
+                        or wanted in name
+                        or self.resolved_model.lower() in name
+                    ):
+                        target_model_id = mid
+                        break
+
+        if target_model_id:
+            try:
+                await client.request(
+                    "session/set_model",
+                    {"sessionId": session_id, "modelId": target_model_id},
+                    timeout=5.0,
+                )
+            except ProviderError:
+                pass
+
+        if self.effort and isinstance(sess_result, dict):
+            opts = sess_result.get("configOptions") or []
+            if isinstance(opts, list):
+                for opt in opts:
+                    if not isinstance(opt, dict):
+                        continue
+                    cid = str(opt.get("id") or "")
+                    if any(k in cid.lower() for k in ("effort", "thought", "thinking")):
+                        try:
+                            await client.request(
+                                "session/set_config_option",
+                                {"sessionId": session_id, "configId": cid, "value": self.effort},
+                                timeout=5.0,
+                            )
+                        except ProviderError:
+                            pass
+                        break
 
     async def stream(
         self,
@@ -384,6 +439,8 @@ class AntigravityProvider:
         session_id = str((sess or {}).get("sessionId") or "")
         if not session_id:
             raise ProviderError("`agy acp` did not return a sessionId")
+
+        await self._apply_session_preferences(client, session_id, sess)
 
         q = client.subscribe(session_id)
         system = "\n\n".join(m.content for m in messages if m.role == "system" and m.content)
