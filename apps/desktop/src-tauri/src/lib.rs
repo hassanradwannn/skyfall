@@ -182,13 +182,30 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         ],
     )?;
 
+    #[cfg(target_os = "linux")]
+    let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-icon-linux.png"))?;
+    #[cfg(not(target_os = "linux"))]
     let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
 
-    TrayIconBuilder::with_id("skyfall-tray")
+    let mut builder = TrayIconBuilder::with_id("skyfall-tray")
         .icon(tray_icon)
+        .icon_as_template(false)
         .tooltip("Skyfall — Desktop AI Agent (Background Mode)")
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        // Ubuntu GNOME AppIndicator (SNI) opens the attached menu on top-bar click
+        .show_menu_on_left_click(cfg!(target_os = "linux"));
+
+    // Keep tray icon PNG in a persistent user cache dir on Linux so /tmp cleanup never blanks Ubuntu's top bar icon
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let tray_dir = std::path::PathBuf::from(home).join(".cache").join("skyfall").join("tray");
+            let _ = std::fs::create_dir_all(&tray_dir);
+            builder = builder.temp_dir_path(tray_dir);
+        }
+    }
+
+    builder
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,

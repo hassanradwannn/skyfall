@@ -48,10 +48,24 @@ if command -v cargo >/dev/null 2>&1; then
   fi
 fi
 
-# 5. Install Desktop Launcher, Icons, and CLI wrapper on Linux
+# 5. Install Desktop Launcher, Multi-Size Hicolor Icons, Top-Bar AppIndicator support, and CLI wrapper on Linux
 if [ "$(uname -s)" = "Linux" ]; then
-  mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/256x256/apps"
+  mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.cache/skyfall/tray"
+  for sz in 16x16 24x24 32x32 48x48 128x128 256x256; do
+    mkdir -p "$HOME/.local/share/icons/hicolor/$sz/apps"
+  done
+  cp "$ROOT_DIR/apps/desktop/src-tauri/icons/16x16.png" "$HOME/.local/share/icons/hicolor/16x16/apps/skyfall.png"
+  cp "$ROOT_DIR/apps/desktop/src-tauri/icons/24x24.png" "$HOME/.local/share/icons/hicolor/24x24/apps/skyfall.png"
+  cp "$ROOT_DIR/apps/desktop/src-tauri/icons/tray-icon-linux.png" "$HOME/.local/share/icons/hicolor/32x32/apps/skyfall.png"
+  cp "$ROOT_DIR/apps/desktop/src-tauri/icons/48x48.png" "$HOME/.local/share/icons/hicolor/48x48/apps/skyfall.png"
+  cp "$ROOT_DIR/apps/desktop/src-tauri/icons/128x128.png" "$HOME/.local/share/icons/hicolor/128x128/apps/skyfall.png"
   cp "$ROOT_DIR/apps/desktop/src-tauri/icons/icon.png" "$HOME/.local/share/icons/hicolor/256x256/apps/skyfall.png"
+  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+
+  # Ensure Ubuntu GNOME Top Bar AppIndicators extension is enabled when present
+  if command -v gnome-extensions >/dev/null 2>&1 && [ -d "/usr/share/gnome-shell/extensions/ubuntu-appindicators@ubuntu.com" ]; then
+    gnome-extensions enable ubuntu-appindicators@ubuntu.com 2>/dev/null || true
+  fi
 
   cat > "$HOME/.local/bin/skyfall" <<EOF
 #!/usr/bin/env bash
