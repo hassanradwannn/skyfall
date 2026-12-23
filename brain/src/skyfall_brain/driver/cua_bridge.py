@@ -446,8 +446,11 @@ class CuaDriverBridge:
             if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
                 b = hit_win.get("bounds") or hit_win
                 args.update({
-                    "pid": int(hit_win["pid"]),
-                    "window_id": int(hit_win["window_id"]),
+                    "target": {
+                        "kind": "window",
+                        "pid": int(hit_win["pid"]),
+                        "window_id": int(hit_win["window_id"]),
+                    },
                     "x": max(0, sx - int(b.get("x") or 0)),
                     "y": max(0, sy - int(b.get("y") or 0)),
                     "delivery_mode": delivery_mode,
@@ -456,7 +459,6 @@ class CuaDriverBridge:
                 args.update({
                     "x": sx,
                     "y": sy,
-                    "scope": "desktop",
                     "target": {"kind": "desktop", "display_id": "primary"},
                     "delivery_mode": delivery_mode,
                 })
@@ -472,8 +474,11 @@ class CuaDriverBridge:
             })
             if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
                 b = hit_win.get("bounds") or hit_win
-                args["pid"] = int(hit_win["pid"])
-                args["window_id"] = int(hit_win["window_id"])
+                args["target"] = {
+                    "kind": "window",
+                    "pid": int(hit_win["pid"]),
+                    "window_id": int(hit_win["window_id"]),
+                }
                 args["x"] = max(0, sx - int(b.get("x") or 0))
                 args["y"] = max(0, sy - int(b.get("y") or 0))
             else:
@@ -483,9 +488,14 @@ class CuaDriverBridge:
         elif cmd.op == "type":
             tool_name = "type_text"
             args.update({"text": cmd.args["text"], "delivery_mode": delivery_mode})
-            if self.active_pid and self.active_window_id:
-                args["pid"] = self.active_pid
-                args["window_id"] = self.active_window_id
+            if delivery_mode == "background" and self.active_pid and self.active_window_id:
+                args["target"] = {
+                    "kind": "window",
+                    "pid": int(self.active_pid),
+                    "window_id": int(self.active_window_id),
+                }
+            else:
+                args["target"] = {"kind": "desktop", "display_id": "primary"}
         elif cmd.op == "press":
             keys = [k.strip() for k in str(cmd.args["keys"]).split("+") if k.strip()]
             tool_name = "hotkey" if len(keys) > 1 else "press_key"
@@ -494,9 +504,14 @@ class CuaDriverBridge:
             else:
                 args["key"] = keys[0]
             args["delivery_mode"] = delivery_mode
-            if self.active_pid and self.active_window_id:
-                args["pid"] = self.active_pid
-                args["window_id"] = self.active_window_id
+            if delivery_mode == "background" and self.active_pid and self.active_window_id:
+                args["target"] = {
+                    "kind": "window",
+                    "pid": int(self.active_pid),
+                    "window_id": int(self.active_window_id),
+                }
+            else:
+                args["target"] = {"kind": "desktop", "display_id": "primary"}
         elif cmd.op == "drag":
             tool_name = "drag"
             args.update({
@@ -505,10 +520,8 @@ class CuaDriverBridge:
                 "to_x": cmd.args["x2"],
                 "to_y": cmd.args["y2"],
                 "delivery_mode": delivery_mode,
+                "target": {"kind": "desktop", "display_id": "primary"},
             })
-            if self.active_pid and self.active_window_id:
-                args["pid"] = self.active_pid
-                args["window_id"] = self.active_window_id
         else:
             return ActionResult(ok=True, route="noop", effect="confirmed")
 

@@ -50,6 +50,8 @@ body,
 .sf-pointer-svg {
   position: relative;
   display: block;
+  margin-left: -4px;
+  margin-top: -4px;
   transition: transform 100ms ease-out, filter 180ms ease-out;
 }
 

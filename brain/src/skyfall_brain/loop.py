@@ -55,10 +55,11 @@ Emit ONE command per line using ONLY this grammar (no markdown fences or extra p
 
 Rules:
 - When the user asks a conversational question (e.g. "what are you?", "summarize this", "what's on my screen?"), reply naturally and helpfully with a single `say "..."` line just like a normal AI assistant — do NOT move or click anything.
-- When the user asks for a direct UI action (clicking a button, switching servers, scrolling, opening an app, typing), just emit the exact action lines directly — do NOT spam `say "..."` for routine actions unless something fails or needs explanation.
+- When the user asks for a direct UI action (clicking a button, opening a new tab, switching servers, scrolling, typing), emit the exact action lines directly — do NOT emit `say "..."` for routine actions unless something fails or needs explanation.
 - NEVER put text after `done` — just end with bare `done` (or omit it).
 - To open, focus, restore, or pull ANY running/minimized/Stage-Manager app (like Discord, Brave, Terminal) onto the desktop, use `open "AppName"`.
-- Coordinates `X Y` MUST be exact pixel positions inside the attached `{img_w}x{img_h}` screenshot image (`0 <= X <= {img_w}`, `0 <= Y <= {img_h}`). Aim dead-center on the target icon or button!
+- COORDINATE SYSTEM (CRITICAL): The attached screenshot has a cyan 0..1000 coordinate grid labeled every 100 units along all four edges (with tick marks every 50 units). Top-left is (0, 0), bottom-right is (1000, 1000).
+- Read the cyan grid lines and edge numbers directly to compute the EXACT (X, Y) in 0..1000 grid units for the center of the target icon or button! Always double-check which window the target belongs to (e.g. Brave's '+' tab icon vs another window's '+').
 - Use `{primary}` as the primary modifier key on {platform}.
 - In Guide mode, NEVER emit click/type/press/open; only use `say`, `move`, `point`, `circle`, `arrow`, `highlight`, and `done`.
 """
@@ -229,38 +230,45 @@ class SkyfallLoop:
                 self.frames.push(latest_frame)
         clock.observe_ms = round((time.monotonic() - t_obs) * 1000.0, 2)
 
-        img_w = latest_frame.width if latest_frame else self.driver.screen_width
-        img_h = latest_frame.height if latest_frame else self.driver.screen_height
-        scale_x = (self.driver.screen_width / img_w) if img_w > 0 else 1.0
-        scale_y = (self.driver.screen_height / img_h) if img_h > 0 else 1.0
+        sw = max(1, self.driver.screen_width)
+        sh = max(1, self.driver.screen_height)
+        # Convert VLM 0..1000 normalized grid coordinates into exact OS screen pixels
+        scale_x = sw / 1000.0
+        scale_y = sh / 1000.0
 
         primary = "cmd" if self.config.platform == "macos" else "ctrl"
         sys_prompt = SYSTEM_PROMPT_TEMPLATE.format(
             platform=self.config.platform,
             primary=primary,
-            img_w=img_w,
-            img_h=img_h,
         )
         if self.mode == ExecutionMode.GUIDE:
             sys_prompt += "\nCURRENT MODE: GUIDE (read-only! Do NOT click or type; only draw and explain).\n"
 
+        def _norm_bounds(w: dict[str, Any]) -> str:
+            b = w.get("bounds") or w
+            x1 = round(int(b.get("x") or 0) * 1000 / sw)
+            y1 = round(int(b.get("y") or 0) * 1000 / sh)
+            x2 = round((int(b.get("x") or 0) + int(b.get("width") or 0)) * 1000 / sw)
+            y2 = round((int(b.get("y") or 0) + int(b.get("height") or 0)) * 1000 / sh)
+            return f"x={x1}..{x2}, y={y1}..{y2}"
+
         win_lines = "\n".join(
-            f"- {w.get('app_name', '?')}: \"{w.get('title', '')}\""
+            f"- {w.get('app_name', '?')}: \"{w.get('title', '')}\" [{_norm_bounds(w)}]"
             for w in windows[:15]
         )
         el_lines = "\n".join(
-            f"#{e.index} [{e.role}] \"{e.label}\" @ ({round(e.x / scale_x)}, {round(e.y / scale_y)})"
+            f"#{e.index} [{e.role}] \"{e.label}\" @ ({round(e.x * 1000 / sw)}, {round(e.y * 1000 / sh)})"
             for e in elements[:30]
             if not e.is_password
         )
         user_msg = (
             f"User request: {text}\n"
-            f"Mode: {self.mode.value} | Screenshot: {img_w}x{img_h}\n"
+            f"Mode: {self.mode.value} | Grid: 0..1000 (x=0..1000, y=0..1000)\n"
         )
         if win_lines:
-            user_msg += f"Open windows:\n{win_lines}\n"
+            user_msg += f"Open windows (0..1000 grid bounds):\n{win_lines}\n"
         if el_lines:
-            user_msg += f"Accessibility elements:\n{el_lines}\n"
+            user_msg += f"Accessibility elements (0..1000 grid coords):\n{el_lines}\n"
 
         try:
             provider = create_provider(active_provider_spec, self.config)
@@ -458,6 +466,8 @@ class SkyfallLoop:
                 self._session_fg_grant = True
             await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
             await self.driver.execute(cmd, delivery_mode="foreground")
+        elif not result.ok and result.message:
+            print(f"[skyfall-driver] {cmd.op} failed: {result.message}", flush=True)
 
     async def _ask_confirm(self, *, summary: str, require_physical: bool = False) -> bool:
         req_id = uuid.uuid4().hex[:8]

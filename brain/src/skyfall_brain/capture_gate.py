@@ -10,7 +10,7 @@ import io
 import time
 from collections import deque
 
-from PIL import Image, ImageChops, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 from .types import Frame
 
@@ -25,11 +25,56 @@ def fit_size(width: int, height: int, max_edge: int = 1280) -> tuple[int, int]:
     return max(1, round(width * scale)), max(1, round(height * scale))
 
 
-def encode_jpeg(img: Image.Image, max_edge: int = 1280, quality: int = 72) -> tuple[bytes, int, int]:
+def annotate_coord_grid(img: Image.Image) -> Image.Image:
+    """Overlay a lightweight 0..1000 coordinate ruler onto the VLM screenshot copy.
+
+    The user never sees this image; the VLM reads the exact 100-unit grid lines
+    and edge labels (`100`..`900`) to ground clicks within ~5px even on fast models.
+    """
+    base = img.convert("RGBA")
+    w, h = base.size
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    # Subtle 50-unit minor ticks along edges + 100-unit translucent guide lines
+    for step in range(50, 1000, 50):
+        px = round(w * step / 1000)
+        py = round(h * step / 1000)
+        if step % 100 == 0:
+            draw.line([(px, 0), (px, h)], fill=(45, 180, 255, 58), width=1)
+            draw.line([(0, py), (w, py)], fill=(45, 180, 255, 58), width=1)
+            lbl = str(step)
+            # Top & bottom X labels
+            for ly in (2, max(2, h - 16)):
+                draw.rectangle([px - 14, ly, px + 14, ly + 13], fill=(10, 12, 16, 175))
+                draw.text((px - 11, ly + 1), lbl, fill=(140, 225, 255, 235))
+            # Left & right Y labels
+            for lx in (2, max(2, w - 30)):
+                draw.rectangle([lx, py - 7, lx + 28, py + 6], fill=(10, 12, 16, 175))
+                draw.text((lx + 3, py - 6), lbl, fill=(140, 225, 255, 235))
+        else:
+            # Small 50-unit midpoint ticks on top/bottom/left/right borders
+            draw.line([(px, 0), (px, 10)], fill=(45, 180, 255, 120), width=1)
+            draw.line([(px, h - 10), (px, h)], fill=(45, 180, 255, 120), width=1)
+            draw.line([(0, py), (10, py)], fill=(45, 180, 255, 120), width=1)
+            draw.line([(w - 10, py), (w, py)], fill=(45, 180, 255, 120), width=1)
+
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
+def encode_jpeg(
+    img: Image.Image,
+    max_edge: int = 1280,
+    quality: int = 72,
+    *,
+    coord_grid: bool = True,
+) -> tuple[bytes, int, int]:
     size = fit_size(img.width, img.height, max_edge)
     if size != img.size:
         img = img.resize(size, Image.Resampling.BILINEAR)
-    if img.mode != "RGB":
+    if coord_grid and img.width >= 320 and img.height >= 200:
+        img = annotate_coord_grid(img)
+    elif img.mode != "RGB":
         img = img.convert("RGB")
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=quality, optimize=False)
