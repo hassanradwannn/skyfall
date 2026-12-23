@@ -123,7 +123,12 @@ fn set_overlay_visible(app: AppHandle, visible: bool) {
 #[tauri::command]
 fn resize_main_window(app: AppHandle, width: f64, height: f64, dock_top: Option<bool>) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_size(LogicalSize::new(width, height));
+        let size = LogicalSize::new(width, height);
+        let _ = win.set_min_size(None::<LogicalSize<f64>>);
+        let _ = win.set_max_size(None::<LogicalSize<f64>>);
+        let _ = win.set_size(size);
+        let _ = win.set_min_size(Some(size));
+        let _ = win.set_max_size(Some(size));
         if dock_top.unwrap_or(false) {
             if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
                 let sf = mon.scale_factor();
