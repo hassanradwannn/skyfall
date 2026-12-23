@@ -111,11 +111,15 @@ def _run_cli(argv: list[str], timeout: float = 8.0) -> tuple[int, str]:
     import os
 
     env = os.environ.copy()
-    if os.name != "nt" and not env.get("DBUS_SESSION_BUS_ADDRESS"):
+    if os.name != "nt":
         uid = os.getuid() if hasattr(os, "getuid") else 1000
         bus = f"/run/user/{uid}/bus"
-        if os.path.exists(bus):
+        if not env.get("DBUS_SESSION_BUS_ADDRESS") and os.path.exists(bus):
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+        # Strip SSH_* vars when desktop keyring is available so `agy models` reads GNOME Keyring
+        if env.get("DBUS_SESSION_BUS_ADDRESS") or env.get("DISPLAY"):
+            for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+                env.pop(k, None)
     try:
         r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
         return r.returncode, (r.stdout or "").strip()
@@ -147,20 +151,26 @@ def parse_agy_models_output(raw: str) -> list[ModelEntry]:
     except ValueError:
         pass
 
-    # Parse table/bullet text output from `agy models`
+    # Parse table/bullet/tab-separated output from `agy models`
     out = []
     seen: set[str] = set()
     for line in raw.splitlines():
         clean = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
-        if not clean or clean.startswith(("-", "=", "─", "Model", "NAME", "ID", "Available")):
+        if not clean:
+            continue
+        low = clean.lower()
+        if (
+            clean.startswith(("-", "=", "─"))
+            or low.startswith(("fetching", "loading", "error:", "warning:", "available", "model ", "name ", "id "))
+        ):
             continue
         clean = clean.lstrip("•*->✓● ").strip()
-        # Split on 2+ spaces or tab/pipe
-        cols = [c.strip() for c in re.split(r"\s{2,}|\t|\|", clean) if c.strip()]
+        # Split on tab, pipe, or 2+ spaces
+        cols = [c.strip() for c in re.split(r"\t|\s{2,}|\|", clean) if c.strip()]
         if not cols:
             continue
         mid = cols[0]
-        if len(mid) < 2 or mid in seen or mid.lower() in ("model", "models", "name"):
+        if len(mid) < 2 or " " in mid or mid in seen or mid.lower() in ("model", "models", "name"):
             continue
         seen.add(mid)
         label = cols[1] if len(cols) > 1 and not cols[1].startswith("(") else mid
@@ -179,12 +189,11 @@ async def list_models_for_vendor(vendor: str, config: Config) -> ModelListResult
         exe = find_agy(config.agy_bin)
         if not exe:
             return _fallback(v, "Install Antigravity CLI (`agy`) to pull your plan's live models.")
-        for argv in ([exe, "models", "--json"], [exe, "models"]):
-            rc, out = await asyncio.to_thread(_run_cli, argv, 8.0)
-            if rc == 0 and out:
-                parsed = parse_agy_models_output(out)
-                if parsed:
-                    return ModelListResult(v, parsed, "live", f"{len(parsed)} models from agy CLI")
+        rc, out = await asyncio.to_thread(_run_cli, [exe, "models"], 10.0)
+        if rc == 0 and out:
+            parsed = parse_agy_models_output(out)
+            if parsed:
+                return ModelListResult(v, parsed, "live", f"{len(parsed)} live models from Antigravity")
         return _fallback(v, "Sign in with `agy login` to query live Antigravity models.")
 
     # 2. Ollama (local HTTP `/api/tags`)

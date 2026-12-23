@@ -1,6 +1,6 @@
 [package]
 name = "skyfall-desktop"
-version = "0.2.0"
+version = "0.2.1"
 description = "Skyfall cross-platform Skydive-class desktop agent (Windows, Linux, macOS)"
 authors = ["Skyfall Contributors"]
 edition = "2021"

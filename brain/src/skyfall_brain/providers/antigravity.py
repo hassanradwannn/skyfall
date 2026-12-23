@@ -124,11 +124,16 @@ class ProcessACPTransport(ACPTransport):
 
     async def start(self) -> None:
         env = os.environ.copy()
-        if os.name != "nt" and not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        if os.name != "nt":
             uid = os.getuid() if hasattr(os, "getuid") else 1000
             bus = f"/run/user/{uid}/bus"
-            if os.path.exists(bus):
+            if not env.get("DBUS_SESSION_BUS_ADDRESS") and os.path.exists(bus):
                 env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+            # agy skips desktop GNOME Keyring whenever SSH_* env vars are present;
+            # strip them when a local desktop keyring bus is available.
+            if env.get("DBUS_SESSION_BUS_ADDRESS") or env.get("DISPLAY"):
+                for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
+                    env.pop(k, None)
         try:
             self.proc = await asyncio.create_subprocess_exec(
                 *self.argv,
@@ -324,6 +329,16 @@ async def _shared_client(
     return client
 
 
+async def _evict_client(argv: list[str]) -> None:
+    key = tuple(argv)
+    existing = _CLIENTS.pop(key, None)
+    if existing:
+        try:
+            await existing.close()
+        except Exception:
+            pass
+
+
 def _extract_chunk_text(update_params: dict[str, Any]) -> str:
     """Extract streaming text delta from an ACP `session/update` payload."""
     upd = update_params.get("update") or update_params
@@ -378,25 +393,42 @@ class AntigravityProvider:
         sess_result: Any,
     ) -> None:
         """Select requested model & reasoning effort via ACP RPC after `session/new`."""
-        wanted = self.raw_model.lower()
+        wanted = self.raw_model.lower().strip()
+        effort_suffix = "xhigh" if self.effort == "max" else (self.effort or "low").lower()
         target_model_id: str | None = None
         if isinstance(sess_result, dict):
             models_obj = sess_result.get("models") or {}
             avail = models_obj.get("availableModels") or []
             if isinstance(avail, list):
+                # 1. Exact modelId match (e.g. user picked `gemini-4-hydrogen-low` from live catalog)
                 for m in avail:
-                    if not isinstance(m, dict):
-                        continue
-                    mid = str(m.get("modelId") or m.get("id") or "")
-                    name = str(m.get("name") or "").lower()
-                    if wanted and (
-                        mid.lower() == wanted
-                        or wanted in mid.lower()
-                        or wanted in name
-                        or self.resolved_model.lower() in name
-                    ):
-                        target_model_id = mid
-                        break
+                    if isinstance(m, dict):
+                        mid = str(m.get("modelId") or m.get("id") or "")
+                        if mid.lower() == wanted:
+                            target_model_id = mid
+                            break
+                # 2. Family + effort match (e.g. `hydrogen` + `low` -> `gemini-4-hydrogen-low`)
+                if not target_model_id and wanted:
+                    for m in avail:
+                        if not isinstance(m, dict):
+                            continue
+                        mid = str(m.get("modelId") or m.get("id") or "")
+                        name = str(m.get("name") or "").lower()
+                        if (wanted in mid.lower() or wanted in name) and (
+                            mid.lower().endswith(f"-{effort_suffix}") or f"({effort_suffix})" in name
+                        ):
+                            target_model_id = mid
+                            break
+                # 3. Any substring family match
+                if not target_model_id and wanted:
+                    for m in avail:
+                        if not isinstance(m, dict):
+                            continue
+                        mid = str(m.get("modelId") or m.get("id") or "")
+                        name = str(m.get("name") or "").lower()
+                        if wanted in mid.lower() or wanted in name or self.resolved_model.lower() in name:
+                            target_model_id = mid
+                            break
 
         if target_model_id:
             try:
@@ -435,15 +467,29 @@ class AntigravityProvider:
         max_tokens: int = 800,
     ) -> AsyncIterator[str]:
         self.timing = StreamTiming()
-        client = await _shared_client(self._build_argv(), self._transport_factory)
+        argv = self._build_argv()
+        client = await _shared_client(argv, self._transport_factory)
         self.timing.mark_headers()
 
-        # Start a clean ephemeral ACP session in a temp dir so workspace tools stay idle
-        sess = await client.request(
-            "session/new",
-            {"cwd": tempfile.gettempdir(), "mcpServers": []},
-            timeout=30.0,
-        )
+        # Start a clean ephemeral ACP session; if a warm client started before `agy login`,
+        # evict it and retry once with a fresh ACP process so fresh credentials take effect immediately!
+        try:
+            sess = await client.request(
+                "session/new",
+                {"cwd": tempfile.gettempdir(), "mcpServers": []},
+                timeout=30.0,
+            )
+        except ProviderError as exc:
+            if "auth" in str(exc).lower() and self._transport_factory is None:
+                await _evict_client(argv)
+                client = await _shared_client(argv, self._transport_factory)
+                sess = await client.request(
+                    "session/new",
+                    {"cwd": tempfile.gettempdir(), "mcpServers": []},
+                    timeout=30.0,
+                )
+            else:
+                raise
         session_id = str((sess or {}).get("sessionId") or "")
         if not session_id:
             raise ProviderError("`agy acp` did not return a sessionId")

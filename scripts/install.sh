@@ -74,6 +74,7 @@ export PATH="\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH"
 if [ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "/run/user/\$(id -u)/bus" ]; then
   export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/\$(id -u)/bus"
 fi
+unset SSH_CONNECTION SSH_CLIENT SSH_TTY
 # Cleanly replace any stale Skyfall instance so updates always take effect immediately
 pkill -f "[s]kyfall-desktop" 2>/dev/null || true
 pkill -f "skyfall_brain serve" 2>/dev/null || true

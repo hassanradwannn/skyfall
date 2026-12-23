@@ -174,7 +174,7 @@ def test_updater_semver_and_status():
     assert _parse_semver("1.0.0") > _parse_semver("0.9.9")
     upd = SkyfallUpdater()
     d = upd.status.to_dict()
-    assert d["current_version"] == "0.2.0"
+    assert d["current_version"] == "0.2.1"
     assert d["install_kind"] in ("source", "release")
 
 
@@ -182,13 +182,18 @@ def test_parse_agy_models_and_catalog_fake():
     from skyfall_brain.providers.catalog import list_models_for_vendor, parse_agy_models_output
 
     table = """
-    NAME            DISPLAY
-    hydrogen        Gemini 4 Hydrogen
-    neon            Gemini 4 Neon
+    Fetching available models...
+    gemini-4-hydrogen-low\tGemini Hydrogen (Low)
+    gemini-helium-medium\tGemini Helium (Medium)
+    gemini-4-neon-high\tGemini Neon (High)
     """
     parsed = parse_agy_models_output(table)
-    assert [m.id for m in parsed] == ["hydrogen", "neon"]
-    assert parsed[0].label == "Gemini 4 Hydrogen"
+    assert [m.id for m in parsed] == [
+        "gemini-4-hydrogen-low",
+        "gemini-helium-medium",
+        "gemini-4-neon-high",
+    ]
+    assert parsed[0].label == "Gemini Hydrogen (Low)"
 
     res = asyncio.run(list_models_for_vendor("fake", Config()))
     assert res.source == "live"
