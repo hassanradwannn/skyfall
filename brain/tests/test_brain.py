@@ -130,7 +130,7 @@ class _BackgroundNeedsForegroundDriver(CuaDriverBridge):
 
 async def test_loop_asks_foreground_and_retries_when_approved():
     events: list[tuple[str, dict[str, Any]]] = []
-    cfg = Config(provider="fake:demo", mode=ExecutionMode.BACKGROUND)
+    cfg = Config(provider="fake:demo", mode=ExecutionMode.BACKGROUND, ask_before_foreground=True)
     driver = _BackgroundNeedsForegroundDriver()
     frames = FrameRingBuffer()
 
@@ -174,7 +174,7 @@ def test_updater_semver_and_status():
     assert _parse_semver("1.0.0") > _parse_semver("0.9.9")
     upd = SkyfallUpdater()
     d = upd.status.to_dict()
-    assert d["current_version"] == "0.2.2"
+    assert d["current_version"] == "0.2.3"
     assert d["install_kind"] in ("source", "release")
 
 

@@ -127,12 +127,29 @@ class CuaDriverBridge:
                 timeout=15.0,
             )
             await self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-            # Disable cua-driver's own cursor overlay when Skyfall renders the Cloud Cursor
+            self.connected = True
+            # Start our named cua-driver session FIRST, then disable cua-driver's red cursor
+            # overlay so ONLY Skyfall's black stalkless cursor is shown (and zero extra 600ms glide delay)!
             try:
-                await self.call_tool("set_agent_cursor_enabled", {"enabled": False, "session": self.session_label})
+                await self.call_tool(
+                    "start_session",
+                    {
+                        "session": self.session_label,
+                        "cursor_badge": {"show_session_label": False},
+                        "cursor_motion": {"timing": "native", "glide_duration_ms": 1},
+                    },
+                    timeout=5.0,
+                )
             except Exception:
                 pass
-            self.connected = True
+            try:
+                await self.call_tool(
+                    "set_agent_cursor_enabled",
+                    {"enabled": False, "session": self.session_label},
+                    timeout=5.0,
+                )
+            except Exception:
+                pass
             # Read screen bounds & initial window list asynchronously
             try:
                 sc = (await self.call_tool("get_screen_size", {"session": self.session_label}, timeout=3.0)).get("structuredContent") or {}
@@ -275,11 +292,16 @@ class CuaDriverBridge:
                 )
                 activated = True
             if activated:
+                b = matched.get("bounds") or matched
+                cx = int((b.get("x") or 0) + (b.get("width") or 400) / 2)
+                cy = int((b.get("y") or 0) + (b.get("height") or 300) / 2)
                 return ActionResult(
                     ok=True,
                     route="window_activate",
                     effect="confirmed",
                     message=f"Activated {matched.get('title') or matched.get('app_name')}",
+                    target_x=cx,
+                    target_y=cy,
                 )
         elif sys.platform == "win32" and pid is not None:
             args: dict[str, Any] = {"pid": int(pid), "session": self.session_label}

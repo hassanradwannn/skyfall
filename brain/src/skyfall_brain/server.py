@@ -37,11 +37,32 @@ MEDIA_HEADER = struct.Struct("<2sBBHHIB")
 async def handle_session(ws: Any, config: Config) -> None:
     session_id = uuid.uuid4().hex[:10]
 
-    # Load persisted UI settings & apply saved API keys to runtime config
+    # Load persisted UI settings & apply saved values to runtime config
     ui_settings = load_ui_settings(config)
     for vendor, key_val in (ui_settings.get("api_keys") or {}).items():
         if isinstance(key_val, str) and key_val.strip():
             config.extra_keys[vendor] = key_val.strip()
+    if isinstance(ui_settings.get("provider"), str) and ui_settings["provider"]:
+        config.provider = ui_settings["provider"]
+    if isinstance(ui_settings.get("mode"), str):
+        try:
+            config.mode = ExecutionMode(ui_settings["mode"])
+        except ValueError:
+            pass
+    if isinstance(ui_settings.get("effort"), str) and ui_settings["effort"] in ("low", "medium", "high", "max"):
+        config.effort = ui_settings["effort"]
+    if isinstance(ui_settings.get("cursor_pace"), str):
+        config.cursor_pace = ui_settings["cursor_pace"]
+    if isinstance(ui_settings.get("ask_before_foreground"), bool):
+        config.ask_before_foreground = ui_settings["ask_before_foreground"]
+    if isinstance(ui_settings.get("speak_replies"), bool):
+        config.speak_replies = ui_settings["speak_replies"]
+    if isinstance(ui_settings.get("stt"), str):
+        config.stt = ui_settings["stt"]
+    if isinstance(ui_settings.get("stt_language"), str):
+        config.stt_language = ui_settings["stt_language"]
+    if isinstance(ui_settings.get("tts"), str):
+        config.tts = ui_settings["tts"]
 
     frames = FrameRingBuffer(maxlen=6)
     capturer = BackgroundCapturer(frames, fps=1.5)

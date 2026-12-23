@@ -24,7 +24,7 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
         "stt": cfg.stt,
         "stt_language": cfg.stt_language,
         "tts": cfg.tts,
-        "ask_before_foreground": True,
+        "ask_before_foreground": False,
         "always_show_bubbles": True,
         "auto_check_updates": True,
         "shortcuts": {
@@ -82,6 +82,8 @@ def save_ui_settings(patch: dict[str, Any], cfg: Config) -> dict[str, Any]:
         cfg.effort = current["effort"]
     if isinstance(current.get("cursor_pace"), str):
         cfg.cursor_pace = current["cursor_pace"]
+    if isinstance(current.get("ask_before_foreground"), bool):
+        cfg.ask_before_foreground = current["ask_before_foreground"]
     if isinstance(current.get("speak_replies"), bool):
         cfg.speak_replies = current["speak_replies"]
     if isinstance(current.get("stt"), str):

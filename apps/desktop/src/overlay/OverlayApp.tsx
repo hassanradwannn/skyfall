@@ -37,13 +37,13 @@ export const OverlayApp: React.FC = () => {
   const flightRef = useRef<FlightPath | null>(null);
   const bubbleFadeTimer = useRef<number | null>(null);
 
-  // 60-120fps smooth Bézier cursor flight loop
+  // 60-120fps smooth Bézier cursor flight loop (use performance.now() directly so WebKit2GTK rAF epoch mismatches never freeze flight!)
   useEffect(() => {
     let rafId = 0;
-    const tick = (now: number) => {
+    const tick = () => {
       const flight = flightRef.current;
       if (flight) {
-        const sample = sampleFlight(flight, now);
+        const sample = sampleFlight(flight, performance.now());
         posRef.current = sample.point;
         setPos(sample.point);
         setAngleDeg(sample.angleDeg);

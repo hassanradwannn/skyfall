@@ -243,10 +243,10 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let updates_item =
         MenuItem::with_id(app, "updates", "Check for Updates…", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
-    let mode_bg =
-        MenuItem::with_id(app, "mode_bg", "Mode: Background (Default)", true, None::<&str>)?;
     let mode_drive =
-        MenuItem::with_id(app, "mode_drive", "Mode: Visible Drive", true, None::<&str>)?;
+        MenuItem::with_id(app, "mode_drive", "Mode: Visible Drive (Default)", true, None::<&str>)?;
+    let mode_bg =
+        MenuItem::with_id(app, "mode_bg", "Mode: Background", true, None::<&str>)?;
     let mode_guide =
         MenuItem::with_id(app, "mode_guide", "Mode: Guide (Draw Only)", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
@@ -469,7 +469,7 @@ pub fn run() {
         .manage(BrainState {
             tx: Mutex::new(None),
             _sidecar: Mutex::new(None),
-            current_mode: Mutex::new("background".into()),
+            current_mode: Mutex::new("drive".into()),
         })
         .setup(move |app| {
             // Only configure click-through at startup on non-Linux; on Linux GTK3,

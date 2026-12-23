@@ -382,8 +382,11 @@ class SkyfallLoop:
                 await self.emit("bubble.stream", {"text": "Cancelled.", "streaming": False})
                 return
 
-        tx = el.x if el else cmd.args.get("x")
-        ty = el.y if el else cmd.args.get("y")
+        tx = el.x if el else (cmd.args.get("x") if "x" in cmd.args else cmd.args.get("x1"))
+        ty = el.y if el else (cmd.args.get("y") if "y" in cmd.args else cmd.args.get("y1"))
+        pace_wait_s = {"fastest": 0.14, "balanced": 0.28, "deliberate": 0.44}.get(
+            self.config.cursor_pace, 0.28
+        )
         if isinstance(tx, int) and isinstance(ty, int) and tx >= 0 and ty >= 0:
             await self.emit(
                 "cursor.move",
@@ -394,6 +397,8 @@ class SkyfallLoop:
                     "drive_physical": self.mode == ExecutionMode.DRIVE,
                 },
             )
+            # Let Skyfall's stalkless cursor visibly finish gliding onto the button before clicking!
+            await asyncio.sleep(pace_wait_s)
             if cmd.op in ("click", "double", "press_el"):
                 await self.emit("cursor.click_fx", {"x": tx, "y": ty})
 
@@ -402,12 +407,32 @@ class SkyfallLoop:
 
         delivery = (
             "foreground"
-            if (self.mode == ExecutionMode.DRIVE or self._session_fg_grant or self._task_fg_grant)
+            if (
+                self.mode == ExecutionMode.DRIVE
+                or not self.config.ask_before_foreground
+                or self._session_fg_grant
+                or self._task_fg_grant
+            )
             else "background"
         )
         result = await self.driver.execute(cmd, delivery_mode=delivery)
 
+        if cmd.op == "drag" and isinstance(cmd.args.get("x2"), int) and isinstance(cmd.args.get("y2"), int):
+            await self.emit(
+                "cursor.move",
+                {"x": cmd.args["x2"], "y": cmd.args["y2"], "pace": self.config.cursor_pace},
+            )
+            await asyncio.sleep(pace_wait_s)
+        elif cmd.op == "open" and result.ok and result.target_x is not None and result.target_y is not None:
+            await self.emit(
+                "cursor.move",
+                {"x": result.target_x, "y": result.target_y, "pace": self.config.cursor_pace},
+            )
+
         if not result.ok and result.needs_foreground:
+            if not self.config.ask_before_foreground:
+                await self.driver.execute(cmd, delivery_mode="foreground")
+                return
             grant = await self._ask_foreground(
                 reason=result.message or "This button blocks background clicks.",
                 x=tx if isinstance(tx, int) else None,

@@ -62,7 +62,8 @@ class Config:
     provider: str = "antigravity:hydrogen"
     live_provider: str = "gemini-live:gemini-4-live"
     decider: str = "local"
-    mode: ExecutionMode = ExecutionMode.BACKGROUND
+    mode: ExecutionMode = ExecutionMode.DRIVE
+    ask_before_foreground: bool = False
     stt: str = "parakeet:v3"
     stt_language: str = ""
     tts: str = "kokoro"          # "kokoro" | "cartesia" | "none"
@@ -93,6 +94,7 @@ class Config:
                 "provider",
                 "live_provider",
                 "decider",
+                "ask_before_foreground",
                 "stt",
                 "stt_language",
                 "tts",
