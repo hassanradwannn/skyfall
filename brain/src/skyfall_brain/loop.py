@@ -1,12 +1,14 @@
 """Core Skyfall Brain Loop:
 - Tier 0: Instant local command reflex (<25ms, zero LLM)
 - Tier 1/2: Streaming line-by-line DSL execution + real-time typed response bubbles
-- Background-first via embedded cua-driver with inline Ask-Before-Foreground escalation!
+- Background-first via embedded cua-driver with 100% HANDS-FREE voice foreground approval
+- Double-tap Esc cancels everything running and returns immediately to Idle!
 """
 
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import uuid
 from typing import Any, Awaitable, Callable
@@ -24,7 +26,11 @@ from .types import CursorState, ElementInfo, ExecutionMode, ForegroundGrant, Mes
 
 EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
 
-SYSTEM_PROMPT_TEMPLATE = """You are Skyfall, an ultra-fast desktop AI agent running on {platform}.
+_ALLOW_TASK_RE = re.compile(r"\b(allow\s+for\s+task|allow\s+all|always|for\s+this\s+task)\b", re.I)
+_ALLOW_RE = re.compile(r"\b(allow|yes|yeah|yep|go\s+ahead|sure|ok|okay|do\s+it|approve|proceed|click\s+it)\b", re.I)
+_DENY_RE = re.compile(r"\b(no|nope|cancel|stop|deny|don'?t|skip|keep\s+background|never\s*mind)\b", re.I)
+
+SYSTEM_PROMPT_TEMPLATE = """You are Skyfall, an ultra-fast hands-free desktop AI agent running on {platform}.
 You control the computer by emitting ONE command per line using this exact grammar:
 
   say "short conversational reply shown in the cursor speech bubble"
@@ -47,7 +53,7 @@ You control the computer by emitting ONE command per line using this exact gramm
   done "brief completion summary"
 
 Rules:
-- Always start with a short, friendly `say "..."` line so the user sees your live typed response bubble right next to your cursor immediately.
+- Always start with a short, calm `say "..."` line so the user sees your live typed response bubble right next to your cursor immediately.
 - Prefer accessibility element indices `#N` (e.g. `press #4`, `type #2 "hello"`) when an element matches, because they run cleanly in Background Mode without stealing mouse focus.
 - Use `{primary}` as the primary modifier key on {platform}.
 - In Guide mode, NEVER emit click/type/press/open; only use `say`, `move`, `point`, `circle`, `arrow`, `highlight`, and `done`.
@@ -103,20 +109,49 @@ class SkyfallLoop:
                 grant = ForegroundGrant.DENY
             fut.set_result(grant)
 
+    def _try_resolve_pending_by_voice(self, text: str) -> bool:
+        """Hands-free voice/text approval: resolves waiting foreground or confirm prompts
+        when the user says 'Allow', 'Yes', 'Allow for task', 'No', or 'Cancel'."""
+        if self._pending_fg:
+            req_id = next(iter(self._pending_fg.keys()))
+            if _DENY_RE.search(text):
+                self.resolve_foreground(req_id, "deny")
+                return True
+            if _ALLOW_TASK_RE.search(text):
+                self.resolve_foreground(req_id, "task")
+                return True
+            if _ALLOW_RE.search(text):
+                self.resolve_foreground(req_id, "once")
+                return True
+
+        if self._pending_confirms:
+            req_id = next(iter(self._pending_confirms.keys()))
+            if _DENY_RE.search(text):
+                self.resolve_confirm(req_id, False)
+                return True
+            if _ALLOW_RE.search(text):
+                self.resolve_confirm(req_id, True)
+                return True
+
+        return False
+
     async def cancel(self, reason: str = "user") -> None:
-        """Emergency stop (Esc x2, Stop button, or physical takeover)."""
+        """Double-Esc / Emergency Stop: cancel everything running and return straight to Idle."""
         self._cancel_event.set()
         self.tts.stop()
         for fut in list(self._pending_confirms.values()):
             if not fut.done():
                 fut.set_result(False)
+        self._pending_confirms.clear()
         for fut in list(self._pending_fg.values()):
             if not fut.done():
                 fut.set_result(ForegroundGrant.DENY)
+        self._pending_fg.clear()
         if self._active_task and not self._active_task.done():
             self._active_task.cancel()
-        await self.emit("cursor.state", {"state": CursorState.PAUSED.value, "label": f"Stopped ({reason})"})
         await self.emit("guide.clear", {})
+        await self.emit("bubble.clear", {})
+        await self.emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
 
     async def handle_utterance(
         self,
@@ -125,6 +160,10 @@ class SkyfallLoop:
         pointer_x: int | None = None,
         pointer_y: int | None = None,
     ) -> None:
+        # Hands-free voice/text approval check BEFORE starting a new task!
+        if self._try_resolve_pending_by_voice(text):
+            return
+
         if self._active_task and not self._active_task.done():
             await self.cancel("replaced")
         self._cancel_event.clear()
@@ -171,7 +210,6 @@ class SkyfallLoop:
         t_obs = time.monotonic()
         elements = list(self.driver.elements.values())
         if not elements and self.driver.connected:
-            # First-ever turn: kick off a non-blocking warm refresh so subsequent turns are 0 ms
             asyncio.create_task(self.driver.refresh_elements())
         latest_frame = self.frames.latest
         clock.observe_ms = round((time.monotonic() - t_obs) * 1000.0, 2)
@@ -212,8 +250,6 @@ class SkyfallLoop:
                 if self._cancel_event.is_set():
                     return
                 raw_accum += delta
-                # Live-stream conversational text into the floating black speech bubble
-                # even before a newline completes if the model is writing a `say "..."` or plain reply!
                 live_say = _extract_live_say_preview(raw_accum)
                 if live_say is not None:
                     await self.emit("bubble.stream", {"text": live_say, "streaming": True})
@@ -230,8 +266,6 @@ class SkyfallLoop:
                 executed_any_command = True
                 await self._dispatch_command(cmd)
 
-            # If a model replied with natural conversational prose instead of DSL lines,
-            # still present it cleanly inside the floating response bubble!
             if not executed_any_command and raw_accum.strip():
                 clean = raw_accum.strip()
                 await self.emit("bubble.stream", {"text": clean, "streaming": False})
@@ -251,7 +285,6 @@ class SkyfallLoop:
         if self._cancel_event.is_set():
             return
 
-        # Overlay / conversational commands
         if cmd.op == "say":
             msg = str(cmd.args.get("text") or "")
             await self.emit("bubble.stream", {"text": msg, "streaming": False})
@@ -300,7 +333,6 @@ class SkyfallLoop:
             await self.emit("guide.draw", {"shape": cmd.op, **cmd.args})
             return
 
-        # Acting commands: resolve element & run Safety Gate
         el: ElementInfo | None = None
         if cmd.op in ("press_el", "type_el", "focus_el"):
             el = self.driver.elements.get(int(cmd.args["index"]))
@@ -319,7 +351,6 @@ class SkyfallLoop:
                 await self.emit("bubble.stream", {"text": "Cancelled.", "streaming": False})
                 return
 
-        # Animate the Skyfall Cloud Cursor to the target point BEFORE executing!
         tx = el.x if el else cmd.args.get("x")
         ty = el.y if el else cmd.args.get("y")
         if isinstance(tx, int) and isinstance(ty, int) and tx >= 0 and ty >= 0:
@@ -338,13 +369,16 @@ class SkyfallLoop:
         if self.mode == ExecutionMode.DRY_RUN:
             return
 
-        # Background-first delivery, with explicit Ask-Before-Foreground escalation!
-        delivery = "foreground" if (self.mode == ExecutionMode.DRIVE or self._session_fg_grant or self._task_fg_grant) else "background"
+        delivery = (
+            "foreground"
+            if (self.mode == ExecutionMode.DRIVE or self._session_fg_grant or self._task_fg_grant)
+            else "background"
+        )
         result = await self.driver.execute(cmd, delivery_mode=delivery)
 
         if not result.ok and result.needs_foreground:
             grant = await self._ask_foreground(
-                reason=result.message or "This window requires foreground access to receive clicks or typing.",
+                reason=result.message or "This button blocks background clicks.",
                 x=tx if isinstance(tx, int) else None,
                 y=ty if isinstance(ty, int) else None,
             )
@@ -355,7 +389,6 @@ class SkyfallLoop:
                 self._task_fg_grant = True
             elif grant == ForegroundGrant.SESSION:
                 self._session_fg_grant = True
-            # Retry ONLY this action in foreground mode
             await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
             await self.driver.execute(cmd, delivery_mode="foreground")
 
@@ -363,11 +396,15 @@ class SkyfallLoop:
         req_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         self._pending_confirms[req_id] = fut
-        await self.emit("cursor.state", {"state": CursorState.WAITING.value, "label": "Confirm"})
+        prompt_text = f"{summary} Say 'Allow' to continue, or 'Cancel'."
+        await self.emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
+        await self.emit("bubble.stream", {"text": prompt_text, "streaming": True})
+        await self.emit("voice.listen_request", {"id": req_id, "reason": "confirm"})
         await self.emit(
             "confirm.request",
             {"id": req_id, "summary": summary, "timeout_s": 24, "require_physical": require_physical},
         )
+        await self.tts.speak(prompt_text)
         try:
             async with asyncio.timeout(25.0):
                 return await fut
@@ -376,14 +413,20 @@ class SkyfallLoop:
             return False
 
     async def _ask_foreground(self, *, reason: str, x: int | None, y: int | None) -> ForegroundGrant:
+        """Hands-free foreground ask: types directly into the black speech bubble and
+        listens for spoken 'Allow' / 'Allow for task' / 'Cancel'."""
         req_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future[ForegroundGrant] = asyncio.get_running_loop().create_future()
         self._pending_fg[req_id] = fut
-        await self.emit("cursor.state", {"state": CursorState.WAITING.value, "label": "Foreground?"})
+        prompt_text = "This blocks background clicks. Say 'Allow' to click in the foreground."
+        await self.emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
+        await self.emit("bubble.stream", {"text": prompt_text, "streaming": True})
+        await self.emit("voice.listen_request", {"id": req_id, "reason": "foreground"})
         await self.emit(
             "foreground.request",
             {"id": req_id, "reason": reason, "x": x, "y": y, "timeout_s": 24},
         )
+        await self.tts.speak(prompt_text)
         try:
             async with asyncio.timeout(25.0):
                 return await fut
@@ -393,7 +436,6 @@ class SkyfallLoop:
 
 
 def _extract_live_say_preview(raw_accum: str) -> str | None:
-    """Extract live partial text for the floating speech bubble while streaming."""
     last_line = raw_accum.rsplit("\n", 1)[-1].lstrip()
     if last_line.lower().startswith("say "):
         content = last_line[4:].lstrip()
@@ -402,8 +444,24 @@ def _extract_live_say_preview(raw_accum: str) -> str | None:
         if content.endswith('"'):
             content = content[:-1]
         return content
-    # If the model is answering directly in prose (doesn't start with a DSL verb)
-    verbs = ("move ", "click ", "double ", "drag ", "scroll ", "type ", "press ", "open ", "wait ", "done ", "circle ", "arrow ", "highlight ", "point ", "clear", "numbers")
+    verbs = (
+        "move ",
+        "click ",
+        "double ",
+        "drag ",
+        "scroll ",
+        "type ",
+        "press ",
+        "open ",
+        "wait ",
+        "done ",
+        "circle ",
+        "arrow ",
+        "highlight ",
+        "point ",
+        "clear",
+        "numbers",
+    )
     if last_line and not last_line.lower().startswith(verbs) and not last_line.startswith("```"):
         if len(last_line) >= 3:
             return last_line

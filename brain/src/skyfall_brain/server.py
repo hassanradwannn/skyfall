@@ -90,6 +90,7 @@ async def handle_session(ws: Any, config: Config) -> None:
         return {
             "platform": config.platform,
             "provider": loop.provider_spec,
+            "effort": config.effort,
             "mode": loop.mode.value,
             "driver_connected": driver_ok,
             "cua_driver_path": find_cua_driver(config.cua_driver_bin) or "",
@@ -107,6 +108,7 @@ async def handle_session(ws: Any, config: Config) -> None:
             "platform": config.platform,
             "mode": loop.mode.value,
             "provider": loop.provider_spec,
+            "effort": config.effort,
             "driver_connected": driver_ok,
         },
     )

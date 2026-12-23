@@ -1,10 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { Mic, Settings, Square } from "lucide-react";
+import { SkyfallLogo } from "../shared/SkyfallLogo";
 import { OnboardingFlow } from "./OnboardingFlow";
 import { SettingsPane, type TabId } from "./SettingsPane";
 import {
   DEFAULT_SHORTCUTS,
+  splitProviderSpec,
   type BrainEnvelope,
   type ClockTelemetry,
   type DiagnosticsState,
@@ -18,6 +21,7 @@ type ViewMode = "bar" | "settings" | "onboarding";
 const INITIAL_SETTINGS: SkyfallSettings = {
   onboarded: false,
   provider: "antigravity:hydrogen",
+  effort: "low",
   mode: "background",
   cursor_pace: "balanced",
   speak_replies: false,
@@ -42,21 +46,37 @@ export const BarApp: React.FC = () => {
   const [connected, setConnected] = useState(false);
   const [listening, setListening] = useState(false);
   const [lastClock, setLastClock] = useState<ClockTelemetry | null>(null);
-  const [statusMsg, setStatusMsg] = useState("Background Mode · Ready");
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<any>(null);
+  const lastEscRef = useRef<number>(0);
 
-  // Dynamically resize the main window to match Bar vs Settings vs Onboarding
+  // Dynamically size window to match compact Command Bar vs Onboarding vs Settings Studio
   useEffect(() => {
     if (view === "bar") {
-      invoke("resize_main_window", { width: 540, height: 106 }).catch(() => {});
+      invoke("resize_main_window", { width: 580, height: 64 }).catch(() => {});
     } else if (view === "onboarding") {
-      invoke("resize_main_window", { width: 650, height: 560 }).catch(() => {});
+      invoke("resize_main_window", { width: 640, height: 540 }).catch(() => {});
     } else {
-      invoke("resize_main_window", { width: 700, height: 540 }).catch(() => {});
+      invoke("resize_main_window", { width: 720, height: 540 }).catch(() => {});
     }
   }, [view]);
+
+  // Double-tap Escape returns Skyfall straight to Idle and cancels anything running
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const now = Date.now();
+      if (now - lastEscRef.current <= 700) {
+        lastEscRef.current = 0;
+        stopAll("double_escape");
+      } else {
+        lastEscRef.current = now;
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     const unlistenBrain = listen<BrainEnvelope>("skyfall://brain-event", (ev) => {
@@ -64,7 +84,6 @@ export const BarApp: React.FC = () => {
       const d = msg.data || {};
       if (msg.type === "session.created") {
         setConnected(true);
-        setStatusMsg(`${String(d.mode || "background").toUpperCase()} · ${String(d.provider || "")}`);
       } else if (msg.type === "settings.state") {
         const incoming = d as unknown as Partial<SkyfallSettings>;
         setSettings((prev) => ({
@@ -93,9 +112,9 @@ export const BarApp: React.FC = () => {
         }));
       } else if (msg.type === "telemetry.clock") {
         setLastClock(d as unknown as ClockTelemetry);
-      } else if (msg.type === "cursor.state") {
-        const lbl = String(d.label || "");
-        if (lbl) setStatusMsg(lbl);
+      } else if (msg.type === "voice.listen_request") {
+        // Hands-free voice approval: auto-open mic so the user just says "Allow" or "Cancel"!
+        startVoice();
       }
     });
 
@@ -158,11 +177,11 @@ export const BarApp: React.FC = () => {
     await sendCommand(prompt);
   };
 
-  const stopAll = async () => {
+  const stopAll = async (reason = "bar_stop") => {
     stopVoice();
     await invoke("send_brain_event", {
       eventType: "input.cancel",
-      data: { reason: "bar_stop" },
+      data: { reason },
     }).catch(() => {});
   };
 
@@ -250,95 +269,85 @@ export const BarApp: React.FC = () => {
     );
   }
 
-  return (
-    <div className="bar-shell">
-      <div className="bar-main">
-        <div
-          className={`bar-dot ${connected ? "online" : "offline"}`}
-          data-tauri-drag-region
-          title={connected ? `Connected · ${settings.provider} (drag here to move)` : "Connecting to Skyfall Brain…"}
-          style={{ cursor: "grab" }}
-        />
+  const { vendor } = splitProviderSpec(settings.provider);
+  const providerLabel = vendor === "antigravity" ? "Antigravity" : vendor;
 
-        <form
-          className="bar-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            sendCommand();
+  return (
+    <div className="sf-bar">
+      <div className="sf-bar-drag" data-tauri-drag-region title="Drag to move Skyfall">
+        <SkyfallLogo size={20} />
+      </div>
+
+      <form
+        className="sf-bar-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          sendCommand();
+        }}
+      >
+        <input
+          ref={inputRef}
+          className="sf-bar-input"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          placeholder="Ask Skyfall anything…"
+          autoFocus
+        />
+      </form>
+
+      {(updater?.state === "available" || updater?.state === "ready_to_restart") ? (
+        <button
+          type="button"
+          className="sf-bar-pill sf-bar-pill-update"
+          onClick={() => {
+            setSettingsTab("system");
+            setView("settings");
           }}
         >
-          <input
-            ref={inputRef}
-            className="bar-input"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder={`Ask Skyfall… (${settings.shortcuts.toggle_bar})`}
-            autoFocus
-          />
-        </form>
-
-        <button
-          type="button"
-          className={`bar-icon-btn ${listening ? "mic-active" : ""}`}
-          onClick={() => (listening ? stopVoice() : startVoice())}
-          title="Speak to Skyfall"
-          aria-label="Toggle microphone"
-        >
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2">
-            <rect x="9" y="2" width="6" height="12" rx="3" />
-            <path d="M5 10a7 7 0 0 0 14 0" />
-            <line x1="12" y1="17" x2="12" y2="21" />
-          </svg>
+          {updater.state === "ready_to_restart" ? "Restart" : "Update"}
         </button>
+      ) : (
+        <span className="sf-bar-pill" data-tauri-drag-region>
+          <span className={`sf-conn-dot ${connected ? "online" : ""}`} />
+          {settings.mode} · {providerLabel}
+          {lastClock ? ` · ${Math.round(lastClock.total_ms)}ms` : ""}
+        </span>
+      )}
 
-        <button
-          type="button"
-          className="bar-icon-btn"
-          onClick={stopAll}
-          title={`Emergency Stop (${settings.shortcuts.emergency_stop})`}
-          aria-label="Stop"
-        >
-          <span className="bar-stop-sq" />
-        </button>
+      <span className="sf-bar-sep" />
 
-        <button
-          type="button"
-          className="bar-icon-btn"
-          onClick={() => setView("settings")}
-          title="Settings, Providers & Shortcuts"
-          aria-label="Settings"
-        >
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2">
-            <circle cx="12" cy="12" r="3" />
-            <path d="M12 2v3M12 19v3M4.93 4.93l2.12 2.12M16.95 16.95l2.12 2.12M2 12h3M19 12h3M4.93 19.07l2.12-2.12M16.95 7.05l2.12-2.12" />
-          </svg>
-        </button>
-      </div>
+      <button
+        type="button"
+        className={`sf-bar-icon ${listening ? "listening" : ""}`}
+        onClick={() => (listening ? stopVoice() : startVoice())}
+        title="Speak to Skyfall"
+        aria-label="Toggle microphone"
+      >
+        <Mic size={16} />
+      </button>
 
-      <div className="bar-footer">
-        <span className="bar-status" data-tauri-drag-region>{statusMsg}</span>
-        <div className="bar-pills">
-          {(updater?.state === "available" || updater?.state === "ready_to_restart") && (
-            <button
-              type="button"
-              className="bar-badge bar-badge-update"
-              onClick={() => {
-                setSettingsTab("system");
-                setView("settings");
-              }}
-            >
-              {updater.state === "ready_to_restart" ? "Restart to update" : "Update"}
-            </button>
-          )}
-          <span className="bar-badge">{settings.mode}</span>
-          <span className="bar-badge bar-badge-provider">{settings.provider}</span>
-          {lastClock && (
-            <span className="bar-badge bar-badge-speed">
-              T{lastClock.tier} · {Math.round(lastClock.total_ms)}ms
-            </span>
-          )}
-        </div>
-      </div>
+      <button
+        type="button"
+        className="sf-bar-icon"
+        onClick={() => stopAll("bar_stop")}
+        title="Cancel & return to idle (Esc × 2)"
+        aria-label="Stop"
+      >
+        <Square size={13} />
+      </button>
+
+      <button
+        type="button"
+        className="sf-bar-icon"
+        onClick={() => {
+          setSettingsTab("providers");
+          setView("settings");
+        }}
+        title="Settings"
+        aria-label="Settings"
+      >
+        <Settings size={16} />
+      </button>
     </div>
   );
 };

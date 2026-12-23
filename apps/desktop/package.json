@@ -9,8 +9,10 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@fontsource/montserrat": "^5.3.1",
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-global-shortcut": "^2.2.0",
+    "lucide-react": "^1.96.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

@@ -12,7 +12,7 @@ body,
   height: 100vh;
   overflow: hidden;
   background: transparent;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  font-family: "Montserrat", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -23,7 +23,6 @@ body,
   pointer-events: none;
 }
 
-/* Companion cursor positioning */
 .sf-cursor-anchor {
   position: fixed;
   top: 0;
@@ -37,248 +36,135 @@ body,
   position: relative;
   width: 0;
   height: 0;
-  transition: transform 90ms ease-out;
+  transition: transform 80ms ease-out;
 }
 
 .sf-cursor-root.sf-clicking .sf-pointer-svg {
-  transform: scale(0.84) translate(-1px, 2px);
+  transform: scale(0.86) translate(-1px, 2px);
 }
 
 .sf-cursor-root.sf-state-error {
-  animation: sf-shake 360ms ease-in-out;
-}
-
-/* Cloud bloom centered smoothly around the pointer arrow */
-.sf-cloud-aura {
-  position: absolute;
-  left: 11px;
-  top: 11px;
-  transform: translate(-50%, -50%);
-  animation: sf-cloud-breathe 2.6s ease-in-out infinite;
+  animation: sf-shake 340ms ease-in-out;
 }
 
 .sf-pointer-svg {
   position: relative;
   display: block;
-  transition: transform 110ms ease-out;
+  transition: transform 100ms ease-out, filter 180ms ease-out;
 }
 
-.sf-pointer-in-cloud {
-  transform: translate(-2px, -2px);
-}
-
-.sf-pointer-minimal {
-  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.55));
-}
-
-.sf-shimmer-rect {
-  animation: sf-shimmer-sweep 1.2s linear infinite;
-}
-
-/* Audio-reactive listening rings */
+/* Compact subtle listening ring */
 .sf-listen-ring {
   position: absolute;
   left: 11px;
   top: 11px;
-  width: 64px;
-  height: 64px;
+  width: 38px;
+  height: 38px;
   border-radius: 999px;
-  border: 2px solid rgba(90, 174, 255, 0.65);
+  border: 1.5px solid rgba(45, 127, 249, 0.55);
   transition: transform 80ms ease-out;
 }
 
-.sf-listen-ring-outer {
-  border-width: 1.5px;
-  border-color: rgba(90, 174, 255, 0.28);
-}
-
-/* Frosted dark Status Pill ("Working [■]") anchored directly under the cloud */
+/* Frosted dark status capsule ("■ Working" / "• Listening") directly below cursor */
 .sf-status-pill {
   position: absolute;
-  left: 11px;
-  top: 34px;
+  left: 12px;
+  top: 32px;
   transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 7px 5px 13px;
+  gap: 7px;
+  padding: 5px 12px 5px 9px;
   border-radius: 999px;
-  background: rgba(32, 34, 40, 0.86);
-  backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
-  color: rgba(244, 246, 250, 0.94);
-  font-size: 13px;
+  background: rgba(20, 21, 24, 0.88);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+  color: #f4f5f7;
+  font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
-  pointer-events: auto;
 }
 
-.sf-stop-btn {
-  width: 20px;
-  height: 20px;
+.sf-stop-indicator {
+  width: 15px;
+  height: 15px;
   border-radius: 999px;
-  border: none;
   background: #ffffff;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  cursor: pointer;
-  transition: transform 120ms ease-out, background 120ms ease-out;
-}
-
-.sf-stop-btn:hover {
-  transform: scale(1.08);
-  background: #e5e7eb;
 }
 
 .sf-stop-square {
+  width: 6px;
+  height: 6px;
+  border-radius: 1.5px;
+  background: #111214;
+}
+
+.sf-listen-dot {
   width: 8px;
   height: 8px;
-  border-radius: 2px;
-  background: #111318;
+  border-radius: 999px;
+  background: #2d7ff9;
+  box-shadow: 0 0 8px rgba(45, 127, 249, 0.85);
 }
 
-/* Jet-black Rounded Typed Response Speech Bubble (exact user screenshot look!) */
+/* Jet-Black Montserrat Speech Bubble (replies + hands-free voice asks!) */
 .sf-response-bubble {
   position: fixed;
-  max-width: 360px;
-  min-width: 120px;
-  padding: 14px 18px;
-  border-radius: 20px;
-  background: #050507;
-  color: #ffffff;
-  font-size: 16px;
+  max-width: 370px;
+  min-width: 130px;
+  padding: 13px 17px;
+  border-radius: 16px;
+  background: #08090b;
+  color: #f4f5f7;
+  font-size: 15px;
   font-weight: 600;
-  line-height: 1.38;
+  line-height: 1.42;
   letter-spacing: -0.01em;
   border: 1px solid rgba(255, 255, 255, 0.1);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.56);
   z-index: 45;
   pointer-events: none;
-  animation: sf-bubble-in 180ms ease-out;
+  animation: sf-bubble-in 160ms ease-out;
 }
 
-/* Pulsing solid white dot at end of streaming text (matching screenshot 3!) */
 .sf-stream-dot {
   display: inline-block;
-  width: 11px;
-  height: 11px;
-  margin-left: 6px;
+  width: 9px;
+  height: 9px;
+  margin-left: 7px;
   border-radius: 999px;
   background: #ffffff;
-  vertical-align: -1px;
+  vertical-align: -0.5px;
   animation: sf-dot-pulse 900ms ease-in-out infinite;
 }
 
-/* Live voice user transcript pill */
 .sf-transcript-bubble {
   position: fixed;
   max-width: 340px;
-  padding: 7px 13px;
-  border-radius: 14px;
-  background: rgba(20, 24, 34, 0.82);
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: rgba(20, 21, 24, 0.86);
   backdrop-filter: blur(12px);
-  border: 1px solid rgba(130, 195, 255, 0.25);
-  color: rgba(232, 242, 255, 0.92);
-  font-size: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #c4c8d0;
+  font-size: 12.5px;
   font-weight: 500;
   z-index: 44;
   pointer-events: none;
 }
 
-/* Inline Foreground Escalation & Confirmation Pill */
-.sf-action-pill {
-  position: fixed;
-  width: 330px;
-  padding: 14px 16px;
-  border-radius: 16px;
-  background: rgba(14, 17, 24, 0.94);
-  backdrop-filter: blur(18px);
-  border: 1px solid rgba(245, 158, 11, 0.45);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.58);
-  color: #f8fafc;
-  z-index: 60;
-  pointer-events: auto;
-  animation: sf-bubble-in 180ms ease-out;
-}
-
-.sf-action-pill-title {
-  font-size: 14px;
-  font-weight: 650;
-  margin-bottom: 4px;
-}
-
-.sf-action-pill-sub {
-  font-size: 13px;
-  color: rgba(203, 213, 225, 0.85);
-  margin-bottom: 12px;
-  line-height: 1.35;
-}
-
-.sf-action-pill-btns {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
-}
-
-.sf-action-pill-btns button {
-  padding: 7px 11px;
-  border-radius: 9px;
-  border: none;
-  font-size: 12.5px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.sf-btn-quiet {
-  background: rgba(255, 255, 255, 0.1);
-  color: #e2e8f0;
-}
-
-.sf-btn-quiet:hover {
-  background: rgba(255, 255, 255, 0.18);
-}
-
-.sf-btn-secondary {
-  background: rgba(90, 174, 255, 0.22);
-  color: #bae6fd;
-  border: 1px solid rgba(90, 174, 255, 0.4);
-}
-
-.sf-btn-secondary:hover {
-  background: rgba(90, 174, 255, 0.34);
-}
-
-.sf-btn-primary {
-  background: #ffffff;
-  color: #0b0d12;
-}
-
-.sf-btn-primary:hover {
-  background: #e2e8f0;
-}
-
-/* Flight trail, click ripples, Guide ink & Set-of-Mark */
-.sf-trail-dot {
-  position: fixed;
-  width: 8px;
-  height: 8px;
-  border-radius: 999px;
-  background: #60a5fa;
-  box-shadow: 0 0 8px rgba(96, 165, 250, 0.7);
-  z-index: 40;
-  pointer-events: none;
-}
-
 .sf-click-ripple {
   position: fixed;
-  width: 14px;
-  height: 14px;
+  width: 12px;
+  height: 12px;
   border-radius: 999px;
-  border: 2.5px solid #60a5fa;
+  border: 2px solid #2d7ff9;
   transform: translate(-50%, -50%);
-  animation: sf-ripple-out 500ms ease-out forwards;
+  animation: sf-ripple-out 440ms ease-out forwards;
   z-index: 42;
   pointer-events: none;
 }
@@ -291,23 +177,21 @@ body,
 }
 
 .sf-ink-circle {
-  fill: rgba(90, 174, 255, 0.12);
-  stroke: #5aaeff;
-  stroke-width: 3;
-  filter: drop-shadow(0 0 8px rgba(90, 174, 255, 0.7));
+  fill: rgba(45, 127, 249, 0.1);
+  stroke: #2d7ff9;
+  stroke-width: 2.5;
 }
 
 .sf-ink-arrow {
-  stroke: #5aaeff;
-  stroke-width: 3.5;
+  stroke: #2d7ff9;
+  stroke-width: 3;
   stroke-linecap: round;
-  filter: drop-shadow(0 0 6px rgba(90, 174, 255, 0.65));
 }
 
 .sf-ink-highlight {
-  fill: rgba(90, 174, 255, 0.16);
-  stroke: #7dd3fc;
-  stroke-width: 2.5;
+  fill: rgba(45, 127, 249, 0.14);
+  stroke: #a8d4ff;
+  stroke-width: 2;
 }
 
 .sf-som-badge {
@@ -317,9 +201,9 @@ body,
   height: 22px;
   padding: 0 6px;
   border-radius: 6px;
-  background: #0f172a;
-  color: #ffffff;
-  border: 1.5px solid #38bdf8;
+  background: #121316;
+  color: #f4f5f7;
+  border: 1.5px solid #2d7ff9;
   font-size: 12px;
   font-weight: 700;
   display: flex;
@@ -329,28 +213,10 @@ body,
   z-index: 35;
 }
 
-@keyframes sf-cloud-breathe {
-  0%, 100% {
-    transform: translate(-50%, -50%) scale(1);
-  }
-  50% {
-    transform: translate(-50%, -50%) scale(1.06);
-  }
-}
-
-@keyframes sf-shimmer-sweep {
-  from {
-    transform: translateX(-20px) rotate(18deg);
-  }
-  to {
-    transform: translateX(130px) rotate(18deg);
-  }
-}
-
 @keyframes sf-bubble-in {
   from {
     opacity: 0;
-    transform: translateY(6px) scale(0.97);
+    transform: translateY(5px) scale(0.98);
   }
   to {
     opacity: 1;
@@ -359,29 +225,37 @@ body,
 }
 
 @keyframes sf-dot-pulse {
-  0%, 100% {
+  0%,
+  100% {
     opacity: 1;
     transform: scale(1);
   }
   50% {
-    opacity: 0.45;
+    opacity: 0.4;
     transform: scale(0.86);
   }
 }
 
 @keyframes sf-ripple-out {
   from {
-    opacity: 0.9;
+    opacity: 0.85;
     transform: translate(-50%, -50%) scale(0.8);
   }
   to {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(3.4);
+    transform: translate(-50%, -50%) scale(3);
   }
 }
 
 @keyframes sf-shake {
-  0%, 100% { transform: translateX(0); }
-  25% { transform: translateX(-6px); }
-  75% { transform: translateX(6px); }
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  25% {
+    transform: translateX(-5px);
+  }
+  75% {
+    transform: translateX(5px);
+  }
 }

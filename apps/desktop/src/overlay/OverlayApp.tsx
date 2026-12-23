@@ -3,15 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { CloudCursor } from "./CloudCursor";
 import { createFlight, sampleFlight, type CursorPace, type FlightPath, type Point } from "../shared/motion";
-import type {
-  BrainEnvelope,
-  ConfirmPrompt,
-  CursorState,
-  ForegroundPrompt,
-  ForegroundScope,
-  GuideInk,
-  SomPoint,
-} from "../shared/protocol";
+import type { BrainEnvelope, CursorState, GuideInk, SomPoint } from "../shared/protocol";
 
 interface ClickRipple {
   id: number;
@@ -19,40 +11,30 @@ interface ClickRipple {
   y: number;
 }
 
-interface TrailDot {
-  id: number;
-  x: number;
-  y: number;
-  alpha: number;
-}
-
 export const OverlayApp: React.FC = () => {
   const [cursorState, setCursorState] = useState<CursorState>("idle");
   const [statusLabel, setStatusLabel] = useState<string>("");
-  const [pos, setPos] = useState<Point>({ x: Math.round(window.innerWidth * 0.5), y: Math.round(window.innerHeight * 0.35) });
+  const [pos, setPos] = useState<Point>({
+    x: Math.round(window.innerWidth * 0.5),
+    y: Math.round(window.innerHeight * 0.38),
+  });
   const [angleDeg, setAngleDeg] = useState(0);
   const [clicking, setClicking] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
 
-  // Floating dark typed response bubble (exact look from user screenshots)
+  // Floating jet-black Montserrat speech bubble (handles replies AND hands-free voice asks!)
   const [bubbleTargetText, setBubbleTargetText] = useState("");
   const [bubbleVisibleLen, setBubbleVisibleLen] = useState(0);
   const [bubbleStreaming, setBubbleStreaming] = useState(false);
   const [transcriptText, setTranscriptText] = useState("");
 
-  // Interactive inline pills (anchored right beside the cursor!)
-  const [fgPrompt, setFgPrompt] = useState<ForegroundPrompt | null>(null);
-  const [confirmPrompt, setConfirmPrompt] = useState<ConfirmPrompt | null>(null);
-
   // Guide ink & Set-of-Mark numbers
   const [inks, setInks] = useState<GuideInk[]>([]);
   const [somPoints, setSomPoints] = useState<SomPoint[]>([]);
   const [ripples, setRipples] = useState<ClickRipple[]>([]);
-  const [trail, setTrail] = useState<TrailDot[]>([]);
 
   const posRef = useRef<Point>(pos);
   const flightRef = useRef<FlightPath | null>(null);
-  const trailSeq = useRef(0);
   const bubbleFadeTimer = useRef<number | null>(null);
 
   // 60-120fps smooth Bézier cursor flight loop
@@ -65,20 +47,9 @@ export const OverlayApp: React.FC = () => {
         posRef.current = sample.point;
         setPos(sample.point);
         setAngleDeg(sample.angleDeg);
-        trailSeq.current += 1;
-        if (trailSeq.current % 2 === 0) {
-          const dot: TrailDot = {
-            id: trailSeq.current,
-            x: sample.point.x,
-            y: sample.point.y,
-            alpha: 0.65,
-          };
-          setTrail((prev) => [...prev.slice(-10), dot]);
-        }
         if (sample.done) {
           flightRef.current = null;
           setAngleDeg(0);
-          setTimeout(() => setTrail([]), 280);
         }
       }
       rafId = requestAnimationFrame(tick);
@@ -87,7 +58,7 @@ export const OverlayApp: React.FC = () => {
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  // Type-on character reveal for crisp live response bubble (20ms/char)
+  // Type-on character reveal for crisp live Montserrat response bubble
   useEffect(() => {
     if (!bubbleTargetText) {
       setBubbleVisibleLen(0);
@@ -97,34 +68,24 @@ export const OverlayApp: React.FC = () => {
       return;
     }
     const id = window.setInterval(() => {
-      setBubbleVisibleLen((n) => {
-        const next = Math.min(bubbleTargetText.length, n + 2);
-        return next;
-      });
+      setBubbleVisibleLen((n) => Math.min(bubbleTargetText.length, n + 2));
     }, 18);
     return () => window.clearInterval(id);
   }, [bubbleTargetText, bubbleVisibleLen]);
 
-  // Show the fullscreen overlay ONLY when Skyfall is active (cursor moving, bubble shown, ink, or prompt)
-  // so it NEVER covers or steals clicks from Settings, Onboarding, or other windows when idle!
-  const interactiveRef = useRef<HTMLDivElement | null>(null);
+  // Overlay is ALWAYS 100% click-through (hands-free!) and hidden when idle
   useEffect(() => {
     const hasVisual = Boolean(
       cursorState !== "idle" ||
         bubbleTargetText ||
         transcriptText ||
-        fgPrompt ||
-        confirmPrompt ||
         inks.length > 0 ||
         somPoints.length > 0,
     );
     invoke("set_overlay_visible", { visible: hasVisual }).catch(() => {});
-    // Only capture mouse clicks on overlay when an explicit approval pill is awaiting click
-    const needsClick = Boolean(fgPrompt || confirmPrompt);
-    invoke("set_overlay_interactive", { interactive: needsClick }).catch(() => {});
-  }, [cursorState, bubbleTargetText, transcriptText, fgPrompt, confirmPrompt, inks.length, somPoints.length]);
+    invoke("set_overlay_interactive", { interactive: false }).catch(() => {});
+  }, [cursorState, bubbleTargetText, transcriptText, inks.length, somPoints.length]);
 
-  // Subscribe to brain events forwarded by Rust Tauri host
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     listen<BrainEnvelope>("skyfall://brain-event", (event) => {
@@ -139,7 +100,7 @@ export const OverlayApp: React.FC = () => {
             window.setTimeout(() => {
               setCursorState((cur) => (cur === "done" ? "idle" : cur));
               setStatusLabel("");
-            }, 3500);
+            }, 3200);
           }
           break;
         }
@@ -159,7 +120,7 @@ export const OverlayApp: React.FC = () => {
           setRipples((prev) => [...prev, { id: rid, x, y }]);
           window.setTimeout(() => {
             setRipples((prev) => prev.filter((r) => r.id !== rid));
-          }, 520);
+          }, 480);
           break;
         }
         case "bubble.stream": {
@@ -193,25 +154,6 @@ export const OverlayApp: React.FC = () => {
           setBubbleTargetText("");
           setBubbleVisibleLen(0);
           setTranscriptText("");
-          break;
-        }
-        case "foreground.request": {
-          setFgPrompt({
-            id: String(d.id || ""),
-            reason: String(d.reason || "This window needs foreground access to click or type."),
-            x: typeof d.x === "number" ? d.x : undefined,
-            y: typeof d.y === "number" ? d.y : undefined,
-            timeoutS: Number(d.timeout_s || 24),
-          });
-          break;
-        }
-        case "confirm.request": {
-          setConfirmPrompt({
-            id: String(d.id || ""),
-            summary: String(d.summary || "Allow this action?"),
-            timeoutS: Number(d.timeout_s || 24),
-            requirePhysical: Boolean(d.require_physical),
-          });
           break;
         }
         case "guide.draw": {
@@ -260,38 +202,9 @@ export const OverlayApp: React.FC = () => {
     };
   }, []);
 
-  const handleStop = () => {
-    setFgPrompt(null);
-    setConfirmPrompt(null);
-    invoke("send_brain_event", {
-      eventType: "input.cancel",
-      data: { reason: "stop_button" },
-    }).catch(() => {});
-  };
-
-  const replyForeground = (scope: ForegroundScope) => {
-    if (!fgPrompt) return;
-    const id = fgPrompt.id;
-    setFgPrompt(null);
-    invoke("send_brain_event", {
-      eventType: "foreground.reply",
-      data: { id, scope },
-    }).catch(() => {});
-  };
-
-  const replyConfirm = (approved: boolean) => {
-    if (!confirmPrompt) return;
-    const id = confirmPrompt.id;
-    setConfirmPrompt(null);
-    invoke("send_brain_event", {
-      eventType: "confirm.reply",
-      data: { id, approved },
-    }).catch(() => {});
-  };
-
-  // Clamp speech bubble cleanly inside screen viewport so it never clips
-  const bubbleLeft = Math.max(16, Math.min(window.innerWidth - 380, pos.x - 165));
-  const bubbleTop = pos.y + 72 > window.innerHeight - 150 ? Math.max(16, pos.y - 135) : pos.y + 68;
+  // Clamp speech bubble cleanly inside screen viewport
+  const bubbleLeft = Math.max(16, Math.min(window.innerWidth - 380, pos.x - 160));
+  const bubbleTop = pos.y + 72 > window.innerHeight - 140 ? Math.max(16, pos.y - 125) : pos.y + 66;
   const shownBubbleText = bubbleTargetText.slice(0, bubbleVisibleLen);
   const showDot = bubbleStreaming || bubbleVisibleLen < bubbleTargetText.length;
 
@@ -301,20 +214,12 @@ export const OverlayApp: React.FC = () => {
       <svg className="sf-ink-layer" width="100%" height="100%">
         <defs>
           <marker id="sfArrowHead" markerWidth="10" markerHeight="10" refX="7" refY="3.5" orient="auto">
-            <polygon points="0 0, 8 3.5, 0 7" fill="#5aaeff" />
+            <polygon points="0 0, 8 3.5, 0 7" fill="#2D7FF9" />
           </marker>
         </defs>
         {inks.map((ink) => {
           if (ink.shape === "circle" && ink.x !== undefined && ink.y !== undefined) {
-            return (
-              <circle
-                key={ink.id}
-                className="sf-ink-circle"
-                cx={ink.x}
-                cy={ink.y}
-                r={ink.r || 36}
-              />
-            );
+            return <circle key={ink.id} className="sf-ink-circle" cx={ink.x} cy={ink.y} r={ink.r || 36} />;
           }
           if (
             ink.shape === "arrow" &&
@@ -352,30 +257,11 @@ export const OverlayApp: React.FC = () => {
         })}
       </svg>
 
-      {/* Set-of-Mark element number badges (`show numbers`) */}
+      {/* Set-of-Mark element number badges */}
       {somPoints.map((pt) => (
-        <div
-          key={pt.index}
-          className="sf-som-badge"
-          style={{ left: pt.x, top: pt.y }}
-          title={pt.label}
-        >
+        <div key={pt.index} className="sf-som-badge" style={{ left: pt.x, top: pt.y }}>
           {pt.index}
         </div>
-      ))}
-
-      {/* Flight trail dots */}
-      {trail.map((dot, i) => (
-        <div
-          key={dot.id}
-          className="sf-trail-dot"
-          style={{
-            left: dot.x,
-            top: dot.y,
-            opacity: ((i + 1) / trail.length) * 0.45,
-            transform: `translate(-50%, -50%) scale(${0.4 + (i / trail.length) * 0.7})`,
-          }}
-        />
       ))}
 
       {/* Click ripple bursts */}
@@ -383,107 +269,39 @@ export const OverlayApp: React.FC = () => {
         <div key={r.id} className="sf-click-ripple" style={{ left: r.x, top: r.y }} />
       ))}
 
-      {/* Companion Cloud Cursor + Status Pill directly underneath */}
+      {/* Stalkless Cursor + Compact Frosted Status Pill */}
       <div
         className="sf-cursor-anchor"
-        style={{
-          transform: `translate3d(${pos.x}px, ${pos.y}px, 0)`,
-        }}
+        style={{ transform: `translate3d(${pos.x}px, ${pos.y}px, 0)` }}
       >
-        <CloudCursor
-          state={cursorState}
-          angleDeg={angleDeg}
-          clicking={clicking}
-          micLevel={micLevel}
-        />
+        <CloudCursor state={cursorState} angleDeg={angleDeg} clicking={clicking} micLevel={micLevel} />
 
-        {/* Frosted dark Status Pill ("Working [■]") right below cursor */}
         {cursorState !== "idle" && statusLabel && (
-          <div className="sf-status-pill" ref={interactiveRef}>
+          <div className="sf-status-pill">
+            {cursorState === "listening" ? (
+              <span className="sf-listen-dot" />
+            ) : (
+              <span className="sf-stop-indicator">
+                <span className="sf-stop-square" />
+              </span>
+            )}
             <span className="sf-status-text">{statusLabel}</span>
-            <button
-              className="sf-stop-btn"
-              onClick={handleStop}
-              title="Stop Skyfall (Esc × 2)"
-              aria-label="Stop Skyfall"
-            >
-              <span className="sf-stop-square" />
-            </button>
           </div>
         )}
       </div>
 
       {/* Live user voice transcript pill */}
       {transcriptText && (
-        <div
-          className="sf-transcript-bubble"
-          style={{ left: bubbleLeft, top: Math.max(12, bubbleTop - 48) }}
-        >
+        <div className="sf-transcript-bubble" style={{ left: bubbleLeft, top: Math.max(12, bubbleTop - 44) }}>
           “{transcriptText}”
         </div>
       )}
 
-      {/* Floating Jet-Black Typed Response Speech Bubble with live white streaming dot ● */}
+      {/* Jet-Black Montserrat Floating Speech Bubble (replies + hands-free voice asks!) */}
       {bubbleTargetText && (
-        <div
-          className="sf-response-bubble"
-          style={{ left: bubbleLeft, top: bubbleTop }}
-          role="status"
-          aria-live="polite"
-        >
+        <div className="sf-response-bubble" style={{ left: bubbleLeft, top: bubbleTop }} role="status">
           <span>{shownBubbleText}</span>
           {showDot && <span className="sf-stream-dot" aria-hidden="true" />}
-        </div>
-      )}
-
-      {/* Inline Ask-Before-Foreground Escalation Pill */}
-      {fgPrompt && (
-        <div
-          className="sf-action-pill"
-          style={{
-            left: Math.max(16, Math.min(window.innerWidth - 360, (fgPrompt.x ?? pos.x) - 160)),
-            top: Math.max(16, Math.min(window.innerHeight - 160, (fgPrompt.y ?? pos.y) + 76)),
-          }}
-        >
-          <div className="sf-action-pill-title">Allow foreground control?</div>
-          <div className="sf-action-pill-sub">{fgPrompt.reason}</div>
-          <div className="sf-action-pill-btns">
-            <button className="sf-btn-quiet" onClick={() => replyForeground("deny")}>
-              Keep Background
-            </button>
-            <button className="sf-btn-secondary" onClick={() => replyForeground("once")}>
-              Allow Once
-            </button>
-            <button className="sf-btn-primary" onClick={() => replyForeground("task")}>
-              Allow for Task
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Inline Destructive Confirmation Pill */}
-      {confirmPrompt && (
-        <div
-          className="sf-action-pill"
-          style={{
-            left: Math.max(16, Math.min(window.innerWidth - 340, pos.x - 150)),
-            top: Math.max(16, Math.min(window.innerHeight - 140, pos.y + 76)),
-          }}
-        >
-          <div className="sf-action-pill-title">{confirmPrompt.summary}</div>
-          <div className="sf-action-pill-sub">
-            {confirmPrompt.requirePhysical
-              ? "Requires click or key to approve."
-              : "Click Allow or press Esc to cancel."}
-          </div>
-          <div className="sf-action-pill-btns">
-            <button className="sf-btn-quiet" onClick={() => replyConfirm(false)}>
-              Cancel
-            </button>
-            <button className="sf-btn-primary" onClick={() => replyConfirm(true)}>
-              Allow Now
-            </button>
-          </div>
         </div>
       )}
     </div>

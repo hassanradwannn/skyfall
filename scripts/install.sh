@@ -56,7 +56,7 @@ if [ "$(uname -s)" = "Linux" ]; then
   done
   cp "$ROOT_DIR/apps/desktop/src-tauri/icons/16x16.png" "$HOME/.local/share/icons/hicolor/16x16/apps/skyfall.png"
   cp "$ROOT_DIR/apps/desktop/src-tauri/icons/24x24.png" "$HOME/.local/share/icons/hicolor/24x24/apps/skyfall.png"
-  cp "$ROOT_DIR/apps/desktop/src-tauri/icons/tray-icon-linux.png" "$HOME/.local/share/icons/hicolor/32x32/apps/skyfall.png"
+  cp "$ROOT_DIR/apps/desktop/src-tauri/icons/32x32.png" "$HOME/.local/share/icons/hicolor/32x32/apps/skyfall.png"
   cp "$ROOT_DIR/apps/desktop/src-tauri/icons/48x48.png" "$HOME/.local/share/icons/hicolor/48x48/apps/skyfall.png"
   cp "$ROOT_DIR/apps/desktop/src-tauri/icons/128x128.png" "$HOME/.local/share/icons/hicolor/128x128/apps/skyfall.png"
   cp "$ROOT_DIR/apps/desktop/src-tauri/icons/icon.png" "$HOME/.local/share/icons/hicolor/256x256/apps/skyfall.png"

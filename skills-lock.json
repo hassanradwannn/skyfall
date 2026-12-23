@@ -1,0 +1,75 @@
+{
+  "skills": {
+    "android-design-guidelines": {
+      "commit": "571fd52e2d9705253a73b8f919a424ff95ad5bbe",
+      "computedHash": "b10041d988cacb70117240ab6493617cc77674fe13e005d9b3ffa111fa2216f4",
+      "skillPath": "skills/android/SKILL.md",
+      "source": "ehmo/platform-design-skills",
+      "sourceType": "github"
+    },
+    "frontend-design": {
+      "commit": "719bc4d770751e89b8937629f83a2f87bcdef070",
+      "computedHash": "83485963700bcf11d5bf78118facb301676b69d918fee2e45a95e7f1a2840f6c",
+      "skillPath": "skills/frontend-design/SKILL.md",
+      "source": "anthropics/skills",
+      "sourceType": "github"
+    },
+    "ios-design-guidelines": {
+      "commit": "571fd52e2d9705253a73b8f919a424ff95ad5bbe",
+      "computedHash": "6f8ed00c6660a4030a9c2602142524764d147249ce7da96f0a1403e460dfffb1",
+      "skillPath": "skills/ios/SKILL.md",
+      "source": "ehmo/platform-design-skills",
+      "sourceType": "github"
+    },
+    "ipados-design-guidelines": {
+      "commit": "571fd52e2d9705253a73b8f919a424ff95ad5bbe",
+      "computedHash": "d65eeabf0bf79f4dd6900df479ef2aea0aed5fb23650f4f4b8c98f3f2abc5b99",
+      "skillPath": "skills/ipados/SKILL.md",
+      "source": "ehmo/platform-design-skills",
+      "sourceType": "github"
+    },
+    "macos-design-guidelines": {
+      "commit": "571fd52e2d9705253a73b8f919a424ff95ad5bbe",
+      "computedHash": "d5ad3e4541b2810e3ce01c85ed442bcb9458d585c46293b273fd03d616c91abc",
+      "skillPath": "skills/macos/SKILL.md",
+      "source": "ehmo/platform-design-skills",
+      "sourceType": "github"
+    },
+    "mobile-app-ui-design": {
+      "commit": "0ad61f025fc647417d4b8fb0ca786cb493c5156a",
+      "computedHash": "a7f5257845f24d24195d41dd2be378dc30843e5a50536ad0e96ebd2c65021341",
+      "skillPath": "SKILL.md",
+      "source": "ceorkm/mobile-app-ui-design",
+      "sourceType": "github"
+    },
+    "tvos-design-guidelines": {
+      "commit": "571fd52e2d9705253a73b8f919a424ff95ad5bbe",
+      "computedHash": "678a8da539378fefa08578781138888fa38db8a257880d851fb9c9ec048e385c",
+      "skillPath": "skills/tvos/SKILL.md",
+      "source": "ehmo/platform-design-skills",
+      "sourceType": "github"
+    },
+    "visionos-design-guidelines": {
+      "commit": "571fd52e2d9705253a73b8f919a424ff95ad5bbe",
+      "computedHash": "5e0fa14ee9b21fc7e89e8845cc0b72045b17fe969bc6214904161668c4da08dd",
+      "skillPath": "skills/visionos/SKILL.md",
+      "source": "ehmo/platform-design-skills",
+      "sourceType": "github"
+    },
+    "watchos-design-guidelines": {
+      "commit": "571fd52e2d9705253a73b8f919a424ff95ad5bbe",
+      "computedHash": "c73d45c13661fd88ff4e037d2e24f6e1195c6cc5f72fedb5e5c230ec29a29403",
+      "skillPath": "skills/watchos/SKILL.md",
+      "source": "ehmo/platform-design-skills",
+      "sourceType": "github"
+    },
+    "web-design-guidelines": {
+      "commit": "571fd52e2d9705253a73b8f919a424ff95ad5bbe",
+      "computedHash": "1d19701872a2f097ad136aa4928f02c5bbdf1d959a2d60e2c3f55b7b59905818",
+      "skillPath": "skills/web/SKILL.md",
+      "source": "ehmo/platform-design-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

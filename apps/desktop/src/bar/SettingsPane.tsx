@@ -1,17 +1,24 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { Keyboard, Layers, Mic, MousePointer, RefreshCw, X } from "lucide-react";
+import { SkyfallLogo } from "../shared/SkyfallLogo";
 import {
   DEFAULT_SHORTCUTS,
-  PROVIDER_PRESETS,
+  EFFORT_OPTIONS,
+  PROVIDER_FAMILIES,
   STT_OPTIONS,
   TTS_OPTIONS,
+  splitProviderSpec,
   type CursorPace,
   type DiagnosticsState,
+  type EffortLevel,
   type ExecutionMode,
   type ShortcutMap,
   type SkyfallSettings,
   type UpdaterState,
 } from "../shared/protocol";
+
+export type TabId = "providers" | "shortcuts" | "cursor" | "voice" | "system";
 
 interface SettingsPaneProps {
   settings: SkyfallSettings;
@@ -27,8 +34,6 @@ interface SettingsPaneProps {
   onTestDemo: (prompt: string) => Promise<void>;
   onClose: () => void;
 }
-
-export type TabId = "providers" | "shortcuts" | "cursor" | "voice" | "system";
 
 function formatKeyEvent(e: React.KeyboardEvent): string | null {
   const ignore = new Set(["Control", "Shift", "Alt", "Meta"]);
@@ -61,11 +66,13 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   onClose,
 }) => {
   const [tab, setTab] = useState<TabId>(initialTab);
-  React.useEffect(() => {
-    setTab(initialTab);
-  }, [initialTab]);
-  const [customSpec, setCustomSpec] = useState("");
-  const [keyVendor, setKeyVendor] = useState("gemini");
+  useEffect(() => setTab(initialTab), [initialTab]);
+
+  const parsed = splitProviderSpec(settings.provider || "antigravity:hydrogen");
+  const activeFamily =
+    PROVIDER_FAMILIES.find((f) => f.vendor === parsed.vendor) || PROVIDER_FAMILIES[0];
+
+  const [customModel, setCustomModel] = useState("");
   const [keyValue, setKeyValue] = useState("");
   const [savedToast, setSavedToast] = useState("");
   const [recordingKey, setRecordingKey] = useState<keyof ShortcutMap | null>(null);
@@ -73,7 +80,24 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
 
   const flash = (msg: string) => {
     setSavedToast(msg);
-    window.setTimeout(() => setSavedToast(""), 2400);
+    window.setTimeout(() => setSavedToast(""), 2200);
+  };
+
+  const selectVendor = async (vendor: string) => {
+    const fam = PROVIDER_FAMILIES.find((f) => f.vendor === vendor);
+    const defaultModel = fam?.models[0]?.id || "default";
+    await onSavePatch({ provider: `${vendor}:${defaultModel}` });
+    flash(`Provider: ${fam?.name || vendor}`);
+  };
+
+  const selectModel = async (modelId: string) => {
+    await onSavePatch({ provider: `${activeFamily.vendor}:${modelId}` });
+    flash(`Model: ${modelId}`);
+  };
+
+  const selectEffort = async (effort: EffortLevel) => {
+    await onSavePatch({ effort });
+    flash(`Effort: ${effort}`);
   };
 
   const applyShortcuts = async (next: ShortcutMap) => {
@@ -81,7 +105,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
     try {
       await invoke("update_shortcuts", { shortcuts: next });
       await onSavePatch({ shortcuts: next });
-      flash("Shortcuts updated live");
+      flash("Shortcut saved");
     } catch (err) {
       setShortcutError(String(err));
     }
@@ -93,161 +117,214 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
     const combo = formatKeyEvent(e);
     if (!combo) return;
     setRecordingKey(null);
-    const next: ShortcutMap = { ...settings.shortcuts, [field]: combo };
-    await applyShortcuts(next);
+    await applyShortcuts({ ...settings.shortcuts, [field]: combo });
   };
 
   return (
-    <div className="sf-modal-shell">
-      <div className="sf-modal-header">
-        <div className="sf-brand-row" data-tauri-drag-region style={{ flex: 1 }}>
-          <div className="sf-mini-cloud" />
-          <span className="sf-brand-name" data-tauri-drag-region>Skyfall Settings</span>
-          {savedToast && <span className="sf-toast">{savedToast}</span>}
+    <div className="sf-window sf-settings-window">
+      <aside className="sf-sidebar">
+        <div className="sf-sidebar-top" data-tauri-drag-region>
+          <SkyfallLogo size={20} />
+          <span className="sf-brand-title" data-tauri-drag-region>Skyfall</span>
         </div>
-        <button type="button" className="sf-close-btn" onClick={onClose} aria-label="Close settings">
-          ✕
-        </button>
-      </div>
 
-      <div className="sf-settings-layout">
-        <nav className="sf-settings-nav">
+        <nav className="sf-nav">
           {(
             [
-              ["providers", "Providers & Keys"],
-              ["shortcuts", "Shortcuts"],
-              ["cursor", "Cursor & Modes"],
-              ["voice", "Voice & Audio"],
-              ["system", "Updates & System"],
-            ] as [TabId, string][]
-          ).map(([id, label]) => (
+              ["providers", "Providers", Layers],
+              ["shortcuts", "Shortcuts", Keyboard],
+              ["cursor", "Cursor & Mode", MousePointer],
+              ["voice", "Voice", Mic],
+              ["system", "Updates", RefreshCw],
+            ] as [TabId, string, React.FC<{ size?: number }>][]
+          ).map(([id, label, Icon]) => (
             <button
               key={id}
               type="button"
-              className={`sf-nav-btn ${tab === id ? "active" : ""}`}
+              className={`sf-nav-item ${tab === id ? "active" : ""}`}
               onClick={() => setTab(id)}
             >
-              {label}
+              <Icon size={15} />
+              <span>{label}</span>
             </button>
           ))}
         </nav>
 
-        <div className="sf-settings-content">
+        <div className="sf-sidebar-foot">
+          <span className={`sf-conn-dot ${connected ? "online" : ""}`} />
+          <span>{connected ? "Brain connected" : "Connecting…"}</span>
+        </div>
+      </aside>
+
+      <section className="sf-content">
+        <div className="sf-content-top">
+          <div className="sf-drag-strip" data-tauri-drag-region>
+            {savedToast && <span className="sf-toast">{savedToast}</span>}
+          </div>
+          <button type="button" className="sf-icon-close" onClick={onClose} aria-label="Close settings">
+            <X size={15} />
+          </button>
+        </div>
+
+        <div className="sf-content-scroll">
           {tab === "providers" && (
-            <div className="sf-tab-pane">
-              <h3>Active AI Provider</h3>
-              <p className="sf-sub">
-                Choose Antigravity (`agy acp`), ChatGPT (`codex`), any cloud API, or a local Ollama server.
-              </p>
+            <div className="sf-pane">
+              <h2>AI Provider</h2>
+              <p className="sf-muted">Choose how Skyfall plans, selects models, and tunes reasoning effort.</p>
 
-              <div className="sf-field">
-                <label>Preset Model (`vendor:model`)</label>
-                <select
-                  className="sf-select"
-                  value={settings.provider}
-                  onChange={async (e) => {
-                    await onSavePatch({ provider: e.target.value });
-                    flash(`Switched to ${e.target.value}`);
-                  }}
-                >
-                  {PROVIDER_PRESETS.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="sf-field">
-                <label>Custom `vendor:model` Spec</label>
-                <div className="sf-inline-row">
-                  <input
-                    className="sf-input"
-                    placeholder="e.g. antigravity:neon, openrouter:google/gemini-4, ollama:qwen3-vl:4b"
-                    value={customSpec}
-                    onChange={(e) => setCustomSpec(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className="sf-foot-primary"
-                    onClick={async () => {
-                      if (!customSpec.trim()) return;
-                      await onSavePatch({ provider: customSpec.trim() });
-                      flash(`Provider set to ${customSpec.trim()}`);
-                      setCustomSpec("");
-                    }}
-                  >
-                    Apply
-                  </button>
-                </div>
+              <div className="sf-list">
+                {PROVIDER_FAMILIES.map((fam) => {
+                  const isSelected = activeFamily.vendor === fam.vendor;
+                  return (
+                    <button
+                      key={fam.vendor}
+                      type="button"
+                      className={`sf-row-btn ${isSelected ? "selected" : ""}`}
+                      onClick={() => selectVendor(fam.vendor)}
+                    >
+                      <div>
+                        <div className="sf-row-title">{fam.name}</div>
+                        <div className="sf-row-sub">{fam.subtitle}</div>
+                      </div>
+                      {isSelected && (
+                        <span className="sf-active-tag">
+                          <span className="sf-zenith-dot" />
+                          Active
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
 
               <div className="sf-divider" />
 
-              <h3>API Keys (Optional)</h3>
-              <p className="sf-sub">
-                Not needed for Antigravity CLI, ChatGPT Codex, or local Ollama. Saved locally on this device.
-              </p>
+              {/* Model & Reasoning Effort Controls for the selected provider */}
               <div className="sf-field">
-                <select
-                  className="sf-select"
-                  value={keyVendor}
-                  onChange={(e) => setKeyVendor(e.target.value)}
-                >
-                  <option value="gemini">Google Gemini (GEMINI_API_KEY)</option>
-                  <option value="openai">OpenAI (OPENAI_API_KEY)</option>
-                  <option value="anthropic">Anthropic (ANTHROPIC_API_KEY)</option>
-                  <option value="openrouter">OpenRouter (OPENROUTER_API_KEY)</option>
-                  <option value="deepseek">DeepSeek (DEEPSEEK_API_KEY)</option>
-                  <option value="vercel">Vercel AI Gateway</option>
-                  <option value="cartesia">Cartesia TTS (CARTESIA_API_KEY)</option>
-                </select>
+                <label>Model ({activeFamily.name})</label>
                 <div className="sf-inline-row">
+                  <select
+                    className="sf-select"
+                    value={activeFamily.models.some((m) => m.id === parsed.model) ? parsed.model : "__custom"}
+                    onChange={(e) => {
+                      if (e.target.value !== "__custom") selectModel(e.target.value);
+                    }}
+                  >
+                    {activeFamily.models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                    {!activeFamily.models.some((m) => m.id === parsed.model) && (
+                      <option value="__custom">{parsed.model} (Custom)</option>
+                    )}
+                  </select>
+                </div>
+                <div className="sf-inline-row" style={{ marginTop: 6 }}>
                   <input
-                    type="password"
                     className="sf-input"
-                    placeholder={`Enter ${keyVendor} API key…`}
-                    value={keyValue}
-                    onChange={(e) => setKeyValue(e.target.value)}
+                    placeholder={`Or enter any ${activeFamily.vendor} model ID…`}
+                    value={customModel}
+                    onChange={(e) => setCustomModel(e.target.value)}
                   />
                   <button
                     type="button"
-                    className="sf-foot-primary"
+                    className="sf-btn-secondary"
                     onClick={async () => {
-                      if (!keyValue.trim()) return;
-                      await onSavePatch({ api_keys: { [keyVendor]: keyValue.trim() } });
-                      setKeyValue("");
-                      flash(`Saved ${keyVendor} key`);
+                      if (!customModel.trim()) return;
+                      await selectModel(customModel.trim());
+                      setCustomModel("");
                     }}
                   >
-                    Save Key
+                    Use
                   </button>
                 </div>
               </div>
+
+              {activeFamily.supportsEffort && (
+                <div className="sf-field">
+                  <label>Reasoning effort</label>
+                  <div className="sf-seg">
+                    {EFFORT_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`sf-seg-item ${(settings.effort || "low") === opt.id ? "active" : ""}`}
+                        onClick={() => selectEffort(opt.id)}
+                        title={opt.hint}
+                      >
+                        <span>{opt.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="sf-hint">
+                    {EFFORT_OPTIONS.find((o) => o.id === (settings.effort || "low"))?.hint} — Low gives the
+                    fastest desktop clicks; High/Max helps with complex multi-step tasks.
+                  </div>
+                </div>
+              )}
+
+              {activeFamily.needsKey && (
+                <div className="sf-field">
+                  <label>
+                    API key ({activeFamily.keyEnv}){" "}
+                    {settings.api_keys_set?.[activeFamily.vendor] ? "· Saved" : ""}
+                  </label>
+                  <div className="sf-inline-row">
+                    <input
+                      type="password"
+                      className="sf-input"
+                      placeholder={`Paste ${activeFamily.keyEnv}…`}
+                      value={keyValue}
+                      onChange={(e) => setKeyValue(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="sf-btn-primary"
+                      onClick={async () => {
+                        if (!keyValue.trim()) return;
+                        await onSavePatch({ api_keys: { [activeFamily.vendor]: keyValue.trim() } });
+                        setKeyValue("");
+                        flash("API key saved");
+                      }}
+                    >
+                      Save
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
           {tab === "shortcuts" && (
-            <div className="sf-tab-pane">
-              <h3>Global Keyboard Shortcuts</h3>
-              <p className="sf-sub">Click any shortcut and press a new key combination to rebind it live.</p>
+            <div className="sf-pane">
+              <h2>Keyboard Shortcuts</h2>
+              <p className="sf-muted">Click any keycap and press a new combination to update live.</p>
+
+              <div className="sf-shortcut-item">
+                <div>
+                  <div className="sf-row-title">Cancel & return to idle</div>
+                  <div className="sf-row-sub">Double-tap Escape anywhere to stop running tasks immediately</div>
+                </div>
+                <span className="sf-keycap static">Esc × 2</span>
+              </div>
 
               {(
                 [
-                  ["toggle_bar", "Open / Focus Skyfall Bar", "Shows or hides the floating command bar anywhere"],
-                  ["emergency_stop", "Emergency Stop", "Immediately cancels actions, mouse glides, and speech"],
-                  ["toggle_guide", "Guide Mode", "Draws circles & arrows without clicking"],
-                  ["toggle_mode", "Switch Background ↔ Drive", "Toggles synthetic cursor vs visible physical mouse"],
+                  ["toggle_bar", "Toggle Skyfall bar", "Open or hide the floating command bar"],
+                  ["emergency_stop", "Global emergency stop", "Hard stop shortcut from any window"],
+                  ["toggle_guide", "Guide mode", "Highlight & explain without clicking"],
+                  ["toggle_mode", "Background / Drive toggle", "Switch synthetic vs physical cursor"],
                 ] as [keyof ShortcutMap, string, string][]
               ).map(([field, title, desc]) => (
-                <div key={field} className="sf-shortcut-row">
+                <div key={field} className="sf-shortcut-item">
                   <div>
-                    <div className="sf-toggle-title">{title}</div>
-                    <div className="sf-toggle-desc">{desc}</div>
+                    <div className="sf-row-title">{title}</div>
+                    <div className="sf-row-sub">{desc}</div>
                   </div>
                   <button
                     type="button"
-                    className={`sf-keycap-btn ${recordingKey === field ? "recording" : ""}`}
+                    className={`sf-keycap ${recordingKey === field ? "recording" : ""}`}
                     onClick={() => setRecordingKey(field)}
                     onKeyDown={(e) => recordingKey === field && handleKeyRecord(e, field)}
                   >
@@ -256,32 +333,36 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                 </div>
               ))}
 
-              {shortcutError && <div className="sf-err-banner">{shortcutError}</div>}
+              {shortcutError && <div className="sf-err">{shortcutError}</div>}
 
-              <div className="sf-inline-row" style={{ marginTop: 12 }}>
+              <div style={{ marginTop: 14 }}>
                 <button
                   type="button"
-                  className="sf-foot-quiet"
+                  className="sf-btn-secondary"
                   onClick={() => applyShortcuts(DEFAULT_SHORTCUTS)}
                 >
-                  Reset Defaults
+                  Reset defaults
                 </button>
               </div>
             </div>
           )}
 
           {tab === "cursor" && (
-            <div className="sf-tab-pane">
-              <h3>Cursor, Bubbles & Foreground Policy</h3>
+            <div className="sf-pane">
+              <h2>Cursor & Mode</h2>
+              <p className="sf-muted">
+                Stalkless precision pointer with a subtle blue glow when working. Foreground prompts are
+                spoken and shown inside the black bubble for hands-free voice approval.
+              </p>
 
               <div className="sf-field">
-                <label>Default Execution Mode</label>
-                <div className="sf-seg-row">
+                <label>Execution mode</label>
+                <div className="sf-seg">
                   {(["background", "drive", "guide", "dry-run"] as ExecutionMode[]).map((m) => (
                     <button
                       key={m}
                       type="button"
-                      className={`sf-seg-btn ${settings.mode === m ? "active" : ""}`}
+                      className={`sf-seg-item ${settings.mode === m ? "active" : ""}`}
                       onClick={async () => {
                         await onSavePatch({ mode: m });
                         flash(`Mode: ${m}`);
@@ -294,29 +375,30 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               </div>
 
               <div className="sf-field">
-                <label>Cloud Cursor Glide Speed</label>
-                <div className="sf-seg-row">
+                <label>Cursor glide speed</label>
+                <div className="sf-seg">
                   {(["deliberate", "balanced", "fastest"] as CursorPace[]).map((p) => (
                     <button
                       key={p}
                       type="button"
-                      className={`sf-seg-btn ${settings.cursor_pace === p ? "active" : ""}`}
+                      className={`sf-seg-item ${settings.cursor_pace === p ? "active" : ""}`}
                       onClick={async () => {
                         await onSavePatch({ cursor_pace: p });
-                        flash(`Pace: ${p}`);
+                        flash(`Speed: ${p}`);
                       }}
                     >
-                      {p}
+                      {p[0].toUpperCase() + p.slice(1)}
                     </button>
                   ))}
                 </div>
               </div>
 
-              <label className="sf-toggle-row">
+              <label className="sf-toggle-card">
                 <div>
-                  <div className="sf-toggle-title">Ask before switching to Foreground</div>
-                  <div className="sf-toggle-desc">
-                    Shows an inline Allow Once / Allow for Task pill when a window blocks background clicks.
+                  <div className="sf-row-title">Ask by voice before foreground</div>
+                  <div className="sf-row-sub">
+                    When a target blocks background clicks, Skyfall asks inside its bubble so you can say
+                    “Allow”.
                   </div>
                 </div>
                 <input
@@ -326,43 +408,32 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                 />
               </label>
 
-              <label className="sf-toggle-row">
-                <div>
-                  <div className="sf-toggle-title">Always show live typed response bubbles</div>
-                  <div className="sf-toggle-desc">Displays streaming responses right next to the Cloud Cursor.</div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={settings.always_show_bubbles}
-                  onChange={(e) => onSavePatch({ always_show_bubbles: e.target.checked })}
-                />
-              </label>
-
-              <div className="sf-inline-row" style={{ marginTop: 10 }}>
+              <div className="sf-inline-row" style={{ marginTop: 12 }}>
                 <button
                   type="button"
-                  className="demo-btn"
+                  className="sf-btn-secondary"
                   onClick={() => onTestDemo("How are you doing?")}
                 >
-                  Preview Cloud Cursor + Bubble
+                  Preview cursor & bubble
                 </button>
                 <button
                   type="button"
-                  className="demo-btn"
+                  className="sf-btn-secondary"
                   onClick={() => onTestDemo("show me where to click in guide mode")}
                 >
-                  Preview Guide Ink
+                  Preview Guide ink
                 </button>
               </div>
             </div>
           )}
 
           {tab === "voice" && (
-            <div className="sf-tab-pane">
-              <h3>Voice Recognition & Spoken Replies</h3>
+            <div className="sf-pane">
+              <h2>Voice & Audio</h2>
+              <p className="sf-muted">Configure local speech recognition and optional spoken replies.</p>
 
               <div className="sf-field">
-                <label>Speech-to-Text Engine (STT)</label>
+                <label>Speech-to-text (STT)</label>
                 <select
                   className="sf-select"
                   value={settings.stt}
@@ -380,7 +451,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               </div>
 
               <div className="sf-field">
-                <label>Spoken Replies Engine (TTS)</label>
+                <label>Spoken replies (TTS)</label>
                 <select
                   className="sf-select"
                   value={settings.tts}
@@ -398,10 +469,10 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               </div>
 
               <div className="sf-field">
-                <label>Speech Language (ISO 639-1, leave blank for Automatic)</label>
+                <label>Language (ISO 639-1, blank for auto)</label>
                 <input
                   className="sf-input"
-                  placeholder="auto (or en, ar, es, fr, de, ja, zh…)"
+                  placeholder="auto (en, ar, es, fr, de, ja…)"
                   value={settings.stt_language}
                   onChange={(e) => onSavePatch({ stt_language: e.target.value })}
                 />
@@ -410,14 +481,13 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
           )}
 
           {tab === "system" && (
-            <div className="sf-tab-pane">
-              <h3>Updates</h3>
-              <label className="sf-toggle-row">
+            <div className="sf-pane">
+              <h2>Updates & System</h2>
+
+              <label className="sf-toggle-card">
                 <div>
-                  <div className="sf-toggle-title">Check for updates automatically</div>
-                  <div className="sf-toggle-desc">
-                    Checks GitHub on launch and every 12 hours. Never restarts while you are working.
-                  </div>
+                  <div className="sf-row-title">Check for updates automatically</div>
+                  <div className="sf-row-sub">Checks GitHub on startup and every 12 hours without interrupting.</div>
                 </div>
                 <input
                   type="checkbox"
@@ -426,93 +496,70 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                 />
               </label>
 
-              <div className="sf-update-card">
-                <div className="sf-update-top">
+              <div className="sf-update-box">
+                <div className="sf-update-row">
                   <div>
-                    <div className="sf-toggle-title">
+                    <div className="sf-row-title">
                       Skyfall v{updater?.current_version || "0.1.0"}
                       {updater?.current_commit ? ` (${updater.current_commit})` : ""}
                     </div>
-                    <div className="sf-toggle-desc">
-                      {updater?.progress_text ||
-                        updater?.summary ||
-                        "Click Check for Updates to check GitHub for newer builds."}
+                    <div className="sf-row-sub">
+                      {updater?.progress_text || updater?.summary || "Ready to check for updates."}
                     </div>
                   </div>
-                  <span className={`sf-update-pill sf-upd-${updater?.state || "idle"}`}>
-                    {updater?.state === "available"
-                      ? "Update available"
-                      : updater?.state === "ready_to_restart"
-                        ? "Ready to restart"
-                        : updater?.state === "updating"
-                          ? "Updating…"
-                          : updater?.state === "checking"
-                            ? "Checking…"
-                            : updater?.state === "error"
-                              ? "Error"
-                              : "Up to date"}
-                  </span>
-                </div>
-
-                <div className="sf-inline-row" style={{ marginTop: 10 }}>
                   <button
                     type="button"
-                    className="sf-foot-quiet"
+                    className="sf-btn-secondary"
                     disabled={updater?.state === "checking" || updater?.state === "updating"}
                     onClick={onCheckUpdates}
                   >
-                    {updater?.state === "checking" ? "Checking…" : "Check for Updates"}
+                    {updater?.state === "checking" ? "Checking…" : "Check now"}
                   </button>
+                </div>
 
-                  {updater?.state === "available" && (
-                    <button type="button" className="sf-foot-primary" onClick={onApplyUpdate}>
-                      Install Update Now
+                {updater?.state === "available" && (
+                  <div style={{ marginTop: 10 }}>
+                    <button type="button" className="sf-btn-primary" onClick={onApplyUpdate}>
+                      Install update
                     </button>
-                  )}
+                  </div>
+                )}
 
-                  {updater?.state === "ready_to_restart" && (
-                    <button type="button" className="sf-foot-primary" onClick={onRestartApp}>
+                {updater?.state === "ready_to_restart" && (
+                  <div style={{ marginTop: 10 }}>
+                    <button type="button" className="sf-btn-primary" onClick={onRestartApp}>
                       Restart Skyfall
                     </button>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
 
               <div className="sf-divider" />
 
-              <h3>System Diagnostics</h3>
-              <div className="sf-diag-list">
-                <div className="sf-diag-row">
-                  <span>Brain WebSocket</span>
-                  <strong className={connected ? "ok" : "warn"}>{connected ? "Connected" : "Reconnecting…"}</strong>
+              <div className="sf-diag">
+                <div className="sf-diag-line">
+                  <span>cua-driver engine</span>
+                  <strong>{diagnostics?.driver_connected ? "Active" : "Simulated"}</strong>
                 </div>
-                <div className="sf-diag-row">
-                  <span>cua-driver Background Engine</span>
-                  <strong className={diagnostics?.driver_connected ? "ok" : "warn"}>
-                    {diagnostics?.driver_connected ? "Active" : "Simulated (install cua-driver)"}
-                  </strong>
+                <div className="sf-diag-line">
+                  <span>Antigravity CLI</span>
+                  <strong>{diagnostics?.agy_cli_path ? "Detected" : "Not on PATH"}</strong>
                 </div>
-                <div className="sf-diag-row">
-                  <span>Antigravity CLI (`agy`)</span>
-                  <strong className={diagnostics?.agy_cli_path ? "ok" : "warn"}>
-                    {diagnostics?.agy_cli_path || "Not found on PATH"}
-                  </strong>
-                </div>
-                <div className="sf-diag-row">
+                <div className="sf-diag-line">
                   <span>Platform</span>
                   <strong>{diagnostics?.platform || "detecting…"}</strong>
                 </div>
               </div>
 
-              <div className="sf-inline-row" style={{ marginTop: 16 }}>
-                <button type="button" className="sf-foot-primary" onClick={onOpenOnboarding}>
-                  Run Setup Onboarding Again
+              <div style={{ marginTop: 14 }}>
+                <button type="button" className="sf-btn-secondary" onClick={onOpenOnboarding}>
+                  Run onboarding again
                 </button>
               </div>
             </div>
           )}
         </div>
-      </div>
+      </section>
     </div>
   );
 };

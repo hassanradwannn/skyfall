@@ -139,22 +139,26 @@ async def test_loop_asks_foreground_and_retries_when_approved():
     async def emit(ev: str, data: dict[str, Any]) -> None:
         events.append((ev, data))
         if ev == "foreground.request":
-            # User clicks "Allow Once" on the inline overlay pill!
-            loop_holder[0].resolve_foreground(data["id"], "once")
+            # Hands-free voice approval: user simply says "Allow" instead of clicking!
+            asyncio.create_task(loop_holder[0].handle_utterance("Allow"))
 
     loop = SkyfallLoop(config=cfg, emit=emit, driver=driver, frames=frames)
     loop_holder.append(loop)
 
     await loop.handle_utterance("please test foreground click")
 
-    # Should attempt background first, ask user via foreground.request, then retry in foreground!
     assert ("click", "background") in driver.calls
     assert ("click", "foreground") in driver.calls
     ev_types = [e[0] for e in events]
     assert "foreground.request" in ev_types
+    assert "voice.listen_request" in ev_types
     assert "bubble.stream" in ev_types
     assert "cursor.move" in ev_types
     assert "cursor.click_fx" in ev_types
+
+    # Verify double-Esc / cancel returns straight to idle
+    await loop.cancel("double_escape")
+    assert events[-1] == ("cursor.state", {"state": "idle", "label": ""})
 
 
 def test_provider_factory_builds_fake_and_local():

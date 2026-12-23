@@ -17,6 +17,7 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "onboarded": False,
         "provider": cfg.provider,
+        "effort": cfg.effort,
         "mode": cfg.mode.value,
         "cursor_pace": cfg.cursor_pace,
         "speak_replies": cfg.speak_replies,
@@ -65,6 +66,8 @@ def save_ui_settings(patch: dict[str, Any], cfg: Config) -> dict[str, Any]:
     # Apply live to runtime Config
     if isinstance(current.get("provider"), str):
         cfg.provider = current["provider"]
+    if isinstance(current.get("effort"), str) and current["effort"] in ("low", "medium", "high", "max"):
+        cfg.effort = current["effort"]
     if isinstance(current.get("cursor_pace"), str):
         cfg.cursor_pace = current["cursor_pace"]
     if isinstance(current.get("speak_replies"), bool):
