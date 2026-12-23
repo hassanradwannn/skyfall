@@ -44,6 +44,7 @@ MODEL_ALIASES: dict[str, str] = {
     "default": "hydrogen",
     "fast": "hydrogen",
     "hydrogen": "Gemini 4 Hydrogen",
+    "helium": "Gemini 4 Helium",
     "neon": "Gemini 4 Neon",
     "carbon": "Gemini 4 Carbon",
     "orchestrator": "Orchestrator",
@@ -122,10 +123,17 @@ class ProcessACPTransport(ACPTransport):
         self._err_task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
+        env = os.environ.copy()
+        if os.name != "nt" and not env.get("DBUS_SESSION_BUS_ADDRESS"):
+            uid = os.getuid() if hasattr(os, "getuid") else 1000
+            bus = f"/run/user/{uid}/bus"
+            if os.path.exists(bus):
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
         try:
             self.proc = await asyncio.create_subprocess_exec(
                 *self.argv,
                 cwd=self.cwd,
+                env=env,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

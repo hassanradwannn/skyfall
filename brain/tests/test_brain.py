@@ -174,7 +174,7 @@ def test_updater_semver_and_status():
     assert _parse_semver("1.0.0") > _parse_semver("0.9.9")
     upd = SkyfallUpdater()
     d = upd.status.to_dict()
-    assert d["current_version"] == "0.1.0"
+    assert d["current_version"] == "0.2.0"
     assert d["install_kind"] in ("source", "release")
 
 

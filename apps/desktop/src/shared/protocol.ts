@@ -140,6 +140,7 @@ export const PROVIDER_FAMILIES: ProviderFamily[] = [
     supportsEffort: true,
     models: [
       { id: "hydrogen", label: "Gemini 4 Hydrogen (Fastest)" },
+      { id: "helium", label: "Gemini 4 Helium (Efficient & Fast)" },
       { id: "neon", label: "Gemini 4 Neon (Flagship reasoning)" },
       { id: "carbon", label: "Gemini 4 Carbon (Frontier)" },
       { id: "orchestrator", label: "Orchestrator (Planner + Executor)" },

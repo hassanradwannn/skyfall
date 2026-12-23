@@ -32,6 +32,7 @@ from .antigravity import find_agy
 FALLBACK_MODELS: dict[str, list[tuple[str, str]]] = {
     "antigravity": [
         ("hydrogen", "Gemini 4 Hydrogen (Fastest)"),
+        ("helium", "Gemini 4 Helium (Efficient & Fast)"),
         ("neon", "Gemini 4 Neon (Flagship)"),
         ("carbon", "Gemini 4 Carbon"),
         ("orchestrator", "Orchestrator"),
@@ -107,8 +108,16 @@ def _fallback(vendor: str, note: str = "") -> ModelListResult:
 
 
 def _run_cli(argv: list[str], timeout: float = 8.0) -> tuple[int, str]:
+    import os
+
+    env = os.environ.copy()
+    if os.name != "nt" and not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        uid = os.getuid() if hasattr(os, "getuid") else 1000
+        bus = f"/run/user/{uid}/bus"
+        if os.path.exists(bus):
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
         return r.returncode, (r.stdout or "").strip()
     except Exception:
         return 1, ""
