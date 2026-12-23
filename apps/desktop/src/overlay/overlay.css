@@ -40,7 +40,7 @@ body,
 }
 
 .sf-cursor-root.sf-clicking .sf-pointer-svg {
-  transform: scale(0.86) translate(-1px, 2px);
+  transform: scale(0.86);
 }
 
 .sf-cursor-root.sf-state-error {
@@ -52,6 +52,7 @@ body,
   display: block;
   margin-left: -4px;
   margin-top: -4px;
+  transform-origin: 4px 4px;
   transition: transform 100ms ease-out, filter 180ms ease-out;
 }
 

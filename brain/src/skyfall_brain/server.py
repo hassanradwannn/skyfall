@@ -186,7 +186,11 @@ async def handle_session(ws: Any, config: Config) -> None:
             mtype = msg.get("type")
             data = msg.get("data") or {}
 
-            if mtype == "input.text":
+            if mtype == "cursor.attach":
+                loop.cursor_attached = True
+            elif mtype == "cursor.arrived":
+                loop.cursor_arrived(str(data.get("move_id") or ""))
+            elif mtype == "input.text":
                 text = str(data.get("text") or "").strip()
                 if text:
                     asyncio.create_task(

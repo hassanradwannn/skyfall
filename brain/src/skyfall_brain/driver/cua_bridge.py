@@ -98,7 +98,9 @@ class CuaDriverBridge:
     async def start(self) -> bool:
         if self.dry_fallback or not self.binary:
             return False
-        argv = [self.binary, "mcp"]
+        # Suppress the native renderer at runtime startup. Hiding a session's
+        # cursor through MCP is temporary on drivers that show it on input.
+        argv = [self.binary, "mcp", "--no-overlay"]
         if self.socket_path:
             argv.extend(["--socket", self.socket_path])
         env = os.environ.copy()
@@ -109,7 +111,7 @@ class CuaDriverBridge:
                 *argv,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
                 env=env,
                 limit=32 * 1024 * 1024,
             )
@@ -128,8 +130,6 @@ class CuaDriverBridge:
             )
             await self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             self.connected = True
-            # Start our named cua-driver session FIRST, then disable cua-driver's red cursor
-            # overlay so ONLY Skyfall's black stalkless cursor is shown (and zero extra 600ms glide delay)!
             try:
                 await self.call_tool(
                     "start_session",
@@ -142,27 +142,16 @@ class CuaDriverBridge:
                 )
             except Exception:
                 pass
-            # Disable cua-driver's own cursor overlay across our session, "default", and any
-            # leftover sessions so ONLY Skyfall's black stalkless cursor is ever visible!
-            sessions_to_hide = {self.session_label, "default"}
+            # A host-owned daemon controls its own renderer. Only touch the
+            # cursor for Skyfall's session in case that daemon is shared.
             try:
-                ls = await self.call_tool("list_sessions", {}, timeout=3.0)
-                for s in (ls.get("structuredContent") or {}).get("sessions") or []:
-                    if isinstance(s, dict) and s.get("session"):
-                        sessions_to_hide.add(str(s["session"]))
-                    elif isinstance(s, str):
-                        sessions_to_hide.add(s)
+                await self.call_tool(
+                    "set_agent_cursor_enabled",
+                    {"enabled": False, "session": self.session_label},
+                    timeout=3.0,
+                )
             except Exception:
                 pass
-            for sname in sessions_to_hide:
-                try:
-                    await self.call_tool(
-                        "set_agent_cursor_enabled",
-                        {"enabled": False, "session": sname},
-                        timeout=3.0,
-                    )
-                except Exception:
-                    pass
             # Read screen bounds & initial window list asynchronously
             try:
                 sc = (await self.call_tool("get_screen_size", {"session": self.session_label}, timeout=3.0)).get("structuredContent") or {}
@@ -207,8 +196,11 @@ class CuaDriverBridge:
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
         await self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-        async with asyncio.timeout(timeout):
-            msg = await fut
+        try:
+            async with asyncio.timeout(timeout):
+                msg = await fut
+        finally:
+            self._pending.pop(rid, None)
         if "error" in msg:
             raise RuntimeError(str(msg["error"]))
         return msg.get("result") or {}
@@ -439,7 +431,11 @@ class CuaDriverBridge:
                 "delivery_mode": delivery_mode,
             })
         elif cmd.op in ("click", "double"):
-            tool_name = "double_click" if cmd.op == "double" else "click"
+            tool_name = "click"
+            args.update({
+                "button": cmd.args.get("button", "left"),
+                "count": 2 if cmd.op == "double" else cmd.args.get("count", 1),
+            })
             sx = int(cmd.args["x"])
             sy = int(cmd.args["y"])
             hit_win = self._window_at(sx, sy) if delivery_mode == "background" else None

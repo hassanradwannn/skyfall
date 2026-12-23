@@ -145,15 +145,24 @@ async def test_loop_asks_foreground_and_retries_when_approved():
     frames = FrameRingBuffer()
 
     loop_holder: list[SkyfallLoop] = []
+    arrived: list[list[tuple[str, str]]] = []
+
+    async def paint(move_id: str) -> None:
+        await asyncio.sleep(0)
+        arrived.append(driver.calls.copy())
+        loop_holder[0].cursor_arrived(move_id)
 
     async def emit(ev: str, data: dict[str, Any]) -> None:
         events.append((ev, data))
+        if ev == "cursor.move" and "move_id" in data:
+            asyncio.create_task(paint(data["move_id"]))
         if ev == "foreground.request":
             # Hands-free voice approval: user simply says "Allow" instead of clicking!
             asyncio.create_task(loop_holder[0].handle_utterance("Allow"))
 
     loop = SkyfallLoop(config=cfg, emit=emit, driver=driver, frames=frames)
     loop_holder.append(loop)
+    loop.cursor_attached = True
 
     await loop.handle_utterance("please test foreground click")
 
@@ -164,7 +173,8 @@ async def test_loop_asks_foreground_and_retries_when_approved():
     assert "voice.listen_request" in ev_types
     assert "bubble.stream" in ev_types
     assert "cursor.move" in ev_types
-    assert "cursor.click_fx" in ev_types
+    assert ev_types.count("cursor.click_fx") == 1
+    assert arrived == [[], [("click", "background")]]
 
     # Verify double-Esc / cancel returns straight to idle
     await loop.cancel("double_escape")
@@ -178,13 +188,14 @@ def test_provider_factory_builds_fake_and_local():
 
 
 def test_updater_semver_and_status():
+    from skyfall_brain import __version__
     from skyfall_brain.updater import SkyfallUpdater, _parse_semver
 
     assert _parse_semver("v0.2.0") > _parse_semver("0.1.0")
     assert _parse_semver("1.0.0") > _parse_semver("0.9.9")
     upd = SkyfallUpdater()
     d = upd.status.to_dict()
-    assert d["current_version"] == "0.2.6"
+    assert d["current_version"] == __version__
     assert d["install_kind"] in ("source", "release")
 
 

@@ -1,6 +1,6 @@
 [package]
 name = "skyfall-desktop"
-version = "0.2.6"
+version = "0.2.7"
 description = "Skyfall cross-platform Skydive-class desktop agent (Windows, Linux, macOS)"
 authors = ["Skyfall Contributors"]
 edition = "2021"
@@ -24,6 +24,9 @@ futures-util = "0.3"
 [features]
 # Embeds frontend dist/ into production binaries (never connects to localhost:1420)
 custom-protocol = ["tauri/custom-protocol"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [

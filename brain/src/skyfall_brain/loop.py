@@ -92,6 +92,33 @@ class SkyfallLoop:
         self._pending_fg: dict[str, asyncio.Future[ForegroundGrant]] = {}
         self._session_fg_grant = False
         self._task_fg_grant = False
+        self.cursor_attached = False
+        self._cursor_arrivals: dict[str, asyncio.Future[None]] = {}
+
+    def cursor_arrived(self, move_id: str) -> None:
+        arrival = self._cursor_arrivals.get(move_id)
+        if arrival is not None and not arrival.done():
+            arrival.set_result(None)
+
+    async def _move_cursor(self, x: int, y: int, *, wait_for_paint: bool = False) -> None:
+        data: dict[str, Any] = {"x": x, "y": y, "pace": self.config.cursor_pace}
+        if not self.cursor_attached or not wait_for_paint:
+            await self.emit("cursor.move", data)
+            return
+
+        move_id = uuid.uuid4().hex
+        arrival = asyncio.get_running_loop().create_future()
+        self._cursor_arrivals[move_id] = arrival
+        try:
+            await self.emit("cursor.move", {**data, "move_id": move_id})
+            # The longest configured glide is 720 ms. A suspended or closed
+            # webview must not leave input blocked indefinitely.
+            try:
+                await asyncio.wait_for(arrival, timeout=1.25)
+            except TimeoutError:
+                pass
+        finally:
+            self._cursor_arrivals.pop(move_id, None)
 
     def set_mode(self, mode: ExecutionMode) -> None:
         self.mode = mode
@@ -403,25 +430,13 @@ class SkyfallLoop:
 
         tx = el.x if el else (cmd.args.get("x") if "x" in cmd.args else cmd.args.get("x1"))
         ty = el.y if el else (cmd.args.get("y") if "y" in cmd.args else cmd.args.get("y1"))
-        pace_wait_s = {"fastest": 0.14, "balanced": 0.28, "deliberate": 0.44}.get(
-            self.config.cursor_pace, 0.28
-        )
-        if isinstance(tx, int) and isinstance(ty, int) and tx >= 0 and ty >= 0:
-            await self.emit(
-                "cursor.move",
-                {
-                    "x": tx,
-                    "y": ty,
-                    "pace": self.config.cursor_pace,
-                    "drive_physical": self.mode == ExecutionMode.DRIVE,
-                },
-            )
-            # Let Skyfall's stalkless cursor visibly finish gliding onto the button before clicking!
-            await asyncio.sleep(pace_wait_s)
-            if cmd.op in ("click", "double", "press_el"):
-                await self.emit("cursor.click_fx", {"x": tx, "y": ty})
+        has_target = isinstance(tx, int) and isinstance(ty, int) and tx >= 0 and ty >= 0
+        if has_target:
+            await self._move_cursor(tx, ty, wait_for_paint=True)
 
         if self.mode == ExecutionMode.DRY_RUN:
+            if has_target and cmd.op in ("click", "double", "press_el"):
+                await self.emit("cursor.click_fx", {"x": tx, "y": ty})
             return
 
         delivery = (
@@ -436,22 +451,7 @@ class SkyfallLoop:
         )
         result = await self.driver.execute(cmd, delivery_mode=delivery)
 
-        if cmd.op == "drag" and isinstance(cmd.args.get("x2"), int) and isinstance(cmd.args.get("y2"), int):
-            await self.emit(
-                "cursor.move",
-                {"x": cmd.args["x2"], "y": cmd.args["y2"], "pace": self.config.cursor_pace},
-            )
-            await asyncio.sleep(pace_wait_s)
-        elif cmd.op == "open" and result.ok and result.target_x is not None and result.target_y is not None:
-            await self.emit(
-                "cursor.move",
-                {"x": result.target_x, "y": result.target_y, "pace": self.config.cursor_pace},
-            )
-
-        if not result.ok and result.needs_foreground:
-            if not self.config.ask_before_foreground:
-                await self.driver.execute(cmd, delivery_mode="foreground")
-                return
+        if not result.ok and result.needs_foreground and delivery == "background":
             grant = await self._ask_foreground(
                 reason=result.message or "This button blocks background clicks.",
                 x=tx if isinstance(tx, int) else None,
@@ -465,9 +465,23 @@ class SkyfallLoop:
             elif grant == ForegroundGrant.SESSION:
                 self._session_fg_grant = True
             await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
-            await self.driver.execute(cmd, delivery_mode="foreground")
-        elif not result.ok and result.message:
+            if has_target:
+                await self._move_cursor(tx, ty, wait_for_paint=True)
+            result = await self.driver.execute(cmd, delivery_mode="foreground")
+
+        if not result.ok and result.message:
             print(f"[skyfall-driver] {cmd.op} failed: {result.message}", flush=True)
+        if not result.ok:
+            return
+
+        if has_target and cmd.op in ("click", "double", "press_el"):
+            x = result.target_x if result.target_x is not None else tx
+            y = result.target_y if result.target_y is not None else ty
+            await self.emit("cursor.click_fx", {"x": x, "y": y})
+        elif cmd.op == "drag":
+            await self._move_cursor(cmd.args["x2"], cmd.args["y2"], wait_for_paint=True)
+        elif cmd.op == "open" and result.target_x is not None and result.target_y is not None:
+            await self._move_cursor(result.target_x, result.target_y)
 
     async def _ask_confirm(self, *, summary: str, require_physical: bool = False) -> bool:
         req_id = uuid.uuid4().hex[:8]

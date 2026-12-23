@@ -5,6 +5,24 @@
 
 use tauri::WebviewWindow;
 
+#[cfg(target_os = "linux")]
+pub fn prepare_overlay_window(win: &WebviewWindow) {
+    use gtk::prelude::*;
+
+    if let Ok(window) = win.gtk_window() {
+        if window.display().type_().name() != "GdkX11Display" {
+            return;
+        }
+        // A managed X11 window is constrained to the work area, which excludes
+        // panels and docks. The input-transparent overlay needs the whole monitor.
+        window.realize();
+        if let Some(surface) = window.window() {
+            surface.set_override_redirect(true);
+            surface.set_pass_through(true);
+        }
+    }
+}
+
 pub fn configure_overlay_window(win: &WebviewWindow) {
     // CRITICAL on Linux GTK3 (tao): calling `set_ignore_cursor_events(true)` on a
     // hidden/unrealized window panics inside `gtk::WidgetExt::window().unwrap()`!

@@ -80,10 +80,10 @@ fn ensure_overlay_visible_sized(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("overlay") {
         let already_visible = win.is_visible().unwrap_or(false);
         let mon_opt = win
-            .current_monitor()
+            .primary_monitor()
             .ok()
             .flatten()
-            .or_else(|| win.primary_monitor().ok().flatten());
+            .or_else(|| win.current_monitor().ok().flatten());
         if !already_visible {
             if let Some(ref mon) = mon_opt {
                 let _ = win.set_position(*mon.position());
@@ -118,6 +118,17 @@ fn set_overlay_visible(app: AppHandle, visible: bool) {
             let _ = win.hide();
         }
     }
+}
+
+#[tauri::command]
+fn cursor_overlay_offset(app: AppHandle) -> Result<(i32, i32), String> {
+    let win = app.get_webview_window("overlay").ok_or("Overlay is closed")?;
+    let monitor = win
+        .primary_monitor()
+        .map_err(|e| e.to_string())?
+        .ok_or("Primary monitor is unavailable")?;
+    let origin = win.inner_position().map_err(|e| e.to_string())?;
+    Ok((monitor.position().x - origin.x, monitor.position().y - origin.y))
 }
 
 #[tauri::command]
@@ -472,10 +483,10 @@ pub fn run() {
             current_mode: Mutex::new("drive".into()),
         })
         .setup(move |app| {
-            // Only configure click-through at startup on non-Linux; on Linux GTK3,
-            // overlay starts hidden (`visible: false`) and configures click-through on show().
-            #[cfg(not(target_os = "linux"))]
             if let Some(overlay) = app.get_webview_window("overlay") {
+                #[cfg(target_os = "linux")]
+                overlay_platform::prepare_overlay_window(&overlay);
+                #[cfg(not(target_os = "linux"))]
                 overlay_platform::configure_overlay_window(&overlay);
             }
 
@@ -501,6 +512,7 @@ pub fn run() {
             send_brain_event,
             set_overlay_interactive,
             set_overlay_visible,
+            cursor_overlay_offset,
             resize_main_window,
             update_shortcuts,
             restart_skyfall

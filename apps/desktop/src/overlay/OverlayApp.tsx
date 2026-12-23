@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CloudCursor } from "./CloudCursor";
 import { createFlight, sampleFlight, type CursorPace, type FlightPath, type Point } from "../shared/motion";
 import type { BrainEnvelope, CursorState, GuideInk, SomPoint } from "../shared/protocol";
@@ -32,24 +33,27 @@ export const OverlayApp: React.FC = () => {
   const [inks, setInks] = useState<GuideInk[]>([]);
   const [somPoints, setSomPoints] = useState<SomPoint[]>([]);
   const [ripples, setRipples] = useState<ClickRipple[]>([]);
+  const [offset, setOffset] = useState<[number, number] | null>(null);
+  const [arrived, setArrived] = useState<string | null>(null);
 
   const posRef = useRef<Point>(pos);
-  const flightRef = useRef<FlightPath | null>(null);
+  const flightRef = useRef<{ path: FlightPath; moveId: string | null } | null>(null);
   const bubbleFadeTimer = useRef<number | null>(null);
 
-  // 60-120fps smooth Bézier cursor flight loop (use performance.now() directly so WebKit2GTK rAF epoch mismatches never freeze flight!)
+  // WebKitGTK's animation-frame timestamp can use a different time origin.
   useEffect(() => {
     let rafId = 0;
     const tick = () => {
       const flight = flightRef.current;
       if (flight) {
-        const sample = sampleFlight(flight, performance.now());
+        const sample = sampleFlight(flight.path, performance.now());
         posRef.current = sample.point;
         setPos(sample.point);
         setAngleDeg(sample.angleDeg);
         if (sample.done) {
           flightRef.current = null;
           setAngleDeg(0);
+          setArrived(flight.moveId);
         }
       }
       rafId = requestAnimationFrame(tick);
@@ -57,6 +61,26 @@ export const OverlayApp: React.FC = () => {
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
   }, []);
+
+  useLayoutEffect(() => {
+    if (!arrived || !offset) return;
+    // The position is committed to the DOM. Give the compositor a frame
+    // before telling the brain it can send the native click.
+    let painted = 0;
+    const frame = requestAnimationFrame(() => {
+      painted = requestAnimationFrame(() => {
+        invoke("send_brain_event", {
+          eventType: "cursor.arrived",
+          data: { move_id: arrived },
+        }).catch(() => {});
+        setArrived(null);
+      });
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      cancelAnimationFrame(painted);
+    };
+  }, [arrived, offset]);
 
   // Type-on character reveal for crisp live Montserrat response bubble
   useEffect(() => {
@@ -87,13 +111,40 @@ export const OverlayApp: React.FC = () => {
   }, [cursorState, bubbleTargetText, transcriptText, inks.length, somPoints.length]);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    listen<BrainEnvelope>("skyfall://brain-event", (event) => {
+    let disposed = false;
+    let geometryRequest = 0;
+    const refreshOffset = () => {
+      const request = ++geometryRequest;
+      invoke<[number, number]>("cursor_overlay_offset").then((value) => {
+        if (!disposed && request === geometryRequest) setOffset(value);
+      }).catch(() => {});
+    };
+    const attachCursor = () => invoke("send_brain_event", {
+      eventType: "cursor.attach", data: {},
+    }).catch(() => {});
+    const overlayWindow = getCurrentWindow();
+    const unlistenGeometry = [
+      overlayWindow.onMoved(refreshOffset),
+      overlayWindow.onResized(refreshOffset),
+      overlayWindow.onScaleChanged(refreshOffset),
+    ];
+    refreshOffset();
+
+    const unlistenBrain = listen<BrainEnvelope>("skyfall://brain-event", (event) => {
+      if (disposed) return;
       const msg = event.payload;
       const d = msg.data || {};
       switch (msg.type) {
+        case "session.created":
+          void attachCursor();
+          break;
         case "cursor.state": {
           const st = (d.state as CursorState) || "idle";
+          if (st === "idle") {
+            flightRef.current = null;
+            setArrived(null);
+            setAngleDeg(0);
+          }
           setCursorState(st);
           setStatusLabel(String(d.label || ""));
           if (st === "done") {
@@ -113,12 +164,21 @@ export const OverlayApp: React.FC = () => {
           const x = Number(d.x ?? posRef.current.x);
           const y = Number(d.y ?? posRef.current.y);
           const pace = (d.pace as CursorPace) || "balanced";
-          flightRef.current = createFlight(posRef.current, { x, y }, pace, performance.now());
+          refreshOffset();
+          setArrived(null);
+          flightRef.current = {
+            path: createFlight(posRef.current, { x, y }, pace, performance.now()),
+            moveId: typeof d.move_id === "string" ? d.move_id : null,
+          };
           break;
         }
         case "cursor.click_fx": {
           const x = Number(d.x ?? posRef.current.x);
           const y = Number(d.y ?? posRef.current.y);
+          flightRef.current = null;
+          posRef.current = { x, y };
+          setPos(posRef.current);
+          setAngleDeg(0);
           setClicking(true);
           window.setTimeout(() => setClicking(false), 180);
           const rid = Date.now() + Math.random();
@@ -197,16 +257,19 @@ export const OverlayApp: React.FC = () => {
           break;
         }
       }
-    }).then((fn) => {
-      unlisten = fn;
     });
+    unlistenBrain.then(() => { if (!disposed) void attachCursor(); });
 
     const unlistenMicPromise = listen<number>("skyfall://mic-level", (ev) => {
       setMicLevel(Math.max(0, Math.min(1, ev.payload || 0)));
     });
 
     return () => {
-      if (unlisten) unlisten();
+      disposed = true;
+      unlistenBrain.then((fn) => fn());
+      for (const unlisten of unlistenGeometry) {
+        unlisten.then((fn) => fn());
+      }
       unlistenMicPromise.then((fn) => fn());
     };
   }, []);
@@ -214,8 +277,15 @@ export const OverlayApp: React.FC = () => {
   // Clamp speech bubble cleanly inside screen viewport (safe fallback if innerWidth is still hydrating)
   const vw = window.innerWidth > 100 ? window.innerWidth : window.screen.width || 1280;
   const vh = window.innerHeight > 100 ? window.innerHeight : window.screen.height || 800;
-  const bubbleLeft = Math.max(16, Math.min(vw - 380, pos.x - 160));
-  const bubbleTop = pos.y + 72 > vh - 140 ? Math.max(16, pos.y - 125) : pos.y + 66;
+  // CUA desktop targets use primary-monitor pixels. The WebView is local to
+  // its own origin and CSS pixels can have a different scale.
+  const pixelRatio = window.devicePixelRatio || 1;
+  const localX = (x: number) => (x + (offset?.[0] ?? 0)) / pixelRatio;
+  const localY = (y: number) => (y + (offset?.[1] ?? 0)) / pixelRatio;
+  const cursorX = localX(pos.x);
+  const cursorY = localY(pos.y);
+  const bubbleLeft = Math.max(16, Math.min(vw - 380, cursorX - 160));
+  const bubbleTop = cursorY + 72 > vh - 140 ? Math.max(16, cursorY - 125) : cursorY + 66;
   const shownBubbleText = bubbleTargetText.slice(0, bubbleVisibleLen);
   const showDot = bubbleStreaming || bubbleVisibleLen < bubbleTargetText.length;
 
@@ -230,7 +300,7 @@ export const OverlayApp: React.FC = () => {
         </defs>
         {inks.map((ink) => {
           if (ink.shape === "circle" && ink.x !== undefined && ink.y !== undefined) {
-            return <circle key={ink.id} className="sf-ink-circle" cx={ink.x} cy={ink.y} r={ink.r || 36} />;
+            return <circle key={ink.id} className="sf-ink-circle" cx={localX(ink.x)} cy={localY(ink.y)} r={(ink.r || 36) / pixelRatio} />;
           }
           if (
             ink.shape === "arrow" &&
@@ -243,10 +313,10 @@ export const OverlayApp: React.FC = () => {
               <line
                 key={ink.id}
                 className="sf-ink-arrow"
-                x1={ink.x1}
-                y1={ink.y1}
-                x2={ink.x2}
-                y2={ink.y2}
+                x1={localX(ink.x1)}
+                y1={localY(ink.y1)}
+                x2={localX(ink.x2)}
+                y2={localY(ink.y2)}
                 markerEnd="url(#sfArrowHead)"
               />
             );
@@ -256,10 +326,10 @@ export const OverlayApp: React.FC = () => {
               <rect
                 key={ink.id}
                 className="sf-ink-highlight"
-                x={ink.x}
-                y={ink.y}
-                width={ink.w || 120}
-                height={ink.h || 40}
+                x={localX(ink.x)}
+                y={localY(ink.y)}
+                width={(ink.w || 120) / pixelRatio}
+                height={(ink.h || 40) / pixelRatio}
                 rx={10}
               />
             );
@@ -270,20 +340,20 @@ export const OverlayApp: React.FC = () => {
 
       {/* Set-of-Mark element number badges */}
       {somPoints.map((pt) => (
-        <div key={pt.index} className="sf-som-badge" style={{ left: pt.x, top: pt.y }}>
+        <div key={pt.index} className="sf-som-badge" style={{ left: localX(pt.x), top: localY(pt.y) }}>
           {pt.index}
         </div>
       ))}
 
       {/* Click ripple bursts */}
       {ripples.map((r) => (
-        <div key={r.id} className="sf-click-ripple" style={{ left: r.x, top: r.y }} />
+        <div key={r.id} className="sf-click-ripple" style={{ left: localX(r.x), top: localY(r.y) }} />
       ))}
 
       {/* Stalkless Cursor + Compact Frosted Status Pill */}
       <div
         className="sf-cursor-anchor"
-        style={{ transform: `translate3d(${pos.x}px, ${pos.y}px, 0)` }}
+        style={{ transform: `translate3d(${cursorX}px, ${cursorY}px, 0)` }}
       >
         <CloudCursor state={cursorState} angleDeg={angleDeg} clicking={clicking} micLevel={micLevel} />
 

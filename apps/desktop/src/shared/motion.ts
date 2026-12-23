@@ -32,7 +32,9 @@ export function createFlight(
   // Fitts's-Law-like duration scaling
   const base = pace === "deliberate" ? 360 : pace === "fastest" ? 110 : 210;
   const maxD = pace === "deliberate" ? 720 : pace === "fastest" ? 220 : 440;
-  const durationMs = Math.min(maxD, Math.max(base, base + Math.sqrt(dist) * (pace === "fastest" ? 4.5 : 10)));
+  const durationMs = dist < 0.5
+    ? 0
+    : Math.min(maxD, base + Math.sqrt(dist) * (pace === "fastest" ? 4.5 : 10));
 
   // Subtle signature arc perpendicular to travel vector
   const nx = dist > 1 ? -dy / dist : 0;
