@@ -1,5 +1,8 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import { SkyfallLogo } from "../shared/SkyfallLogo";
+import { CustomSelect } from "../shared/CustomSelect";
+import { startWindowDrag } from "../shared/windowDrag";
 import { CloudCursor } from "../overlay/CloudCursor";
 import {
   EFFORT_OPTIONS,
@@ -8,11 +11,14 @@ import {
   type CursorPace,
   type EffortLevel,
   type ExecutionMode,
+  type LiveModelCatalog,
   type SkyfallSettings,
 } from "../shared/protocol";
 
 interface OnboardingFlowProps {
   settings: SkyfallSettings;
+  modelCatalogs: Record<string, LiveModelCatalog>;
+  onFetchModels: (vendor: string) => void;
   onSavePatch: (patch: Record<string, unknown>) => Promise<void>;
   onTestDemo: (prompt: string) => Promise<void>;
   onFinish: () => void;
@@ -22,6 +28,8 @@ const ONBOARD_VENDORS = ["antigravity", "chatgpt", "gemini", "openai", "ollama",
 
 export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   settings,
+  modelCatalogs,
+  onFetchModels,
   onSavePatch,
   onTestDemo,
   onFinish,
@@ -38,6 +46,20 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   const [tested, setTested] = useState(false);
 
   const family = PROVIDER_FAMILIES.find((f) => f.vendor === vendor) || PROVIDER_FAMILIES[0];
+  const liveCatalog = modelCatalogs[vendor];
+  const modelOptions = liveCatalog?.models?.length ? liveCatalog.models : family.models;
+
+  useEffect(() => {
+    if (step === 1) {
+      onFetchModels(vendor);
+    }
+  }, [step, vendor]);
+
+  useEffect(() => {
+    if (liveCatalog?.models?.length && !liveCatalog.models.some((m) => m.id === model)) {
+      setModel(liveCatalog.models[0].id);
+    }
+  }, [liveCatalog]);
 
   const selectVendor = (v: string) => {
     setVendor(v);
@@ -66,7 +88,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
   return (
     <div className="sf-window">
-      <header className="sf-header">
+      <header className="sf-header sf-draggable" onMouseDown={startWindowDrag}>
         <div className="sf-brand" data-tauri-drag-region>
           <SkyfallLogo size={20} />
           <span className="sf-brand-title" data-tauri-drag-region>Skyfall</span>
@@ -141,14 +163,25 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
 
             <div className="sf-grid-2" style={{ marginTop: 12 }}>
               <div className="sf-field">
-                <label>Model</label>
-                <select className="sf-select" value={model} onChange={(e) => setModel(e.target.value)}>
-                  {family.models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))}
-                </select>
+                <div className="sf-label-row">
+                  <label>Model</label>
+                  <button
+                    type="button"
+                    className="sf-refresh-link"
+                    onClick={() => onFetchModels(vendor)}
+                    title="Fetch live available models from provider"
+                  >
+                    <RefreshCw size={11} />
+                    <span>{liveCatalog?.source === "live" ? "Live" : "Refresh"}</span>
+                  </button>
+                </div>
+                <CustomSelect
+                  value={model}
+                  options={modelOptions}
+                  loading={!liveCatalog && step === 1}
+                  onChange={setModel}
+                />
+                {liveCatalog?.note && <div className="sf-hint">{liveCatalog.note}</div>}
               </div>
 
               {family.supportsEffort && (
@@ -249,7 +282,8 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
           <div className="sf-pane">
             <h2>Try Skyfall hands-free</h2>
             <p className="sf-muted">
-              Press <kbd>{settings.shortcuts.toggle_bar}</kbd> to open the bar anywhere, and double-tap{" "}
+              Press <kbd>{settings.shortcuts.toggle_bar}</kbd> to open the bar,{" "}
+              <kbd>{settings.shortcuts.toggle_listen}</kbd> to start listening, and double-tap{" "}
               <kbd>Esc</kbd> anytime to cancel everything and return to idle.
             </p>
 

@@ -16,6 +16,7 @@ export type CursorPace = "deliberate" | "balanced" | "fastest";
 
 export interface ShortcutMap {
   toggle_bar: string;
+  toggle_listen: string;
   emergency_stop: string;
   toggle_guide: string;
   toggle_mode: string;
@@ -64,6 +65,13 @@ export interface DiagnosticsState {
   keys_present: Record<string, boolean>;
 }
 
+export interface LiveModelCatalog {
+  vendor: string;
+  models: { id: string; label: string; meta?: string }[];
+  source: "live" | "fallback";
+  note: string;
+}
+
 export interface BrainEnvelope {
   type: string;
   id?: string;
@@ -107,6 +115,7 @@ export interface ClockTelemetry {
 
 export const DEFAULT_SHORTCUTS: ShortcutMap = {
   toggle_bar: "Control+Space",
+  toggle_listen: "Control+Shift+L",
   emergency_stop: "Control+Shift+Escape",
   toggle_guide: "Control+Shift+G",
   toggle_mode: "Control+Shift+M",

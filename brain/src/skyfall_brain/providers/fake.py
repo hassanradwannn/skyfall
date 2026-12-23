@@ -36,25 +36,28 @@ class FakeDemoProvider:
         last = messages[-1].content.lower() if messages else ""
         if "guide" in last or "where" in last or "show me" in last:
             script = [
-                'say "Look right here — I highlighted the target area for you."',
-                "move 640 360",
-                "circle 640 360 44",
-                "arrow 480 260 605 335",
-                'done "Highlighted target in Guide mode"',
+                'say "Look right here — I highlighted the target area in Guide mode without clicking."',
+                "move 260 220",
+                "circle 260 220 46",
+                "arrow 130 130 225 196",
+                "wait 1100",
+                "done",
             ]
         elif "foreground" in last:
             script = [
-                'say "I will try clicking in the background first, and ask you if foreground is needed."',
-                "move 720 420",
-                "click 720 420 left",
-                'done "Completed click"',
+                'say "I will try clicking in the background first, and ask by voice if foreground is needed."',
+                "move 300 240",
+                "click 300 240 left",
+                "done",
             ]
         else:
             script = [
-                'say "I\'m doing well! Skyfall is running in Background Mode with the animated cloud cursor."',
-                "move 640 340",
-                "wait 250",
-                'done "Ready whenever you are."',
+                'say "I\'m ready! Watch the stalkless cursor glide and read my live replies right on screen."',
+                "move 240 210",
+                "wait 700",
+                "move 340 260",
+                "wait 900",
+                "done",
             ]
 
         for line in script:

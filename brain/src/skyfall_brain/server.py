@@ -17,6 +17,7 @@ from typing import Any
 
 import websockets
 
+from .audio.mic import MicRecorder, detect_mic_backend
 from .audio.stt import SpeechRecognizer
 from .capture import BackgroundCapturer
 from .capture_gate import FrameRingBuffer
@@ -24,6 +25,7 @@ from .config import Config
 from .driver.cua_bridge import CuaDriverBridge, find_cua_driver
 from .loop import SkyfallLoop
 from .providers.antigravity import find_agy
+from .providers.catalog import list_models_for_vendor
 from .settings_store import load_ui_settings, redact_settings_for_ui, save_ui_settings
 from .types import CursorState, ExecutionMode, Frame
 from .updater import SkyfallUpdater
@@ -55,6 +57,8 @@ async def handle_session(ws: Any, config: Config) -> None:
         api_key=config.api_key("openai"),
         language=config.stt_language,
     )
+    mic = MicRecorder()
+    mic_task: asyncio.Task[None] | None = None
     pcm_buffer = bytearray()
 
     async def emit(event_type: str, data: dict[str, Any]) -> None:
@@ -95,6 +99,7 @@ async def handle_session(ws: Any, config: Config) -> None:
             "driver_connected": driver_ok,
             "cua_driver_path": find_cua_driver(config.cua_driver_bin) or "",
             "agy_cli_path": find_agy(config.agy_bin) or "",
+            "mic_backend": detect_mic_backend() or "",
             "keys_present": {
                 v: bool(config.api_key(v))
                 for v in ("gemini", "openai", "anthropic", "openrouter", "deepseek", "vercel", "cartesia")
@@ -144,8 +149,70 @@ async def handle_session(ws: Any, config: Config) -> None:
                             text,
                             pointer_x=data.get("pointer_x"),
                             pointer_y=data.get("pointer_y"),
+                            provider_override=str(data.get("provider_override") or "") or None,
                         )
                     )
+            elif mtype == "demo.run":
+                text = str(data.get("text") or "How are you doing?").strip()
+                asyncio.create_task(
+                    loop.handle_utterance(
+                        text,
+                        provider_override="fake:demo",
+                    )
+                )
+            elif mtype == "input.voice.start":
+                if mic_task and not mic_task.done():
+                    mic.request_stop()
+                else:
+                    async def _run_native_mic() -> None:
+                        await emit("voice.listening", {"active": True, "status": "Listening…"})
+                        await emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
+                        try:
+                            async def _on_lvl(lvl: float) -> None:
+                                await emit("voice.level", {"level": round(lvl, 3)})
+
+                            pcm = await mic.record(on_level=_on_lvl)
+                        except Exception as exc:
+                            await emit("voice.listening", {"active": False, "status": ""})
+                            await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
+                            await emit("bubble.transcript", {"text": f"Mic error: {exc}", "final": True})
+                            return
+
+                        await emit("voice.listening", {"active": False, "status": "Transcribing…"})
+                        if not pcm or len(pcm) < 3200:
+                            await emit("voice.listening", {"active": False, "status": ""})
+                            await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
+                            return
+
+                        try:
+                            heard = await stt.transcribe(pcm)
+                        except ModuleNotFoundError:
+                            msg_note = (
+                                "Voice captured — install local STT (`uv pip install onnx-asr numpy`) "
+                                "or choose OpenAI STT in Settings → Voice."
+                            )
+                            await emit("voice.listening", {"active": False, "status": ""})
+                            await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
+                            await emit("bubble.transcript", {"text": msg_note, "final": True})
+                            await emit("bubble.stream", {"text": msg_note, "streaming": False})
+                            return
+                        except Exception as exc:
+                            err_note = f"Speech error: {exc}"
+                            await emit("voice.listening", {"active": False, "status": ""})
+                            await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
+                            await emit("bubble.transcript", {"text": err_note, "final": True})
+                            return
+
+                        await emit("voice.listening", {"active": False, "status": ""})
+                        if heard:
+                            await emit("bubble.transcript", {"text": heard, "final": True})
+                            await loop.handle_utterance(heard)
+                        else:
+                            await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
+
+                    mic_task = asyncio.create_task(_run_native_mic())
+            elif mtype == "input.voice.stop":
+                mic.request_stop()
             elif mtype == "input.voice.partial":
                 await emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
                 if txt := data.get("text"):
@@ -171,7 +238,9 @@ async def handle_session(ws: Any, config: Config) -> None:
                         )
                     )
             elif mtype == "input.cancel":
+                mic.request_stop()
                 pcm_buffer.clear()
+                await emit("voice.listening", {"active": False, "status": ""})
                 await loop.cancel(reason=str(data.get("reason") or "escape"))
             elif mtype == "mode.set":
                 try:
@@ -202,6 +271,14 @@ async def handle_session(ws: Any, config: Config) -> None:
                 await emit("diagnostics.state", build_diagnostics())
             elif mtype == "diagnostics.get":
                 await emit("diagnostics.state", build_diagnostics())
+            elif mtype == "models.list":
+                vendor = str(data.get("vendor") or "").strip().lower()
+                if vendor:
+                    async def _fetch_models(v: str) -> None:
+                        res = await list_models_for_vendor(v, config)
+                        await emit("models.state", res.to_dict())
+
+                    asyncio.create_task(_fetch_models(vendor))
             elif mtype == "updater.check":
                 asyncio.create_task(updater.check(on_progress=emit_updater))
             elif mtype == "updater.apply":
@@ -211,6 +288,9 @@ async def handle_session(ws: Any, config: Config) -> None:
             elif mtype == "foreground.reply":
                 loop.resolve_foreground(str(data.get("id") or ""), str(data.get("scope") or "deny"))
     finally:
+        mic.request_stop()
+        if mic_task and not mic_task.done():
+            mic_task.cancel()
         update_task.cancel()
         await capturer.stop()
         await loop.cancel("disconnect")

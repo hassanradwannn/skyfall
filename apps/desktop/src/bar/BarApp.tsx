@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Mic, Settings, Square } from "lucide-react";
+import { Loader2, Mic, Settings, Square } from "lucide-react";
 import { SkyfallLogo } from "../shared/SkyfallLogo";
+import { startWindowDrag } from "../shared/windowDrag";
 import { OnboardingFlow } from "./OnboardingFlow";
 import { SettingsPane, type TabId } from "./SettingsPane";
 import {
@@ -10,8 +11,10 @@ import {
   splitProviderSpec,
   type BrainEnvelope,
   type ClockTelemetry,
+  type CursorState,
   type DiagnosticsState,
   type ExecutionMode,
+  type LiveModelCatalog,
   type SkyfallSettings,
   type UpdaterState,
 } from "../shared/protocol";
@@ -42,23 +45,35 @@ export const BarApp: React.FC = () => {
   const [settings, setSettings] = useState<SkyfallSettings>(INITIAL_SETTINGS);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsState | null>(null);
   const [updater, setUpdater] = useState<UpdaterState | null>(null);
+  const [modelCatalogs, setModelCatalogs] = useState<Record<string, LiveModelCatalog>>({});
   const [input, setInput] = useState("");
   const [connected, setConnected] = useState(false);
   const [listening, setListening] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState("");
+  const [heardText, setHeardText] = useState("");
+  const [micLevel, setMicLevel] = useState(0);
+  const [cursorState, setCursorState] = useState<CursorState>("idle");
+  const [activityLabel, setActivityLabel] = useState("");
   const [lastClock, setLastClock] = useState<ClockTelemetry | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<any>(null);
+  const listeningRef = useRef(false);
+  const heardClearTimer = useRef<number | null>(null);
   const lastEscRef = useRef<number>(0);
 
-  // Dynamically size window to match compact Command Bar vs Onboarding vs Settings Studio
+  useEffect(() => {
+    listeningRef.current = listening;
+  }, [listening]);
+
+  // Dock Floating Command Bar cleanly at top-center; center Onboarding & Settings Studio!
   useEffect(() => {
     if (view === "bar") {
-      invoke("resize_main_window", { width: 580, height: 64 }).catch(() => {});
+      invoke("resize_main_window", { width: 620, height: 62, dockTop: true }).catch(() => {});
     } else if (view === "onboarding") {
-      invoke("resize_main_window", { width: 640, height: 540 }).catch(() => {});
+      invoke("resize_main_window", { width: 640, height: 560, dockTop: false }).catch(() => {});
     } else {
-      invoke("resize_main_window", { width: 720, height: 540 }).catch(() => {});
+      invoke("resize_main_window", { width: 720, height: 560, dockTop: false }).catch(() => {});
     }
   }, [view]);
 
@@ -104,6 +119,11 @@ export const BarApp: React.FC = () => {
         setDiagnostics(d as unknown as DiagnosticsState);
       } else if (msg.type === "updater.state") {
         setUpdater(d as unknown as UpdaterState);
+      } else if (msg.type === "models.state") {
+        const cat = d as unknown as LiveModelCatalog;
+        if (cat.vendor) {
+          setModelCatalogs((prev) => ({ ...prev, [cat.vendor]: cat }));
+        }
       } else if (msg.type === "task.status") {
         setSettings((prev) => ({
           ...prev,
@@ -112,6 +132,37 @@ export const BarApp: React.FC = () => {
         }));
       } else if (msg.type === "telemetry.clock") {
         setLastClock(d as unknown as ClockTelemetry);
+      } else if (msg.type === "cursor.state") {
+        const st = (d.state as CursorState) || "idle";
+        setCursorState(st);
+        setActivityLabel(String(d.label || ""));
+        if (st === "done") {
+          window.setTimeout(() => {
+            setCursorState((cur) => (cur === "done" ? "idle" : cur));
+            setActivityLabel("");
+          }, 2600);
+        }
+      } else if (msg.type === "voice.listening") {
+        const active = Boolean(d.active);
+        setListening(active);
+        setVoiceStatus(String(d.status || ""));
+        if (!active) setMicLevel(0);
+      } else if (msg.type === "voice.level") {
+        setMicLevel(Math.max(0, Math.min(1, Number(d.level || 0))));
+      } else if (msg.type === "bubble.transcript") {
+        const txt = String(d.text || "");
+        setHeardText(txt);
+        if (heardClearTimer.current) {
+          window.clearTimeout(heardClearTimer.current);
+          heardClearTimer.current = null;
+        }
+        if (d.final && txt) {
+          heardClearTimer.current = window.setTimeout(() => {
+            setHeardText("");
+          }, 4200);
+        }
+      } else if (msg.type === "bubble.clear") {
+        setHeardText("");
       } else if (msg.type === "voice.listen_request") {
         // Hands-free voice approval: auto-open mic so the user just says "Allow" or "Cancel"!
         startVoice();
@@ -141,6 +192,15 @@ export const BarApp: React.FC = () => {
       invoke("send_brain_event", { eventType: "updater.check", data: {} }).catch(() => {});
     });
 
+    const unlistenToggleListen = listen("skyfall://toggle-listen", () => {
+      setView("bar");
+      if (listeningRef.current) {
+        stopVoice();
+      } else {
+        startVoice();
+      }
+    });
+
     return () => {
       unlistenBrain.then((f) => f());
       unlistenConn.then((f) => f());
@@ -148,6 +208,7 @@ export const BarApp: React.FC = () => {
       unlistenSettings.then((f) => f());
       unlistenOnboard.then((f) => f());
       unlistenUpdates.then((f) => f());
+      unlistenToggleListen.then((f) => f());
     };
   }, []);
 
@@ -173,12 +234,15 @@ export const BarApp: React.FC = () => {
   };
 
   const runDemoPrompt = async (prompt: string) => {
-    await invoke("send_brain_event", { eventType: "provider.set", data: { provider: "fake:demo" } }).catch(() => {});
-    await sendCommand(prompt);
+    await invoke("send_brain_event", { eventType: "demo.run", data: { text: prompt } }).catch(() => {});
   };
 
   const stopAll = async (reason = "bar_stop") => {
     stopVoice();
+    setHeardText("");
+    setVoiceStatus("");
+    setCursorState("idle");
+    setActivityLabel("");
     await invoke("send_brain_event", {
       eventType: "input.cancel",
       data: { reason },
@@ -186,11 +250,13 @@ export const BarApp: React.FC = () => {
   };
 
   const startVoice = () => {
-    if (listening) return;
+    if (listeningRef.current) return;
     setListening(true);
-    invoke("send_brain_event", { eventType: "input.voice.partial", data: { text: "" } }).catch(() => {});
+    setHeardText("");
+    setVoiceStatus("Listening…");
     const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (SpeechRec) {
+      invoke("send_brain_event", { eventType: "input.voice.partial", data: { text: "" } }).catch(() => {});
       try {
         const rec = new SpeechRec();
         rec.continuous = false;
@@ -204,39 +270,63 @@ export const BarApp: React.FC = () => {
             else interim += t;
           }
           if (interim) {
+            setHeardText(interim);
             invoke("send_brain_event", { eventType: "input.voice.partial", data: { text: interim } }).catch(() => {});
           }
           if (finalTxt) {
+            const cleaned = finalTxt.trim();
             setListening(false);
+            setVoiceStatus("");
+            setHeardText(cleaned);
             invoke("send_brain_event", {
               eventType: "input.voice.final",
-              data: { text: finalTxt.trim() },
+              data: { text: cleaned },
             }).catch(() => {});
           }
         };
-        rec.onerror = () => setListening(false);
-        rec.onend = () => setListening(false);
+        rec.onerror = () => {
+          setListening(false);
+          setVoiceStatus("");
+        };
+        rec.onend = () => {
+          setListening(false);
+          setVoiceStatus("");
+        };
         recognitionRef.current = rec;
         rec.start();
+        return;
       } catch {
-        setListening(false);
+        // Fall through to native Brain MicRecorder
       }
     }
+    // Native Brain mic capture (Ubuntu Linux parecord/arecord & cross-platform sounddevice)
+    invoke("send_brain_event", { eventType: "input.voice.start", data: {} }).catch(() => {
+      setListening(false);
+      setVoiceStatus("");
+    });
   };
 
   const stopVoice = () => {
     setListening(false);
+    setVoiceStatus("");
     try {
       recognitionRef.current?.stop();
     } catch {
       // ignore
     }
+    invoke("send_brain_event", { eventType: "input.voice.stop", data: {} }).catch(() => {});
+  };
+
+  const fetchModels = (vendor: string) => {
+    invoke("send_brain_event", { eventType: "models.list", data: { vendor } }).catch(() => {});
   };
 
   if (view === "onboarding") {
     return (
       <OnboardingFlow
         settings={settings}
+        modelCatalogs={modelCatalogs}
+        onFetchModels={fetchModels}
         onSavePatch={savePatch}
         onTestDemo={runDemoPrompt}
         onFinish={() => setView("bar")}
@@ -250,8 +340,10 @@ export const BarApp: React.FC = () => {
         settings={settings}
         diagnostics={diagnostics}
         updater={updater}
+        modelCatalogs={modelCatalogs}
         initialTab={settingsTab}
         connected={connected}
+        onFetchModels={fetchModels}
         onSavePatch={savePatch}
         onCheckUpdates={async () => {
           await invoke("send_brain_event", { eventType: "updater.check", data: {} }).catch(() => {});
@@ -271,31 +363,71 @@ export const BarApp: React.FC = () => {
 
   const { vendor } = splitProviderSpec(settings.provider);
   const providerLabel = vendor === "antigravity" ? "Antigravity" : vendor;
+  const isWorking = cursorState === "working" || cursorState === "thinking";
+  const showHeardBar = listening || Boolean(voiceStatus) || Boolean(heardText);
 
   return (
-    <div className="sf-bar">
+    <div
+      className={`sf-bar sf-draggable ${isWorking ? "is-working" : ""} ${listening ? "is-listening" : ""}`}
+      onMouseDown={startWindowDrag}
+    >
+      {isWorking && <div className="sf-bar-progress" aria-hidden="true" />}
+
       <div className="sf-bar-drag" data-tauri-drag-region title="Drag to move Skyfall">
         <SkyfallLogo size={20} />
       </div>
 
-      <form
-        className="sf-bar-form"
-        onSubmit={(e) => {
-          e.preventDefault();
-          sendCommand();
-        }}
-      >
-        <input
-          ref={inputRef}
-          className="sf-bar-input"
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder="Ask Skyfall anything…"
-          autoFocus
-        />
-      </form>
+      {showHeardBar ? (
+        <div
+          className="sf-bar-heard"
+          onClick={() => {
+            if (!listening) {
+              setHeardText("");
+              inputRef.current?.focus();
+            }
+          }}
+        >
+          {listening && (
+            <span className="sf-voice-bars" aria-hidden="true">
+              <span style={{ transform: `scaleY(${0.35 + micLevel * 0.9})` }} />
+              <span style={{ transform: `scaleY(${0.55 + micLevel * 1.1})` }} />
+              <span style={{ transform: `scaleY(${0.35 + micLevel * 0.8})` }} />
+            </span>
+          )}
+          <span className={`sf-bar-heard-text ${heardText ? "has-text" : ""}`}>
+            {heardText ? `“${heardText}”` : voiceStatus || "Listening… speak now"}
+          </span>
+        </div>
+      ) : (
+        <form
+          className="sf-bar-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            sendCommand();
+          }}
+        >
+          <input
+            ref={inputRef}
+            className="sf-bar-input"
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            placeholder={`Ask Skyfall… (${settings.shortcuts.toggle_listen} to speak)`}
+            autoFocus
+          />
+        </form>
+      )}
 
-      {(updater?.state === "available" || updater?.state === "ready_to_restart") ? (
+      {isWorking ? (
+        <span className="sf-bar-pill sf-bar-pill-working" data-tauri-drag-region>
+          <Loader2 size={12} className="sf-spin" />
+          <span>{activityLabel || (cursorState === "thinking" ? "Thinking" : "Working")}</span>
+        </span>
+      ) : listening ? (
+        <span className="sf-bar-pill sf-bar-pill-listening" data-tauri-drag-region>
+          <span className="sf-pulse-dot" />
+          <span>Listening</span>
+        </span>
+      ) : updater?.state === "available" || updater?.state === "ready_to_restart" ? (
         <button
           type="button"
           className="sf-bar-pill sf-bar-pill-update"
@@ -320,7 +452,7 @@ export const BarApp: React.FC = () => {
         type="button"
         className={`sf-bar-icon ${listening ? "listening" : ""}`}
         onClick={() => (listening ? stopVoice() : startVoice())}
-        title="Speak to Skyfall"
+        title={`Speak to Skyfall (${settings.shortcuts.toggle_listen})`}
         aria-label="Toggle microphone"
       >
         <Mic size={16} />
@@ -328,7 +460,7 @@ export const BarApp: React.FC = () => {
 
       <button
         type="button"
-        className="sf-bar-icon"
+        className={`sf-bar-icon ${isWorking || listening ? "stop-active" : ""}`}
         onClick={() => stopAll("bar_stop")}
         title="Cancel & return to idle (Esc × 2)"
         aria-label="Stop"

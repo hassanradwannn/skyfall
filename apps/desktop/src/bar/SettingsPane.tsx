@@ -2,6 +2,8 @@ import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Keyboard, Layers, Mic, MousePointer, RefreshCw, X } from "lucide-react";
 import { SkyfallLogo } from "../shared/SkyfallLogo";
+import { CustomSelect } from "../shared/CustomSelect";
+import { startWindowDrag } from "../shared/windowDrag";
 import {
   DEFAULT_SHORTCUTS,
   EFFORT_OPTIONS,
@@ -13,6 +15,7 @@ import {
   type DiagnosticsState,
   type EffortLevel,
   type ExecutionMode,
+  type LiveModelCatalog,
   type ShortcutMap,
   type SkyfallSettings,
   type UpdaterState,
@@ -24,8 +27,10 @@ interface SettingsPaneProps {
   settings: SkyfallSettings;
   diagnostics: DiagnosticsState | null;
   updater: UpdaterState | null;
+  modelCatalogs: Record<string, LiveModelCatalog>;
   initialTab?: TabId;
   connected: boolean;
+  onFetchModels: (vendor: string) => void;
   onSavePatch: (patch: Record<string, unknown>) => Promise<void>;
   onCheckUpdates: () => Promise<void>;
   onApplyUpdate: () => Promise<void>;
@@ -55,8 +60,10 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   settings,
   diagnostics,
   updater,
+  modelCatalogs,
   initialTab = "providers",
   connected,
+  onFetchModels,
   onSavePatch,
   onCheckUpdates,
   onApplyUpdate,
@@ -71,6 +78,14 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   const parsed = splitProviderSpec(settings.provider || "antigravity:hydrogen");
   const activeFamily =
     PROVIDER_FAMILIES.find((f) => f.vendor === parsed.vendor) || PROVIDER_FAMILIES[0];
+  const liveCatalog = modelCatalogs[activeFamily.vendor];
+  const modelOptions = liveCatalog?.models?.length ? liveCatalog.models : activeFamily.models;
+
+  useEffect(() => {
+    if (tab === "providers") {
+      onFetchModels(activeFamily.vendor);
+    }
+  }, [tab, activeFamily.vendor]);
 
   const [customModel, setCustomModel] = useState("");
   const [keyValue, setKeyValue] = useState("");
@@ -123,7 +138,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   return (
     <div className="sf-window sf-settings-window">
       <aside className="sf-sidebar">
-        <div className="sf-sidebar-top" data-tauri-drag-region>
+        <div className="sf-sidebar-top sf-draggable" data-tauri-drag-region onMouseDown={startWindowDrag}>
           <SkyfallLogo size={20} />
           <span className="sf-brand-title" data-tauri-drag-region>Skyfall</span>
         </div>
@@ -157,7 +172,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
       </aside>
 
       <section className="sf-content">
-        <div className="sf-content-top">
+        <div className="sf-content-top sf-draggable" onMouseDown={startWindowDrag}>
           <div className="sf-drag-strip" data-tauri-drag-region>
             {savedToast && <span className="sf-toast">{savedToast}</span>}
           </div>
@@ -201,25 +216,32 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
 
               {/* Model & Reasoning Effort Controls for the selected provider */}
               <div className="sf-field">
-                <label>Model ({activeFamily.name})</label>
-                <div className="sf-inline-row">
-                  <select
-                    className="sf-select"
-                    value={activeFamily.models.some((m) => m.id === parsed.model) ? parsed.model : "__custom"}
-                    onChange={(e) => {
-                      if (e.target.value !== "__custom") selectModel(e.target.value);
-                    }}
+                <div className="sf-label-row">
+                  <label>Model ({activeFamily.name})</label>
+                  <button
+                    type="button"
+                    className="sf-refresh-link"
+                    onClick={() => onFetchModels(activeFamily.vendor)}
+                    title="Fetch live available models from provider"
                   >
-                    {activeFamily.models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
-                    {!activeFamily.models.some((m) => m.id === parsed.model) && (
-                      <option value="__custom">{parsed.model} (Custom)</option>
-                    )}
-                  </select>
+                    <RefreshCw size={11} />
+                    <span>{liveCatalog?.source === "live" ? "Live · Refresh" : "Refresh"}</span>
+                  </button>
                 </div>
+                <CustomSelect
+                  value={parsed.model}
+                  options={modelOptions}
+                  loading={!liveCatalog}
+                  onChange={selectModel}
+                />
+                {liveCatalog?.note && <div className="sf-hint">{liveCatalog.note}</div>}
+                {activeFamily.vendor === "antigravity" && diagnostics && !diagnostics.agy_cli_path && (
+                  <div className="sf-install-callout">
+                    <strong>Antigravity CLI (agy) not found on this machine.</strong>
+                    <span>Install it in terminal:</span>
+                    <code>curl -fsSL https://antigravity.google/cli/install.sh | bash</code>
+                  </div>
+                )}
                 <div className="sf-inline-row" style={{ marginTop: 6 }}>
                   <input
                     className="sf-input"
@@ -286,6 +308,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                         await onSavePatch({ api_keys: { [activeFamily.vendor]: keyValue.trim() } });
                         setKeyValue("");
                         flash("API key saved");
+                        window.setTimeout(() => onFetchModels(activeFamily.vendor), 150);
                       }}
                     >
                       Save
@@ -312,6 +335,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               {(
                 [
                   ["toggle_bar", "Toggle Skyfall bar", "Open or hide the floating command bar"],
+                  ["toggle_listen", "Engage listening mode", "Start or stop hands-free voice listening anywhere"],
                   ["emergency_stop", "Global emergency stop", "Hard stop shortcut from any window"],
                   ["toggle_guide", "Guide mode", "Highlight & explain without clicking"],
                   ["toggle_mode", "Background / Drive toggle", "Switch synthetic vs physical cursor"],
@@ -434,38 +458,28 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
 
               <div className="sf-field">
                 <label>Speech-to-text (STT)</label>
-                <select
-                  className="sf-select"
+                <CustomSelect
                   value={settings.stt}
-                  onChange={async (e) => {
-                    await onSavePatch({ stt: e.target.value });
+                  searchable={false}
+                  options={STT_OPTIONS.map((o) => ({ id: o.id, label: o.label }))}
+                  onChange={async (val) => {
+                    await onSavePatch({ stt: val });
                     flash("STT updated");
                   }}
-                >
-                  {STT_OPTIONS.map((o) => (
-                    <option key={o.id} value={o.id}>
-                      {o.label}
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
 
               <div className="sf-field">
                 <label>Spoken replies (TTS)</label>
-                <select
-                  className="sf-select"
+                <CustomSelect
                   value={settings.tts}
-                  onChange={async (e) => {
-                    await onSavePatch({ tts: e.target.value, speak_replies: e.target.value !== "none" });
+                  searchable={false}
+                  options={TTS_OPTIONS.map((o) => ({ id: o.id, label: o.label }))}
+                  onChange={async (val) => {
+                    await onSavePatch({ tts: val, speak_replies: val !== "none" });
                     flash("TTS updated");
                   }}
-                >
-                  {TTS_OPTIONS.map((o) => (
-                    <option key={o.id} value={o.id}>
-                      {o.label}
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
 
               <div className="sf-field">

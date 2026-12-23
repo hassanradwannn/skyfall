@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, LogicalSize, Manager};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -21,9 +21,15 @@ struct BrainState {
     current_mode: Mutex<String>,
 }
 
+fn default_toggle_listen() -> String {
+    "Control+Shift+L".into()
+}
+
 #[derive(Debug, Deserialize)]
 struct ShortcutConfig {
     toggle_bar: String,
+    #[serde(default = "default_toggle_listen")]
+    toggle_listen: String,
     emergency_stop: String,
     toggle_guide: String,
     toggle_mode: String,
@@ -70,23 +76,57 @@ fn set_overlay_interactive(app: AppHandle, interactive: bool) {
     }
 }
 
-#[tauri::command]
-fn set_overlay_visible(app: AppHandle, visible: bool) {
+fn ensure_overlay_visible_sized(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("overlay") {
-        if visible {
-            overlay_platform::configure_overlay_window(&win);
+        let already_visible = win.is_visible().unwrap_or(false);
+        let mon_opt = win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten());
+        if !already_visible {
+            if let Some(ref mon) = mon_opt {
+                let _ = win.set_position(*mon.position());
+                let _ = win.set_size(*mon.size());
+            }
             let _ = win.show();
-        } else {
-            let _ = win.set_ignore_cursor_events(true);
-            let _ = win.hide();
+            if let Some(ref mon) = mon_opt {
+                let _ = win.set_position(*mon.position());
+                let _ = win.set_size(*mon.size());
+            }
+            let _ = win.set_always_on_top(true);
+            // On Linux GTK3/X11, empty input shape (click-through) must be set AFTER show()!
+            overlay_platform::configure_overlay_window(&win);
         }
     }
 }
 
 #[tauri::command]
-fn resize_main_window(app: AppHandle, width: f64, height: f64) {
+fn set_overlay_visible(app: AppHandle, visible: bool) {
+    if visible {
+        ensure_overlay_visible_sized(&app);
+    } else if let Some(win) = app.get_webview_window("overlay") {
+        let _ = win.set_ignore_cursor_events(true);
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+fn resize_main_window(app: AppHandle, width: f64, height: f64, dock_top: Option<bool>) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_size(LogicalSize::new(width, height));
+        if dock_top.unwrap_or(false) {
+            if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+                let sf = mon.scale_factor();
+                let mon_pos = mon.position();
+                let mon_size = mon.size();
+                let phys_w = (width * sf).round() as i32;
+                let x = mon_pos.x + ((mon_size.width as i32 - phys_w) / 2).max(12);
+                #[cfg(target_os = "windows")]
+                let top_offset = (18.0 * sf).round() as i32;
+                #[cfg(not(target_os = "windows"))]
+                let top_offset = (40.0 * sf).round() as i32;
+                let _ = win.set_position(PhysicalPosition::new(x, mon_pos.y + top_offset));
+            }
+        } else {
+            let _ = win.center();
+        }
     }
 }
 
@@ -135,6 +175,13 @@ fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Resu
         }
     })?;
 
+    apply_shortcut(app, &cfg.toggle_listen, |h| {
+        if let Some(win) = h.get_webview_window("main") {
+            let _ = win.show();
+        }
+        let _ = h.emit("skyfall://toggle-listen", ());
+    })?;
+
     apply_shortcut(app, &cfg.emergency_stop, |h| {
         let _ = dispatch_brain_json(
             h,
@@ -169,6 +216,8 @@ fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Resu
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "Open Skyfall Bar", true, None::<&str>)?;
+    let listen_item =
+        MenuItem::with_id(app, "listen", "Start / Stop Listening", true, None::<&str>)?;
     let settings_item =
         MenuItem::with_id(app, "settings", "Settings & Providers…", true, None::<&str>)?;
     let onboard_item =
@@ -190,6 +239,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         app,
         &[
             &show_item,
+            &listen_item,
             &settings_item,
             &onboard_item,
             &updates_item,
@@ -251,6 +301,12 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     let _ = win.set_focus();
                     let _ = app.emit("skyfall://focus-bar", ());
                 }
+            }
+            "listen" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                }
+                let _ = app.emit("skyfall://toggle-listen", ());
             }
             "settings" => {
                 if let Some(ov) = app.get_webview_window("overlay") {
@@ -329,6 +385,40 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                     while let Some(Ok(msg)) = read.next().await {
                         if let Message::Text(txt) = msg {
                             if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                // Show & size the fullscreen overlay directly from Rust on active visual events
+                                // so hidden Linux WebKit2GTK windows wake up immediately with full monitor bounds!
+                                if let Some(ev_type) = val.get("type").and_then(|t| t.as_str()) {
+                                    match ev_type {
+                                        "cursor.move"
+                                        | "cursor.click_fx"
+                                        | "bubble.stream"
+                                        | "bubble.transcript"
+                                        | "guide.draw"
+                                        | "som.numbers" => {
+                                            ensure_overlay_visible_sized(&app);
+                                        }
+                                        "cursor.state" => {
+                                            let st = val
+                                                .get("data")
+                                                .and_then(|d| d.get("state"))
+                                                .and_then(|s| s.as_str())
+                                                .unwrap_or("idle");
+                                            if st != "idle" {
+                                                ensure_overlay_visible_sized(&app);
+                                            }
+                                        }
+                                        "voice.level" => {
+                                            if let Some(lvl) = val
+                                                .get("data")
+                                                .and_then(|d| d.get("level"))
+                                                .and_then(|v| v.as_f64())
+                                            {
+                                                let _ = app.emit("skyfall://mic-level", lvl);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 let _ = app.emit("skyfall://brain-event", val);
                             }
                         }
@@ -377,6 +467,7 @@ pub fn run() {
 
             let default_sc = ShortcutConfig {
                 toggle_bar: "Control+Space".into(),
+                toggle_listen: "Control+Shift+L".into(),
                 emergency_stop: "Control+Shift+Escape".into(),
                 toggle_guide: "Control+Shift+G".into(),
                 toggle_mode: "Control+Shift+M".into(),

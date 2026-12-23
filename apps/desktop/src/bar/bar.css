@@ -1,5 +1,9 @@
 /* Skyfall v2 Design System — Stratosphere Graphite & Zenith Azure (60/30/10, 8pt Grid, Montserrat) */
 
+:root {
+  color-scheme: dark;
+}
+
 * {
   box-sizing: border-box;
   margin: 0;
@@ -24,7 +28,16 @@ select {
 }
 
 /* ---------------------------------------------------------- Floating Command Bar */
+.sf-draggable {
+  cursor: grab;
+}
+
+.sf-draggable:active {
+  cursor: grabbing;
+}
+
 .sf-bar {
+  position: relative;
   width: 100%;
   height: 54px;
   display: flex;
@@ -35,6 +48,159 @@ select {
   background: #141518;
   border: 1px solid #262930;
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.sf-bar.is-working {
+  border-color: rgba(45, 127, 249, 0.55);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(45, 127, 249, 0.18);
+}
+
+.sf-bar.is-listening {
+  border-color: #2d7ff9;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6), 0 0 18px rgba(45, 127, 249, 0.22);
+}
+
+.sf-bar-progress {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent 0%, #2d7ff9 35%, #a8d4ff 50%, #2d7ff9 65%, transparent 100%);
+  background-size: 200% 100%;
+  animation: sf-progress-sweep 1.25s linear infinite;
+}
+
+.sf-bar-heard {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  overflow: hidden;
+}
+
+.sf-bar-heard-text {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #9ba1ad;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sf-bar-heard-text.has-text {
+  color: #f4f5f7;
+  font-weight: 600;
+}
+
+.sf-voice-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.sf-voice-bars span {
+  width: 2.5px;
+  height: 14px;
+  border-radius: 99px;
+  background: #2d7ff9;
+  transition: transform 70ms ease-out;
+}
+
+.sf-bar-pill-working {
+  color: #f4f5f7;
+  border-color: rgba(45, 127, 249, 0.55);
+  background: rgba(45, 127, 249, 0.18);
+  font-weight: 600;
+}
+
+.sf-bar-pill-listening {
+  color: #a8d4ff;
+  border-color: rgba(45, 127, 249, 0.65);
+  background: rgba(45, 127, 249, 0.2);
+  font-weight: 600;
+}
+
+.sf-spin {
+  animation: sf-spin 0.9s linear infinite;
+  color: #a8d4ff;
+}
+
+.sf-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #2d7ff9;
+  box-shadow: 0 0 8px #2d7ff9;
+  animation: sf-pulse 1s ease-in-out infinite;
+}
+
+.sf-bar-icon.stop-active {
+  background: rgba(244, 245, 247, 0.12);
+  color: #f4f5f7;
+  border-color: #3b4250;
+}
+
+.sf-install-callout {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(45, 127, 249, 0.1);
+  border: 1px solid rgba(45, 127, 249, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: #c4c8d0;
+}
+
+.sf-install-callout strong {
+  color: #f4f5f7;
+  font-weight: 600;
+}
+
+.sf-install-callout code {
+  margin-top: 2px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: #0e0f12;
+  border: 1px solid #262930;
+  color: #a8d4ff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  user-select: all;
+}
+
+@keyframes sf-progress-sweep {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
+}
+
+@keyframes sf-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes sf-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
 }
 
 .sf-bar-drag {
@@ -556,6 +722,183 @@ select {
 .sf-select:focus,
 .sf-input:focus {
   border-color: #2d7ff9;
+}
+
+.sf-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sf-refresh-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: #2d7ff9;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sf-refresh-link:hover {
+  color: #a8d4ff;
+}
+
+/* Custom Matte Dark Dropdown (100% immune to Linux WebKit2GTK white <select>) */
+.sf-cselect {
+  position: relative;
+  width: 100%;
+}
+
+.sf-cselect-trigger {
+  width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid #262930;
+  background: #1b1d22;
+  color: #f4f5f7;
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.sf-cselect.open .sf-cselect-trigger,
+.sf-cselect-trigger:focus {
+  border-color: #2d7ff9;
+  outline: none;
+}
+
+.sf-cselect-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #f4f5f7;
+}
+
+.sf-cselect-chev {
+  color: #8e94a0;
+  flex-shrink: 0;
+  transition: transform 140ms ease;
+}
+
+.sf-cselect.open .sf-cselect-chev {
+  transform: rotate(180deg);
+}
+
+.sf-cselect-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 80;
+  border-radius: 10px;
+  background: #141518;
+  border: 1px solid #2d313a;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.72);
+  overflow: hidden;
+}
+
+.sf-cselect-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid #22252b;
+  color: #8e94a0;
+}
+
+.sf-cselect-search input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #f4f5f7;
+  font-size: 12.5px;
+}
+
+.sf-cselect-items {
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.sf-cselect-opt {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: #f4f5f7;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sf-cselect-opt:hover,
+.sf-cselect-opt.selected {
+  background: #21242c;
+}
+
+.sf-cselect-opt-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.sf-cselect-opt-lbl {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f4f5f7;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sf-cselect-opt-id {
+  font-size: 11px;
+  color: #7e8491;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sf-cselect-opt-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sf-cselect-meta {
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(45, 127, 249, 0.14);
+  color: #a8d4ff;
+  font-weight: 600;
+}
+
+.sf-cselect-check {
+  color: #2d7ff9;
+}
+
+.sf-cselect-empty {
+  padding: 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: #7e8491;
 }
 
 .sf-inline-row {

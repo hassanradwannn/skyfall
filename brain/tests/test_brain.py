@@ -176,3 +176,51 @@ def test_updater_semver_and_status():
     d = upd.status.to_dict()
     assert d["current_version"] == "0.1.0"
     assert d["install_kind"] in ("source", "release")
+
+
+def test_parse_agy_models_and_catalog_fake():
+    from skyfall_brain.providers.catalog import list_models_for_vendor, parse_agy_models_output
+
+    table = """
+    NAME            DISPLAY
+    hydrogen        Gemini 4 Hydrogen
+    neon            Gemini 4 Neon
+    """
+    parsed = parse_agy_models_output(table)
+    assert [m.id for m in parsed] == ["hydrogen", "neon"]
+    assert parsed[0].label == "Gemini 4 Hydrogen"
+
+    res = asyncio.run(list_models_for_vendor("fake", Config()))
+    assert res.source == "live"
+    assert res.models[0].id == "demo"
+
+
+def test_demo_override_preserves_provider_and_mic_rms():
+    from skyfall_brain.audio.mic import _pcm_rms
+    from skyfall_brain.settings_store import load_ui_settings
+
+    # Verify default listen shortcut is present
+    ui = load_ui_settings(Config())
+    assert ui["shortcuts"]["toggle_listen"] == "Control+Shift+L"
+
+    # Verify PCM RMS helper on silence vs loud tone
+    assert _pcm_rms(b"\x00\x00" * 160) == 0.0
+    assert _pcm_rms((b"\x00\x20") * 160) > 0.2
+
+    # Verify provider_override runs demo without mutating loop.provider_spec
+    async def _run():
+        cfg = Config(provider="antigravity:hydrogen", mode=ExecutionMode.BACKGROUND)
+        driver = _BackgroundNeedsForegroundDriver()
+        frames = FrameRingBuffer()
+        events = []
+
+        async def emit(ev, data):
+            events.append((ev, data))
+
+        loop = SkyfallLoop(config=cfg, emit=emit, driver=driver, frames=frames)
+        await loop.handle_utterance("show me guide mode", provider_override="fake:demo")
+        assert loop.provider_spec == "antigravity:hydrogen"
+        assert any(ev == "guide.draw" for ev, _ in events)
+        assert any(ev == "bubble.stream" for ev, _ in events)
+
+    asyncio.run(_run())

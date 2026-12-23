@@ -31,10 +31,10 @@ from ..types import Frame, Message, ToolSpec
 from .base import ProviderError, StreamTiming
 
 INSTALL_HINT = (
-    "Skyfall could not find the Antigravity CLI (`agy`). Install it from "
-    "https://antigravity.google/docs/getting-started?tab=cli, run `agy login`, "
-    "or set SKYFALL_AGY_BIN to its full path. You can also use `antigravity-sdk:`, "
-    "`gemini:`, `openrouter:`, or `fake:demo`."
+    "Skyfall could not find the Antigravity CLI (`agy`). Install it with "
+    "`curl -fsSL https://antigravity.google/cli/install.sh | bash` (Linux/macOS) or "
+    "`irm https://antigravity.google/cli/install.ps1 | iex` (Windows), then sign in with `agy`. "
+    "You can also switch to Gemini API, OpenRouter, Ollama, or Offline Demo in Settings."
 )
 
 SIGN_IN_HINT = "Run `agy login` in your terminal to sign in with your Google Antigravity account."
@@ -74,6 +74,7 @@ def find_agy(explicit: str = "") -> str | None:
     if os.name == "nt":
         local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
         candidates.extend([
+            local_app / "agy" / "bin" / "agy.exe",
             local_app / "Programs" / "antigravity" / "agy.exe",
             local_app / "Antigravity" / "agy.exe",
             home / ".local" / "bin" / "agy.exe",
@@ -84,6 +85,7 @@ def find_agy(explicit: str = "") -> str | None:
             home / ".local" / "bin" / "agy",
             Path("/opt/homebrew/bin/agy"),
             Path("/usr/local/bin/agy"),
+            Path("/snap/bin/agy"),
             home / ".gemini" / "antigravity-cli" / "bin" / "agy",
         ])
 

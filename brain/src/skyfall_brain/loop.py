@@ -159,6 +159,7 @@ class SkyfallLoop:
         *,
         pointer_x: int | None = None,
         pointer_y: int | None = None,
+        provider_override: str | None = None,
     ) -> None:
         # Hands-free voice/text approval check BEFORE starting a new task!
         if self._try_resolve_pending_by_voice(text):
@@ -169,7 +170,12 @@ class SkyfallLoop:
         self._cancel_event.clear()
         self._task_fg_grant = False
         self._active_task = asyncio.create_task(
-            self._run_utterance(text, pointer_x=pointer_x, pointer_y=pointer_y)
+            self._run_utterance(
+                text,
+                pointer_x=pointer_x,
+                pointer_y=pointer_y,
+                provider_override=provider_override,
+            )
         )
         try:
             await self._active_task
@@ -182,9 +188,11 @@ class SkyfallLoop:
         *,
         pointer_x: int | None = None,
         pointer_y: int | None = None,
+        provider_override: str | None = None,
     ) -> None:
+        active_provider_spec = provider_override or self.provider_spec
         task_id = uuid.uuid4().hex[:8]
-        clock = ActionClock(task_id=task_id, command=text[:80], provider=self.provider_spec)
+        clock = ActionClock(task_id=task_id, command=text[:80], provider=active_provider_spec)
 
         # Tier 0: Instant local command reflex (<25 ms, zero LLM!)
         match = self.instant.match(
@@ -229,7 +237,7 @@ class SkyfallLoop:
             user_msg += f"Visible accessibility elements:\n{el_lines}\n"
 
         try:
-            provider = create_provider(self.provider_spec, self.config)
+            provider = create_provider(active_provider_spec, self.config)
         except ProviderError as exc:
             await self.emit("cursor.state", {"state": CursorState.ERROR.value, "label": "Provider error"})
             await self.emit("bubble.stream", {"text": str(exc), "streaming": False})

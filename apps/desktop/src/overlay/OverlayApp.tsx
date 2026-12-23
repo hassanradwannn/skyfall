@@ -15,8 +15,8 @@ export const OverlayApp: React.FC = () => {
   const [cursorState, setCursorState] = useState<CursorState>("idle");
   const [statusLabel, setStatusLabel] = useState<string>("");
   const [pos, setPos] = useState<Point>({
-    x: Math.round(window.innerWidth * 0.5),
-    y: Math.round(window.innerHeight * 0.38),
+    x: 240,
+    y: 210,
   });
   const [angleDeg, setAngleDeg] = useState(0);
   const [clicking, setClicking] = useState(false);
@@ -187,6 +187,10 @@ export const OverlayApp: React.FC = () => {
           setSomPoints(pts);
           break;
         }
+        case "voice.level": {
+          setMicLevel(Math.max(0, Math.min(1, Number(d.level || 0))));
+          break;
+        }
       }
     }).then((fn) => {
       unlisten = fn;
@@ -202,9 +206,11 @@ export const OverlayApp: React.FC = () => {
     };
   }, []);
 
-  // Clamp speech bubble cleanly inside screen viewport
-  const bubbleLeft = Math.max(16, Math.min(window.innerWidth - 380, pos.x - 160));
-  const bubbleTop = pos.y + 72 > window.innerHeight - 140 ? Math.max(16, pos.y - 125) : pos.y + 66;
+  // Clamp speech bubble cleanly inside screen viewport (safe fallback if innerWidth is still hydrating)
+  const vw = window.innerWidth > 100 ? window.innerWidth : window.screen.width || 1280;
+  const vh = window.innerHeight > 100 ? window.innerHeight : window.screen.height || 800;
+  const bubbleLeft = Math.max(16, Math.min(vw - 380, pos.x - 160));
+  const bubbleTop = pos.y + 72 > vh - 140 ? Math.max(16, pos.y - 125) : pos.y + 66;
   const shownBubbleText = bubbleTargetText.slice(0, bubbleVisibleLen);
   const showDot = bubbleStreaming || bubbleVisibleLen < bubbleTargetText.length;
 

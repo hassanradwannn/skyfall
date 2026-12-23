@@ -29,6 +29,7 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
         "auto_check_updates": True,
         "shortcuts": {
             "toggle_bar": "Control+Space",
+            "toggle_listen": "Control+Shift+L",
             "emergency_stop": "Control+Shift+Escape",
             "toggle_guide": "Control+Shift+G",
             "toggle_mode": "Control+Shift+M",
@@ -40,7 +41,18 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
         try:
             saved = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(saved, dict):
+                saved_sc = saved.get("shortcuts")
                 defaults.update(saved)
+                if isinstance(saved_sc, dict):
+                    merged_sc = {
+                        "toggle_bar": "Control+Space",
+                        "toggle_listen": "Control+Shift+L",
+                        "emergency_stop": "Control+Shift+Escape",
+                        "toggle_guide": "Control+Shift+G",
+                        "toggle_mode": "Control+Shift+M",
+                    }
+                    merged_sc.update({str(k): str(v) for k, v in saved_sc.items()})
+                    defaults["shortcuts"] = merged_sc
         except Exception:
             pass
     return defaults
