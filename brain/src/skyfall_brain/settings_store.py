@@ -25,6 +25,7 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
         "tts": cfg.tts,
         "ask_before_foreground": True,
         "always_show_bubbles": True,
+        "auto_check_updates": True,
         "shortcuts": {
             "toggle_bar": "Control+Space",
             "emergency_stop": "Control+Shift+Escape",

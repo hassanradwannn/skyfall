@@ -29,6 +29,7 @@
         "label": "overlay",
         "title": "Skyfall Overlay",
         "url": "overlay.html",
+        "visible": false,
         "fullscreen": false,
         "maximized": true,
         "resizable": false,

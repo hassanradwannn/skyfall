@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { OnboardingFlow } from "./OnboardingFlow";
-import { SettingsPane } from "./SettingsPane";
+import { SettingsPane, type TabId } from "./SettingsPane";
 import {
   DEFAULT_SHORTCUTS,
   type BrainEnvelope,
@@ -10,6 +10,7 @@ import {
   type DiagnosticsState,
   type ExecutionMode,
   type SkyfallSettings,
+  type UpdaterState,
 } from "../shared/protocol";
 
 type ViewMode = "bar" | "settings" | "onboarding";
@@ -25,6 +26,7 @@ const INITIAL_SETTINGS: SkyfallSettings = {
   tts: "none",
   ask_before_foreground: true,
   always_show_bubbles: true,
+  auto_check_updates: true,
   shortcuts: DEFAULT_SHORTCUTS,
 };
 
@@ -32,8 +34,10 @@ export const BarApp: React.FC = () => {
   const [view, setView] = useState<ViewMode>(() => {
     return window.localStorage.getItem("skyfall_onboarded") === "1" ? "bar" : "onboarding";
   });
+  const [settingsTab, setSettingsTab] = useState<TabId>("providers");
   const [settings, setSettings] = useState<SkyfallSettings>(INITIAL_SETTINGS);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsState | null>(null);
+  const [updater, setUpdater] = useState<UpdaterState | null>(null);
   const [input, setInput] = useState("");
   const [connected, setConnected] = useState(false);
   const [listening, setListening] = useState(false);
@@ -79,6 +83,8 @@ export const BarApp: React.FC = () => {
         }
       } else if (msg.type === "diagnostics.state") {
         setDiagnostics(d as unknown as DiagnosticsState);
+      } else if (msg.type === "updater.state") {
+        setUpdater(d as unknown as UpdaterState);
       } else if (msg.type === "task.status") {
         setSettings((prev) => ({
           ...prev,
@@ -105,8 +111,16 @@ export const BarApp: React.FC = () => {
       }, 40);
     });
 
-    const unlistenSettings = listen("skyfall://open-settings", () => setView("settings"));
+    const unlistenSettings = listen("skyfall://open-settings", () => {
+      setSettingsTab("providers");
+      setView("settings");
+    });
     const unlistenOnboard = listen("skyfall://open-onboarding", () => setView("onboarding"));
+    const unlistenUpdates = listen("skyfall://check-updates", () => {
+      setSettingsTab("system");
+      setView("settings");
+      invoke("send_brain_event", { eventType: "updater.check", data: {} }).catch(() => {});
+    });
 
     return () => {
       unlistenBrain.then((f) => f());
@@ -114,6 +128,7 @@ export const BarApp: React.FC = () => {
       unlistenFocus.then((f) => f());
       unlistenSettings.then((f) => f());
       unlistenOnboard.then((f) => f());
+      unlistenUpdates.then((f) => f());
     };
   }, []);
 
@@ -215,8 +230,19 @@ export const BarApp: React.FC = () => {
       <SettingsPane
         settings={settings}
         diagnostics={diagnostics}
+        updater={updater}
+        initialTab={settingsTab}
         connected={connected}
         onSavePatch={savePatch}
+        onCheckUpdates={async () => {
+          await invoke("send_brain_event", { eventType: "updater.check", data: {} }).catch(() => {});
+        }}
+        onApplyUpdate={async () => {
+          await invoke("send_brain_event", { eventType: "updater.apply", data: {} }).catch(() => {});
+        }}
+        onRestartApp={async () => {
+          await invoke("restart_skyfall").catch(() => {});
+        }}
         onOpenOnboarding={() => setView("onboarding")}
         onTestDemo={runDemoPrompt}
         onClose={() => setView("bar")}
@@ -226,10 +252,12 @@ export const BarApp: React.FC = () => {
 
   return (
     <div className="bar-shell">
-      <div className="bar-main" data-tauri-drag-region>
+      <div className="bar-main">
         <div
           className={`bar-dot ${connected ? "online" : "offline"}`}
-          title={connected ? `Connected · ${settings.provider}` : "Connecting to Skyfall Brain…"}
+          data-tauri-drag-region
+          title={connected ? `Connected · ${settings.provider} (drag here to move)` : "Connecting to Skyfall Brain…"}
+          style={{ cursor: "grab" }}
         />
 
         <form
@@ -288,8 +316,20 @@ export const BarApp: React.FC = () => {
       </div>
 
       <div className="bar-footer">
-        <span className="bar-status">{statusMsg}</span>
+        <span className="bar-status" data-tauri-drag-region>{statusMsg}</span>
         <div className="bar-pills">
+          {(updater?.state === "available" || updater?.state === "ready_to_restart") && (
+            <button
+              type="button"
+              className="bar-badge bar-badge-update"
+              onClick={() => {
+                setSettingsTab("system");
+                setView("settings");
+              }}
+            >
+              {updater.state === "ready_to_restart" ? "Restart to update" : "Update"}
+            </button>
+          )}
           <span className="bar-badge">{settings.mode}</span>
           <span className="bar-badge bar-badge-provider">{settings.provider}</span>
           {lastClock && (

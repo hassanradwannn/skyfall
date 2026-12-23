@@ -21,6 +21,10 @@ tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
 
+[features]
+# Embeds frontend dist/ into production binaries (never connects to localhost:1420)
+custom-protocol = ["tauri/custom-protocol"]
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

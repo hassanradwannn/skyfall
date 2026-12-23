@@ -32,8 +32,24 @@ export interface SkyfallSettings {
   tts: string;
   ask_before_foreground: boolean;
   always_show_bubbles: boolean;
+  auto_check_updates: boolean;
   shortcuts: ShortcutMap;
   api_keys_set?: Record<string, boolean>;
+}
+
+export interface UpdaterState {
+  state: "idle" | "checking" | "up_to_date" | "available" | "updating" | "ready_to_restart" | "error";
+  current_version: string;
+  latest_version: string;
+  current_commit: string;
+  latest_commit: string;
+  commits_behind: number;
+  install_kind: "source" | "release";
+  summary: string;
+  progress_text: string;
+  release_url: string;
+  checked_at: number;
+  error: string;
 }
 
 export interface DiagnosticsState {

@@ -10,19 +10,25 @@ import {
   type ExecutionMode,
   type ShortcutMap,
   type SkyfallSettings,
+  type UpdaterState,
 } from "../shared/protocol";
 
 interface SettingsPaneProps {
   settings: SkyfallSettings;
   diagnostics: DiagnosticsState | null;
+  updater: UpdaterState | null;
+  initialTab?: TabId;
   connected: boolean;
   onSavePatch: (patch: Record<string, unknown>) => Promise<void>;
+  onCheckUpdates: () => Promise<void>;
+  onApplyUpdate: () => Promise<void>;
+  onRestartApp: () => Promise<void>;
   onOpenOnboarding: () => void;
   onTestDemo: (prompt: string) => Promise<void>;
   onClose: () => void;
 }
 
-type TabId = "providers" | "shortcuts" | "cursor" | "voice" | "system";
+export type TabId = "providers" | "shortcuts" | "cursor" | "voice" | "system";
 
 function formatKeyEvent(e: React.KeyboardEvent): string | null {
   const ignore = new Set(["Control", "Shift", "Alt", "Meta"]);
@@ -43,13 +49,21 @@ function formatKeyEvent(e: React.KeyboardEvent): string | null {
 export const SettingsPane: React.FC<SettingsPaneProps> = ({
   settings,
   diagnostics,
+  updater,
+  initialTab = "providers",
   connected,
   onSavePatch,
+  onCheckUpdates,
+  onApplyUpdate,
+  onRestartApp,
   onOpenOnboarding,
   onTestDemo,
   onClose,
 }) => {
-  const [tab, setTab] = useState<TabId>("providers");
+  const [tab, setTab] = useState<TabId>(initialTab);
+  React.useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
   const [customSpec, setCustomSpec] = useState("");
   const [keyVendor, setKeyVendor] = useState("gemini");
   const [keyValue, setKeyValue] = useState("");
@@ -85,10 +99,10 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
 
   return (
     <div className="sf-modal-shell">
-      <div className="sf-modal-header" data-tauri-drag-region>
-        <div className="sf-brand-row">
+      <div className="sf-modal-header">
+        <div className="sf-brand-row" data-tauri-drag-region style={{ flex: 1 }}>
           <div className="sf-mini-cloud" />
-          <span className="sf-brand-name">Skyfall Settings</span>
+          <span className="sf-brand-name" data-tauri-drag-region>Skyfall Settings</span>
           {savedToast && <span className="sf-toast">{savedToast}</span>}
         </div>
         <button type="button" className="sf-close-btn" onClick={onClose} aria-label="Close settings">
@@ -104,7 +118,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               ["shortcuts", "Shortcuts"],
               ["cursor", "Cursor & Modes"],
               ["voice", "Voice & Audio"],
-              ["system", "System & Status"],
+              ["system", "Updates & System"],
             ] as [TabId, string][]
           ).map(([id, label]) => (
             <button
@@ -397,6 +411,75 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
 
           {tab === "system" && (
             <div className="sf-tab-pane">
+              <h3>Updates</h3>
+              <label className="sf-toggle-row">
+                <div>
+                  <div className="sf-toggle-title">Check for updates automatically</div>
+                  <div className="sf-toggle-desc">
+                    Checks GitHub on launch and every 12 hours. Never restarts while you are working.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.auto_check_updates ?? true}
+                  onChange={(e) => onSavePatch({ auto_check_updates: e.target.checked })}
+                />
+              </label>
+
+              <div className="sf-update-card">
+                <div className="sf-update-top">
+                  <div>
+                    <div className="sf-toggle-title">
+                      Skyfall v{updater?.current_version || "0.1.0"}
+                      {updater?.current_commit ? ` (${updater.current_commit})` : ""}
+                    </div>
+                    <div className="sf-toggle-desc">
+                      {updater?.progress_text ||
+                        updater?.summary ||
+                        "Click Check for Updates to check GitHub for newer builds."}
+                    </div>
+                  </div>
+                  <span className={`sf-update-pill sf-upd-${updater?.state || "idle"}`}>
+                    {updater?.state === "available"
+                      ? "Update available"
+                      : updater?.state === "ready_to_restart"
+                        ? "Ready to restart"
+                        : updater?.state === "updating"
+                          ? "Updating…"
+                          : updater?.state === "checking"
+                            ? "Checking…"
+                            : updater?.state === "error"
+                              ? "Error"
+                              : "Up to date"}
+                  </span>
+                </div>
+
+                <div className="sf-inline-row" style={{ marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="sf-foot-quiet"
+                    disabled={updater?.state === "checking" || updater?.state === "updating"}
+                    onClick={onCheckUpdates}
+                  >
+                    {updater?.state === "checking" ? "Checking…" : "Check for Updates"}
+                  </button>
+
+                  {updater?.state === "available" && (
+                    <button type="button" className="sf-foot-primary" onClick={onApplyUpdate}>
+                      Install Update Now
+                    </button>
+                  )}
+
+                  {updater?.state === "ready_to_restart" && (
+                    <button type="button" className="sf-foot-primary" onClick={onRestartApp}>
+                      Restart Skyfall
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="sf-divider" />
+
               <h3>System Diagnostics</h3>
               <div className="sf-diag-list">
                 <div className="sf-diag-row">

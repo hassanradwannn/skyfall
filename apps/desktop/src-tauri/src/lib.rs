@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -71,6 +71,19 @@ fn set_overlay_interactive(app: AppHandle, interactive: bool) {
 }
 
 #[tauri::command]
+fn set_overlay_visible(app: AppHandle, visible: bool) {
+    if let Some(win) = app.get_webview_window("overlay") {
+        if visible {
+            overlay_platform::configure_overlay_window(&win);
+            let _ = win.show();
+        } else {
+            let _ = win.set_ignore_cursor_events(true);
+            let _ = win.hide();
+        }
+    }
+}
+
+#[tauri::command]
 fn resize_main_window(app: AppHandle, width: f64, height: f64) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_size(LogicalSize::new(width, height));
@@ -80,6 +93,11 @@ fn resize_main_window(app: AppHandle, width: f64, height: f64) {
 #[tauri::command]
 fn update_shortcuts(app: AppHandle, shortcuts: ShortcutConfig) -> Result<(), String> {
     register_shortcuts_from_config(&app, &shortcuts)
+}
+
+#[tauri::command]
+fn restart_skyfall(app: AppHandle) {
+    app.restart();
 }
 
 fn apply_shortcut<F>(app: &AppHandle, spec: &str, handler: F) -> Result<(), String>
@@ -155,6 +173,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         MenuItem::with_id(app, "settings", "Settings & Providers…", true, None::<&str>)?;
     let onboard_item =
         MenuItem::with_id(app, "onboarding", "Run Setup Onboarding…", true, None::<&str>)?;
+    let updates_item =
+        MenuItem::with_id(app, "updates", "Check for Updates…", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let mode_bg =
         MenuItem::with_id(app, "mode_bg", "Mode: Background (Default)", true, None::<&str>)?;
@@ -172,6 +192,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             &show_item,
             &settings_item,
             &onboard_item,
+            &updates_item,
             &sep1,
             &mode_bg,
             &mode_drive,
@@ -189,7 +210,6 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::with_id("skyfall-tray")
         .icon(tray_icon)
-        .icon_as_template(false)
         .tooltip("Skyfall — Desktop AI Agent (Background Mode)")
         .menu(&menu)
         // Ubuntu GNOME AppIndicator (SNI) opens the attached menu on top-bar click
@@ -223,6 +243,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => {
+                if let Some(ov) = app.get_webview_window("overlay") {
+                    let _ = ov.set_ignore_cursor_events(true);
+                }
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.show();
                     let _ = win.set_focus();
@@ -230,6 +253,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 }
             }
             "settings" => {
+                if let Some(ov) = app.get_webview_window("overlay") {
+                    let _ = ov.hide();
+                }
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.show();
                     let _ = win.set_focus();
@@ -237,11 +263,24 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 let _ = app.emit("skyfall://open-settings", ());
             }
             "onboarding" => {
+                if let Some(ov) = app.get_webview_window("overlay") {
+                    let _ = ov.hide();
+                }
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.show();
                     let _ = win.set_focus();
                 }
                 let _ = app.emit("skyfall://open-onboarding", ());
+            }
+            "updates" => {
+                if let Some(ov) = app.get_webview_window("overlay") {
+                    let _ = ov.hide();
+                }
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+                let _ = app.emit("skyfall://check-updates", ());
             }
             "mode_bg" => {
                 let _ = dispatch_brain_json(app, "mode.set", json!({ "mode": "background" }));
@@ -349,8 +388,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             send_brain_event,
             set_overlay_interactive,
+            set_overlay_visible,
             resize_main_window,
-            update_shortcuts
+            update_shortcuts,
+            restart_skyfall
         ])
         .run(tauri::generate_context!())
         .expect("error while running Skyfall");

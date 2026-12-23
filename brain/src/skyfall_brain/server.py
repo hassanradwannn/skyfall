@@ -26,6 +26,7 @@ from .loop import SkyfallLoop
 from .providers.antigravity import find_agy
 from .settings_store import load_ui_settings, redact_settings_for_ui, save_ui_settings
 from .types import CursorState, ExecutionMode, Frame
+from .updater import SkyfallUpdater
 
 MEDIA_HEADER = struct.Struct("<2sBBHHIB")
 
@@ -70,6 +71,20 @@ async def handle_session(ws: Any, config: Config) -> None:
             pass
 
     loop = SkyfallLoop(config=config, emit=emit, driver=driver, frames=frames)
+    updater = SkyfallUpdater()
+
+    async def emit_updater(payload: dict[str, Any]) -> None:
+        await emit("updater.state", payload)
+
+    async def auto_update_worker() -> None:
+        await asyncio.sleep(6.0)
+        while True:
+            cur_settings = load_ui_settings(config)
+            if cur_settings.get("auto_check_updates", True):
+                await updater.check(on_progress=emit_updater)
+            await asyncio.sleep(12 * 3600)
+
+    update_task = asyncio.create_task(auto_update_worker())
 
     def build_diagnostics() -> dict[str, Any]:
         return {
@@ -97,6 +112,7 @@ async def handle_session(ws: Any, config: Config) -> None:
     )
     await emit("settings.state", redact_settings_for_ui(ui_settings))
     await emit("diagnostics.state", build_diagnostics())
+    await emit("updater.state", updater.status.to_dict())
     await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
 
     try:
@@ -184,11 +200,16 @@ async def handle_session(ws: Any, config: Config) -> None:
                 await emit("diagnostics.state", build_diagnostics())
             elif mtype == "diagnostics.get":
                 await emit("diagnostics.state", build_diagnostics())
+            elif mtype == "updater.check":
+                asyncio.create_task(updater.check(on_progress=emit_updater))
+            elif mtype == "updater.apply":
+                asyncio.create_task(updater.apply(on_progress=emit_updater))
             elif mtype == "confirm.reply":
                 loop.resolve_confirm(str(data.get("id") or ""), bool(data.get("approved")))
             elif mtype == "foreground.reply":
                 loop.resolve_foreground(str(data.get("id") or ""), str(data.get("scope") or "deny"))
     finally:
+        update_task.cancel()
         await capturer.stop()
         await loop.cancel("disconnect")
         await driver.close()

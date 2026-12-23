@@ -161,3 +161,14 @@ def test_provider_factory_builds_fake_and_local():
     cfg = Config()
     assert create_provider("fake:demo", cfg).name == "fake:demo"
     assert create_provider("ollama:qwen3-vl:2b", cfg).name == "ollama:qwen3-vl:2b"
+
+
+def test_updater_semver_and_status():
+    from skyfall_brain.updater import SkyfallUpdater, _parse_semver
+
+    assert _parse_semver("v0.2.0") > _parse_semver("0.1.0")
+    assert _parse_semver("1.0.0") > _parse_semver("0.9.9")
+    upd = SkyfallUpdater()
+    d = upd.status.to_dict()
+    assert d["current_version"] == "0.1.0"
+    assert d["install_kind"] in ("source", "release")

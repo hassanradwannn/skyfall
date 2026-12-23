@@ -105,12 +105,24 @@ export const OverlayApp: React.FC = () => {
     return () => window.clearInterval(id);
   }, [bubbleTargetText, bubbleVisibleLen]);
 
-  // Report interactive pill regions to Rust so ONLY pills capture clicks (rest of screen is click-through!)
+  // Show the fullscreen overlay ONLY when Skyfall is active (cursor moving, bubble shown, ink, or prompt)
+  // so it NEVER covers or steals clicks from Settings, Onboarding, or other windows when idle!
   const interactiveRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    const hasInteractive = Boolean(fgPrompt || confirmPrompt || (cursorState !== "idle" && statusLabel));
-    invoke("set_overlay_interactive", { interactive: hasInteractive }).catch(() => {});
-  }, [fgPrompt, confirmPrompt, cursorState, statusLabel]);
+    const hasVisual = Boolean(
+      cursorState !== "idle" ||
+        bubbleTargetText ||
+        transcriptText ||
+        fgPrompt ||
+        confirmPrompt ||
+        inks.length > 0 ||
+        somPoints.length > 0,
+    );
+    invoke("set_overlay_visible", { visible: hasVisual }).catch(() => {});
+    // Only capture mouse clicks on overlay when an explicit approval pill is awaiting click
+    const needsClick = Boolean(fgPrompt || confirmPrompt);
+    invoke("set_overlay_interactive", { interactive: needsClick }).catch(() => {});
+  }, [cursorState, bubbleTargetText, transcriptText, fgPrompt, confirmPrompt, inks.length, somPoints.length]);
 
   // Subscribe to brain events forwarded by Rust Tauri host
   useEffect(() => {

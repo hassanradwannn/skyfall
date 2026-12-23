@@ -40,7 +40,7 @@ BIN_BUILT=0
 if command -v cargo >/dev/null 2>&1; then
   echo "==> Compiling Skyfall Desktop (Tauri v2)..."
   cd "$ROOT_DIR/apps/desktop/src-tauri"
-  if cargo build --release; then
+  if cargo build --release --features custom-protocol; then
     BIN_BUILT=1
   else
     echo "--> Warning: Tauri release build requires system GTK/WebKit2GTK dev headers on Linux:"
