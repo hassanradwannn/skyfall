@@ -252,6 +252,22 @@ select {
   background: rgba(45, 127, 249, 0.16);
 }
 
+.sf-bar-pill-warn {
+  cursor: pointer;
+  color: #f8d49a;
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  text-transform: none;
+}
+
+.sf-warn-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #f59e0b;
+  flex-shrink: 0;
+}
+
 .sf-bar-sep {
   width: 1px;
   height: 20px;

@@ -8,6 +8,7 @@ import { OnboardingFlow } from "./OnboardingFlow";
 import { SettingsPane, type TabId } from "./SettingsPane";
 import {
   DEFAULT_SHORTCUTS,
+  PROVIDER_FAMILIES,
   splitProviderSpec,
   type BrainEnvelope,
   type ClockTelemetry,
@@ -170,8 +171,20 @@ export const BarApp: React.FC = () => {
     });
 
     const unlistenConn = listen<boolean>("skyfall://brain-connected", (ev) => {
-      setConnected(Boolean(ev.payload));
+      const ok = Boolean(ev.payload);
+      setConnected(ok);
+      if (ok) {
+        invoke("send_brain_event", { eventType: "session.sync", data: {} }).catch(() => {});
+      }
     });
+
+    // Pull initial settings/diagnostics/updater snapshot even if Brain connected before React mounted
+    const syncTimer = window.setTimeout(() => {
+      invoke("send_brain_event", { eventType: "session.sync", data: {} }).catch(() => {});
+    }, 180);
+    const syncRetry = window.setTimeout(() => {
+      invoke("send_brain_event", { eventType: "session.sync", data: {} }).catch(() => {});
+    }, 1200);
 
     const unlistenFocus = listen("skyfall://focus-bar", () => {
       setView("bar");
@@ -202,6 +215,8 @@ export const BarApp: React.FC = () => {
     });
 
     return () => {
+      window.clearTimeout(syncTimer);
+      window.clearTimeout(syncRetry);
       unlistenBrain.then((f) => f());
       unlistenConn.then((f) => f());
       unlistenFocus.then((f) => f());
@@ -362,7 +377,20 @@ export const BarApp: React.FC = () => {
   }
 
   const { vendor } = splitProviderSpec(settings.provider);
+  const activeFam = PROVIDER_FAMILIES.find((f) => f.vendor === vendor);
   const providerLabel = vendor === "antigravity" ? "Antigravity" : vendor;
+  const providerIssue = (() => {
+    if (!diagnostics) return "";
+    if (vendor === "antigravity" && !diagnostics.agy_cli_path) return "CLI missing";
+    if (
+      activeFam?.needsKey &&
+      !diagnostics.keys_present?.[vendor] &&
+      !settings.api_keys_set?.[vendor]
+    ) {
+      return "No API key";
+    }
+    return "";
+  })();
   const isWorking = cursorState === "working" || cursorState === "thinking";
   const showHeardBar = listening || Boolean(voiceStatus) || Boolean(heardText);
 
@@ -437,6 +465,21 @@ export const BarApp: React.FC = () => {
           }}
         >
           {updater.state === "ready_to_restart" ? "Restart" : "Update"}
+        </button>
+      ) : providerIssue ? (
+        <button
+          type="button"
+          className="sf-bar-pill sf-bar-pill-warn"
+          onClick={() => {
+            setSettingsTab("providers");
+            setView("settings");
+          }}
+          title="Click to configure provider"
+        >
+          <span className="sf-warn-dot" />
+          <span>
+            {providerLabel} · {providerIssue}
+          </span>
         </button>
       ) : (
         <span className="sf-bar-pill" data-tauri-drag-region>

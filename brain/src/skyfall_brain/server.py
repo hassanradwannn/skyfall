@@ -271,6 +271,22 @@ async def handle_session(ws: Any, config: Config) -> None:
                 await emit("diagnostics.state", build_diagnostics())
             elif mtype == "diagnostics.get":
                 await emit("diagnostics.state", build_diagnostics())
+            elif mtype == "session.sync":
+                cur_ui = load_ui_settings(config)
+                await emit(
+                    "session.created",
+                    {
+                        "session": session_id,
+                        "platform": config.platform,
+                        "mode": loop.mode.value,
+                        "provider": loop.provider_spec,
+                        "effort": config.effort,
+                        "driver_connected": driver_ok,
+                    },
+                )
+                await emit("settings.state", redact_settings_for_ui(cur_ui))
+                await emit("diagnostics.state", build_diagnostics())
+                await emit("updater.state", updater.status.to_dict())
             elif mtype == "models.list":
                 vendor = str(data.get("vendor") or "").strip().lower()
                 if vendor:

@@ -17,6 +17,7 @@ import asyncio
 import json
 import os
 import shutil
+from pathlib import Path
 from typing import Any
 
 from ..commands import Command
@@ -24,8 +25,33 @@ from ..types import ActionResult, ElementInfo
 
 
 def find_cua_driver(explicit: str = "") -> str | None:
-    if explicit and os.path.isfile(explicit):
-        return explicit
+    if explicit:
+        p = Path(os.path.expanduser(explicit))
+        if p.is_file():
+            return str(p)
+        return None
+
+    home = Path.home()
+    candidates: list[Path] = []
+    if os.name == "nt":
+        local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+        candidates.extend([
+            local_app / "cua-driver" / "cua-driver.exe",
+            home / ".cua-driver" / "packages" / "current" / "cua-driver.exe",
+            home / ".local" / "bin" / "cua-driver.exe",
+        ])
+    else:
+        candidates.extend([
+            home / ".local" / "bin" / "cua-driver",
+            home / ".cua-driver" / "packages" / "current" / "cua-driver",
+            Path("/opt/homebrew/bin/cua-driver"),
+            Path("/usr/local/bin/cua-driver"),
+        ])
+
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+
     return shutil.which("cua-driver")
 
 

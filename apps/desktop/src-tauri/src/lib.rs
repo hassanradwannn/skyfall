@@ -79,7 +79,11 @@ fn set_overlay_interactive(app: AppHandle, interactive: bool) {
 fn ensure_overlay_visible_sized(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("overlay") {
         let already_visible = win.is_visible().unwrap_or(false);
-        let mon_opt = win.current_monitor().ok().flatten().or_else(|| win.primary_monitor().ok().flatten());
+        let mon_opt = win
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| win.primary_monitor().ok().flatten());
         if !already_visible {
             if let Some(ref mon) = mon_opt {
                 let _ = win.set_position(*mon.position());
@@ -91,8 +95,16 @@ fn ensure_overlay_visible_sized(app: &AppHandle) {
                 let _ = win.set_size(*mon.size());
             }
             let _ = win.set_always_on_top(true);
-            // On Linux GTK3/X11, empty input shape (click-through) must be set AFTER show()!
-            overlay_platform::configure_overlay_window(&win);
+            // Apply click-through after GTK maps the window (short async delay on Linux avoids tao's hidden-window unwrap panic)
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                if let Some(w) = app_clone.get_webview_window("overlay") {
+                    if w.is_visible().unwrap_or(false) {
+                        overlay_platform::configure_overlay_window(&w);
+                    }
+                }
+            });
         }
     }
 }
@@ -102,8 +114,9 @@ fn set_overlay_visible(app: AppHandle, visible: bool) {
     if visible {
         ensure_overlay_visible_sized(&app);
     } else if let Some(win) = app.get_webview_window("overlay") {
-        let _ = win.set_ignore_cursor_events(true);
-        let _ = win.hide();
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.hide();
+        }
     }
 }
 
@@ -294,7 +307,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => {
                 if let Some(ov) = app.get_webview_window("overlay") {
-                    let _ = ov.set_ignore_cursor_events(true);
+                    overlay_platform::configure_overlay_window(&ov);
                 }
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.show();
@@ -454,6 +467,9 @@ pub fn run() {
             current_mode: Mutex::new("background".into()),
         })
         .setup(move |app| {
+            // Only configure click-through at startup on non-Linux; on Linux GTK3,
+            // overlay starts hidden (`visible: false`) and configures click-through on show().
+            #[cfg(not(target_os = "linux"))]
             if let Some(overlay) = app.get_webview_window("overlay") {
                 overlay_platform::configure_overlay_window(&overlay);
             }

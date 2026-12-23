@@ -71,6 +71,10 @@ if [ "$(uname -s)" = "Linux" ]; then
 #!/usr/bin/env bash
 export SKYFALL_BRAIN_DIR="$ROOT_DIR/brain"
 export PATH="\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH"
+# Cleanly replace any stale Skyfall instance so updates always take effect immediately
+pkill -f "[s]kyfall-desktop" 2>/dev/null || true
+pkill -f "skyfall_brain serve" 2>/dev/null || true
+sleep 0.2
 if [ -x "$ROOT_DIR/apps/desktop/src-tauri/target/release/skyfall-desktop" ]; then
   exec "$ROOT_DIR/apps/desktop/src-tauri/target/release/skyfall-desktop" "\$@"
 else
