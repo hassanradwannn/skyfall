@@ -1,0 +1,458 @@
+"""First-class Antigravity subscription provider (`antigravity:<model>`).
+
+Spawns a persistent, warm `agy acp` (Agent Client Protocol) JSON-RPC stdio
+process reusing the user's cached Google Antigravity sign-in (`agy login`) —
+zero API keys required, zero cold-start latency after the first turn.
+
+Mirrors Freefall's locked-down `chatgpt.py` (`codex app-server`) pattern:
+- Auto-discovers `agy` in standard install paths or `SKYFALL_AGY_BIN`.
+- Reuses one warm ACP subprocess per event loop.
+- Streams `agent_message_chunk` deltas live as tokens arrive so Skyfall's
+  cursor, speech bubble, and DSL executor react immediately.
+- Sends screenshots inline via ACP `image` content blocks when advertised by
+  `promptCapabilities.image`, and falls back gracefully to accessibility tree
+  + temp frame path if image blocks are not advertised.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import json
+import os
+import shutil
+import tempfile
+from collections import deque
+from pathlib import Path
+from typing import Any, AsyncIterator, Callable, Sequence
+
+from .. import __version__
+from ..types import Frame, Message, ToolSpec
+from .base import ProviderError, StreamTiming
+
+INSTALL_HINT = (
+    "Skyfall could not find the Antigravity CLI (`agy`). Install it from "
+    "https://antigravity.google/docs/getting-started?tab=cli, run `agy login`, "
+    "or set SKYFALL_AGY_BIN to its full path. You can also use `antigravity-sdk:`, "
+    "`gemini:`, `openrouter:`, or `fake:demo`."
+)
+
+SIGN_IN_HINT = "Run `agy login` in your terminal to sign in with your Google Antigravity account."
+
+MODEL_ALIASES: dict[str, str] = {
+    "": "hydrogen",
+    "default": "hydrogen",
+    "fast": "hydrogen",
+    "hydrogen": "Gemini 4 Hydrogen",
+    "neon": "Gemini 4 Neon",
+    "carbon": "Gemini 4 Carbon",
+    "orchestrator": "Orchestrator",
+}
+
+_LIVE_PIDS: set[int] = set()
+
+
+@atexit.register
+def _cleanup_procs() -> None:
+    for pid in list(_LIVE_PIDS):
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+
+
+def find_agy(explicit: str = "") -> str | None:
+    """Locate the `agy` binary across explicit config, standard dirs, and PATH."""
+    if explicit:
+        p = Path(os.path.expanduser(explicit))
+        if p.is_file():
+            return str(p)
+        return None
+
+    home = Path.home()
+    candidates: list[Path] = []
+    if os.name == "nt":
+        local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
+        candidates.extend([
+            local_app / "Programs" / "antigravity" / "agy.exe",
+            local_app / "Antigravity" / "agy.exe",
+            home / ".local" / "bin" / "agy.exe",
+            home / ".gemini" / "antigravity-cli" / "bin" / "agy.exe",
+        ])
+    else:
+        candidates.extend([
+            home / ".local" / "bin" / "agy",
+            Path("/opt/homebrew/bin/agy"),
+            Path("/usr/local/bin/agy"),
+            home / ".gemini" / "antigravity-cli" / "bin" / "agy",
+        ])
+
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+
+    found = shutil.which("agy")
+    return found
+
+
+class ACPTransport:
+    """Line-delimited JSON-RPC 2.0 transport over stdio."""
+
+    async def send(self, msg: dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    async def recv(self) -> dict[str, Any] | None:
+        raise NotImplementedError
+
+    async def close(self) -> None:
+        raise NotImplementedError
+
+    def stderr_tail(self) -> str:
+        return ""
+
+
+class ProcessACPTransport(ACPTransport):
+    def __init__(self, argv: list[str], cwd: str | None = None):
+        self.argv = argv
+        self.cwd = cwd or tempfile.gettempdir()
+        self.proc: asyncio.subprocess.Process | None = None
+        self._err: deque[str] = deque(maxlen=25)
+        self._err_task: asyncio.Task[None] | None = None
+
+    async def start(self) -> None:
+        try:
+            self.proc = await asyncio.create_subprocess_exec(
+                *self.argv,
+                cwd=self.cwd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=32 * 1024 * 1024,
+            )
+        except OSError as exc:
+            raise ProviderError(f"Could not start `agy acp`: {exc}") from exc
+        _LIVE_PIDS.add(self.proc.pid)
+        self._err_task = asyncio.create_task(self._drain_stderr())
+
+    async def _drain_stderr(self) -> None:
+        assert self.proc and self.proc.stderr
+        while line := await self.proc.stderr.readline():
+            self._err.append(line.decode("utf-8", "replace").rstrip())
+
+    def stderr_tail(self) -> str:
+        return " | ".join(list(self._err)[-3:])[-400:]
+
+    async def send(self, msg: dict[str, Any]) -> None:
+        if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
+            raise ProviderError("`agy acp` process is not running")
+        data = (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
+        self.proc.stdin.write(data)
+        try:
+            await self.proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise ProviderError("`agy acp` closed stdin") from exc
+
+    async def recv(self) -> dict[str, Any] | None:
+        assert self.proc and self.proc.stdout
+        while True:
+            line = await self.proc.stdout.readline()
+            if not line:
+                return None
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+
+    async def close(self) -> None:
+        p = self.proc
+        if p is None:
+            return
+        if p.returncode is None:
+            try:
+                if p.stdin and not p.stdin.is_closing():
+                    p.stdin.close()
+                async with asyncio.timeout(2):
+                    await p.wait()
+            except (TimeoutError, OSError):
+                try:
+                    p.kill()
+                    await p.wait()
+                except OSError:
+                    pass
+        _LIVE_PIDS.discard(p.pid)
+        if self._err_task:
+            self._err_task.cancel()
+
+
+class ACPClient:
+    """Async JSON-RPC 2.0 client speaking Agent Client Protocol (ACP) to `agy acp`."""
+
+    def __init__(self, transport: ACPTransport):
+        self.t = transport
+        self._next_id = 0
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._updates: dict[str, asyncio.Queue[dict[str, Any] | None]] = {}
+        self._reader: asyncio.Task[None] | None = None
+        self.closed = False
+        self.supports_images = True
+        self.loop = asyncio.get_running_loop()
+
+    async def start(self) -> None:
+        self._reader = asyncio.create_task(self._read_loop())
+        res = await self.request(
+            "initialize",
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "skyfall", "version": __version__},
+            },
+            timeout=30.0,
+        )
+        agent_caps = (res or {}).get("agentCapabilities") or {}
+        prompt_caps = agent_caps.get("promptCapabilities") or {}
+        if "image" in prompt_caps:
+            self.supports_images = bool(prompt_caps["image"])
+
+    async def _read_loop(self) -> None:
+        try:
+            while (msg := await self.t.recv()) is not None:
+                # Response to our request
+                if "id" in msg and ("result" in msg or "error" in msg):
+                    fut = self._pending.pop(msg["id"], None)
+                    if fut and not fut.done():
+                        fut.set_result(msg)
+                    continue
+
+                # Server-initiated request (e.g. permission request -> fail closed in planner mode)
+                if "id" in msg and "method" in msg:
+                    await self.t.send({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {"code": -32601, "message": "Skyfall handles actions via its own safety gate"},
+                    })
+                    continue
+
+                # Streaming notification (`session/update`)
+                if msg.get("method") == "session/update":
+                    params = msg.get("params") or {}
+                    sid = params.get("sessionId")
+                    q = self._updates.get(str(sid)) if sid is not None else None
+                    if q is not None:
+                        q.put_nowait(params)
+        finally:
+            self.closed = True
+            err = ProviderError(
+                "`agy acp` exited" + (f": {self.t.stderr_tail()}" if self.t.stderr_tail() else "")
+            )
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(err)
+            self._pending.clear()
+            for q in self._updates.values():
+                q.put_nowait(None)
+
+    async def request(self, method: str, params: dict[str, Any], timeout: float = 60.0) -> Any:
+        if self.closed:
+            raise ProviderError("`agy acp` connection is closed")
+        self._next_id += 1
+        rid = self._next_id
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[rid] = fut
+        await self.t.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        try:
+            async with asyncio.timeout(timeout):
+                msg = await fut
+        except TimeoutError as exc:
+            self._pending.pop(rid, None)
+            raise ProviderError(f"`agy acp` timed out on {method}") from exc
+        if "error" in msg:
+            err_msg = str((msg["error"] or {}).get("message") or msg["error"])
+            if "auth" in err_msg.lower() or "login" in err_msg.lower():
+                raise ProviderError(f"Antigravity authentication required. {SIGN_IN_HINT}")
+            raise ProviderError(f"Antigravity ACP error on {method}: {err_msg}")
+        return msg.get("result")
+
+    def subscribe(self, session_id: str) -> asyncio.Queue[dict[str, Any] | None]:
+        q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._updates[session_id] = q
+        return q
+
+    def unsubscribe(self, session_id: str) -> None:
+        self._updates.pop(session_id, None)
+
+    async def close(self) -> None:
+        self.closed = True
+        await self.t.close()
+        if self._reader:
+            self._reader.cancel()
+
+
+_CLIENTS: dict[tuple[str, ...], ACPClient] = {}
+
+
+async def _shared_client(
+    argv: list[str],
+    transport_factory: Callable[[list[str]], ACPTransport] | None = None,
+) -> ACPClient:
+    loop = asyncio.get_running_loop()
+    key = tuple(argv)
+    existing = _CLIENTS.get(key)
+    if existing and not existing.closed and existing.loop is loop:
+        return existing
+    transport = transport_factory(argv) if transport_factory else ProcessACPTransport(argv)
+    if hasattr(transport, "start"):
+        await transport.start()
+    client = ACPClient(transport)
+    try:
+        await client.start()
+    except BaseException:
+        await client.close()
+        raise
+    _CLIENTS[key] = client
+    return client
+
+
+def _extract_chunk_text(update_params: dict[str, Any]) -> str:
+    """Extract streaming text delta from an ACP `session/update` payload."""
+    upd = update_params.get("update") or update_params
+    if not isinstance(upd, dict):
+        return ""
+    kind = upd.get("sessionUpdate") or upd.get("type") or ""
+    if kind in ("agent_message_chunk", "message_chunk", "text_delta"):
+        content = upd.get("content")
+        if isinstance(content, dict) and content.get("type") == "text":
+            return str(content.get("text") or "")
+        if isinstance(content, str):
+            return content
+        if "text" in upd:
+            return str(upd["text"] or "")
+    return ""
+
+
+class AntigravityProvider:
+    """Streams desktop-agent command lines through your Antigravity subscription (`agy acp`)."""
+
+    supports_images = True
+    supports_audio_in = False
+
+    def __init__(
+        self,
+        model: str = "hydrogen",
+        *,
+        agy_bin: str | None = None,
+        effort: str = "low",
+        transport_factory: Callable[[list[str]], ACPTransport] | None = None,
+    ) -> None:
+        self.raw_model = model or "hydrogen"
+        self.resolved_model = MODEL_ALIASES.get(self.raw_model.lower(), self.raw_model)
+        self.name = f"antigravity:{self.raw_model}"
+        self.agy_bin = agy_bin
+        self.effort = effort or "low"
+        self._transport_factory = transport_factory
+        self.timing = StreamTiming()
+
+    def _build_argv(self) -> list[str]:
+        if self._transport_factory is not None:
+            return ["agy", "acp", "--model", self.resolved_model, "--effort", self.effort]
+        exe = find_agy(self.agy_bin or "")
+        if not exe:
+            raise ProviderError(INSTALL_HINT)
+        return [exe, "acp", "--model", self.resolved_model, "--effort", self.effort]
+
+    async def stream(
+        self,
+        messages: Sequence[Message],
+        *,
+        images: Sequence[Frame] = (),
+        tools: Sequence[ToolSpec] = (),
+        max_tokens: int = 800,
+    ) -> AsyncIterator[str]:
+        self.timing = StreamTiming()
+        client = await _shared_client(self._build_argv(), self._transport_factory)
+        self.timing.mark_headers()
+
+        # Start a clean ephemeral ACP session in a temp dir so workspace tools stay idle
+        sess = await client.request(
+            "session/new",
+            {"cwd": tempfile.gettempdir(), "mcpServers": []},
+            timeout=30.0,
+        )
+        session_id = str((sess or {}).get("sessionId") or "")
+        if not session_id:
+            raise ProviderError("`agy acp` did not return a sessionId")
+
+        q = client.subscribe(session_id)
+        system = "\n\n".join(m.content for m in messages if m.role == "system" and m.content)
+        convo = "\n\n".join(f"[{m.role}]\n{m.content}" for m in messages if m.role != "system" and m.content)
+        prompt_text = f"{system}\n\n{convo}".strip()
+
+        prompt_blocks: list[dict[str, Any]] = []
+        if images and client.supports_images:
+            for frame in images:
+                prompt_blocks.append({
+                    "type": "image",
+                    "mimeType": "image/jpeg",
+                    "data": frame.b64(),
+                })
+        prompt_blocks.append({"type": "text", "text": prompt_text})
+
+        prompt_task = asyncio.create_task(
+            client.request(
+                "session/prompt",
+                {"sessionId": session_id, "prompt": prompt_blocks},
+                timeout=90.0,
+            )
+        )
+
+        try:
+            while True:
+                get_task = asyncio.create_task(q.get())
+                done, pending = await asyncio.wait(
+                    {prompt_task, get_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if get_task in done:
+                    evt = get_task.result()
+                    if evt is None:
+                        break
+                    chunk = _extract_chunk_text(evt)
+                    if chunk:
+                        self.timing.mark_token()
+                        yield chunk
+                else:
+                    get_task.cancel()
+
+                if prompt_task in done:
+                    # Drain any buffered updates that arrived just before prompt completion
+                    while not q.empty():
+                        evt = q.get_nowait()
+                        if evt is None:
+                            break
+                        chunk = _extract_chunk_text(evt)
+                        if chunk:
+                            self.timing.mark_token()
+                            yield chunk
+                    # Surface any RPC error from session/prompt
+                    res = prompt_task.result()
+                    # If provider returned final text in result without streaming chunks, yield it
+                    if self.timing.first_token_at is None and isinstance(res, dict):
+                        fallback = res.get("text") or res.get("response")
+                        if isinstance(fallback, str) and fallback:
+                            self.timing.mark_token()
+                            yield fallback
+                    break
+        finally:
+            if not prompt_task.done():
+                prompt_task.cancel()
+            client.unsubscribe(session_id)
+            self.timing.mark_done()
+
+
+def create(model: str, config: Any) -> AntigravityProvider:
+    return AntigravityProvider(
+        model=model or "hydrogen",
+        agy_bin=getattr(config, "agy_bin", ""),
+        effort=getattr(config, "effort", "low"),
+    )

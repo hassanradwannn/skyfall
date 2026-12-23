@@ -1,0 +1,90 @@
+"""User settings store & persistence (`~/.config/skyfall/config.toml`)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from .config import Config, default_config_path
+
+
+def settings_json_path() -> Path:
+    return default_config_path().with_name("settings.json")
+
+
+def load_ui_settings(cfg: Config) -> dict[str, Any]:
+    defaults: dict[str, Any] = {
+        "onboarded": False,
+        "provider": cfg.provider,
+        "mode": cfg.mode.value,
+        "cursor_pace": cfg.cursor_pace,
+        "speak_replies": cfg.speak_replies,
+        "stt": cfg.stt,
+        "stt_language": cfg.stt_language,
+        "tts": cfg.tts,
+        "ask_before_foreground": True,
+        "always_show_bubbles": True,
+        "shortcuts": {
+            "toggle_bar": "Control+Space",
+            "emergency_stop": "Control+Shift+Escape",
+            "toggle_guide": "Control+Shift+G",
+            "toggle_mode": "Control+Shift+M",
+        },
+        "api_keys": {},
+    }
+    p = settings_json_path()
+    if p.is_file():
+        try:
+            saved = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                defaults.update(saved)
+        except Exception:
+            pass
+    return defaults
+
+
+def save_ui_settings(patch: dict[str, Any], cfg: Config) -> dict[str, Any]:
+    current = load_ui_settings(cfg)
+    for k, v in patch.items():
+        if k == "api_keys" and isinstance(v, dict):
+            existing = dict(current.get("api_keys") or {})
+            for vendor, key_val in v.items():
+                if isinstance(key_val, str) and key_val.strip():
+                    existing[vendor] = key_val.strip()
+                    cfg.extra_keys[vendor] = key_val.strip()
+            current["api_keys"] = existing
+        elif k == "shortcuts" and isinstance(v, dict):
+            sc = dict(current.get("shortcuts") or {})
+            sc.update({str(sk): str(sv) for sk, sv in v.items()})
+            current["shortcuts"] = sc
+        else:
+            current[k] = v
+
+    # Apply live to runtime Config
+    if isinstance(current.get("provider"), str):
+        cfg.provider = current["provider"]
+    if isinstance(current.get("cursor_pace"), str):
+        cfg.cursor_pace = current["cursor_pace"]
+    if isinstance(current.get("speak_replies"), bool):
+        cfg.speak_replies = current["speak_replies"]
+    if isinstance(current.get("stt"), str):
+        cfg.stt = current["stt"]
+    if isinstance(current.get("stt_language"), str):
+        cfg.stt_language = current["stt_language"]
+    if isinstance(current.get("tts"), str):
+        cfg.tts = current["tts"]
+
+    p = settings_json_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(current, indent=2), encoding="utf-8")
+    return current
+
+
+def redact_settings_for_ui(settings: dict[str, Any]) -> dict[str, Any]:
+    """Never echo raw API keys back over WebSocket; send booleans indicating presence."""
+    out = dict(settings)
+    keys = settings.get("api_keys") or {}
+    out["api_keys_set"] = {k: bool(v) for k, v in keys.items()} if isinstance(keys, dict) else {}
+    out.pop("api_keys", None)
+    return out

@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://skyfall.local/protocol/v1",
+  "title": "Skyfall Client-Brain Protocol v1",
+  "description": "Loopback WebSocket protocol between the Tauri v2 desktop host/overlay and the Skyfall Python Brain.",
+  "type": "object",
+  "required": ["type", "ts", "data"],
+  "properties": {
+    "type": {
+      "type": "string",
+      "enum": [
+        "session.create",
+        "session.created",
+        "input.text",
+        "input.voice.partial",
+        "input.voice.final",
+        "input.cancel",
+        "mode.set",
+        "provider.set",
+        "cursor.state",
+        "cursor.move",
+        "cursor.click_fx",
+        "bubble.stream",
+        "bubble.transcript",
+        "bubble.clear",
+        "confirm.request",
+        "confirm.reply",
+        "foreground.request",
+        "foreground.reply",
+        "guide.draw",
+        "guide.clear",
+        "som.numbers",
+        "task.status",
+        "telemetry.clock",
+        "error"
+      ]
+    },
+    "id": { "type": "string" },
+    "session": { "type": "string" },
+    "ts": { "type": "number" },
+    "data": { "type": "object" }
+  },
+  "$defs": {
+    "Modes": {
+      "enum": ["background", "drive", "guide", "dry-run"]
+    },
+    "CursorStates": {
+      "enum": ["idle", "listening", "thinking", "working", "waiting", "paused", "done", "error"]
+    },
+    "ForegroundScope": {
+      "enum": ["deny", "once", "task", "session"]
+    },
+    "MediaBinaryHeader": {
+      "description": "13-byte header: magic 'SF' (2B), kind u8 (1=jpeg_frame, 2=pcm16_audio), flags u8, width u16le, height u16le, seq u32le, reserved u8."
+    }
+  }
+}

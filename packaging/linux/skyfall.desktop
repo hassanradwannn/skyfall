@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Skyfall
+Comment=Cross-platform voice & vision desktop AI agent with cloud cursor and floating speech bubbles
+Exec=skyfall
+Icon=skyfall
+Terminal=false
+Type=Application
+Categories=Utility;Accessibility;Development;
+Keywords=AI;Agent;Voice;Assistant;Skyfall;Skydive;
+StartupNotify=false

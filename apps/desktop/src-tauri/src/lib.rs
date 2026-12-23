@@ -1,0 +1,340 @@
+mod brain_sidecar;
+mod overlay_platform;
+
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::str::FromStr;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tokio::sync::mpsc;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+struct BrainState {
+    tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    _sidecar: Mutex<Option<brain_sidecar::BrainSidecar>>,
+    current_mode: Mutex<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShortcutConfig {
+    toggle_bar: String,
+    emergency_stop: String,
+    toggle_guide: String,
+    toggle_mode: String,
+}
+
+fn dispatch_brain_json(app: &AppHandle, event_type: &str, data: Value) -> Result<(), String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let payload = json!({
+        "type": event_type,
+        "ts": ts,
+        "data": data,
+    })
+    .to_string();
+
+    let state = app.state::<BrainState>();
+    let guard = state.tx.lock().map_err(|_| "lock poisoned")?;
+    if let Some(tx) = guard.as_ref() {
+        tx.send(payload).map_err(|e| e.to_string())?;
+        Ok(())
+    } else {
+        Err("Brain WebSocket not connected yet".into())
+    }
+}
+
+#[tauri::command]
+fn send_brain_event(app: AppHandle, event_type: String, data: Value) -> Result<(), String> {
+    if event_type == "mode.set" {
+        if let Some(m) = data.get("mode").and_then(|v| v.as_str()) {
+            if let Ok(mut guard) = app.state::<BrainState>().current_mode.lock() {
+                *guard = m.to_string();
+            }
+        }
+    }
+    dispatch_brain_json(&app, &event_type, data)
+}
+
+#[tauri::command]
+fn set_overlay_interactive(app: AppHandle, interactive: bool) {
+    if let Some(win) = app.get_webview_window("overlay") {
+        overlay_platform::set_overlay_clickthrough(&win, interactive);
+    }
+}
+
+#[tauri::command]
+fn resize_main_window(app: AppHandle, width: f64, height: f64) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_size(LogicalSize::new(width, height));
+    }
+}
+
+#[tauri::command]
+fn update_shortcuts(app: AppHandle, shortcuts: ShortcutConfig) -> Result<(), String> {
+    register_shortcuts_from_config(&app, &shortcuts)
+}
+
+fn apply_shortcut<F>(app: &AppHandle, spec: &str, handler: F) -> Result<(), String>
+where
+    F: Fn(&AppHandle) + Send + Sync + 'static,
+{
+    let cleaned = spec.trim();
+    if cleaned.is_empty() {
+        return Ok(());
+    }
+    let sc = Shortcut::from_str(cleaned)
+        .map_err(|e| format!("Invalid shortcut '{}': {}", cleaned, e))?;
+    let h = app.clone();
+    app.global_shortcut()
+        .on_shortcut(sc, move |_app, _sc, ev| {
+            if ev.state() == ShortcutState::Pressed {
+                handler(&h);
+            }
+        })
+        .map_err(|e| format!("Could not bind '{}': {}", cleaned, e))
+}
+
+fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Result<(), String> {
+    let _ = app.global_shortcut().unregister_all();
+
+    apply_shortcut(app, &cfg.toggle_bar, |h| {
+        if let Some(win) = h.get_webview_window("main") {
+            if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
+                let _ = win.hide();
+            } else {
+                let _ = win.show();
+                let _ = win.set_focus();
+                let _ = h.emit("skyfall://focus-bar", ());
+            }
+        }
+    })?;
+
+    apply_shortcut(app, &cfg.emergency_stop, |h| {
+        let _ = dispatch_brain_json(
+            h,
+            "input.cancel",
+            json!({ "reason": "global_emergency_stop" }),
+        );
+    })?;
+
+    apply_shortcut(app, &cfg.toggle_guide, |h| {
+        let _ = dispatch_brain_json(h, "mode.set", json!({ "mode": "guide" }));
+    })?;
+
+    apply_shortcut(app, &cfg.toggle_mode, |h| {
+        let next = {
+            let state = h.state::<BrainState>();
+            let cur = state
+                .current_mode
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "background".into());
+            let target = if cur == "drive" { "background" } else { "drive" };
+            if let Ok(mut g) = state.current_mode.lock() {
+                *g = target.to_string();
+            }
+            target.to_string()
+        };
+        let _ = dispatch_brain_json(h, "mode.set", json!({ "mode": next }));
+    })?;
+
+    Ok(())
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "Open Skyfall Bar", true, None::<&str>)?;
+    let settings_item =
+        MenuItem::with_id(app, "settings", "Settings & Providers…", true, None::<&str>)?;
+    let onboard_item =
+        MenuItem::with_id(app, "onboarding", "Run Setup Onboarding…", true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let mode_bg =
+        MenuItem::with_id(app, "mode_bg", "Mode: Background (Default)", true, None::<&str>)?;
+    let mode_drive =
+        MenuItem::with_id(app, "mode_drive", "Mode: Visible Drive", true, None::<&str>)?;
+    let mode_guide =
+        MenuItem::with_id(app, "mode_guide", "Mode: Guide (Draw Only)", true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let stop_item = MenuItem::with_id(app, "stop", "Emergency Stop", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Skyfall", true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &settings_item,
+            &onboard_item,
+            &sep1,
+            &mode_bg,
+            &mode_drive,
+            &mode_guide,
+            &sep2,
+            &stop_item,
+            &quit_item,
+        ],
+    )?;
+
+    let tray_icon = Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?;
+
+    TrayIconBuilder::with_id("skyfall-tray")
+        .icon(tray_icon)
+        .tooltip("Skyfall — Desktop AI Agent (Background Mode)")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let h = tray.app_handle();
+                if let Some(win) = h.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                    let _ = h.emit("skyfall://focus-bar", ());
+                }
+            }
+        })
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                    let _ = app.emit("skyfall://focus-bar", ());
+                }
+            }
+            "settings" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+                let _ = app.emit("skyfall://open-settings", ());
+            }
+            "onboarding" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+                let _ = app.emit("skyfall://open-onboarding", ());
+            }
+            "mode_bg" => {
+                let _ = dispatch_brain_json(app, "mode.set", json!({ "mode": "background" }));
+            }
+            "mode_drive" => {
+                let _ = dispatch_brain_json(app, "mode.set", json!({ "mode": "drive" }));
+            }
+            "mode_guide" => {
+                let _ = dispatch_brain_json(app, "mode.set", json!({ "mode": "guide" }));
+            }
+            "stop" => {
+                let _ = dispatch_brain_json(app, "input.cancel", json!({ "reason": "tray_stop" }));
+            }
+            "quit" => {
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .build(app)?;
+
+    Ok(())
+}
+
+fn spawn_ws_bridge(app: AppHandle, port: u16) {
+    let url = format!("ws://127.0.0.1:{}/v1/session", port);
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match connect_async(&url).await {
+                Ok((ws_stream, _)) => {
+                    let _ = app.emit("skyfall://brain-connected", true);
+                    let (mut write, mut read) = ws_stream.split();
+                    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+                    if let Ok(mut guard) = app.state::<BrainState>().tx.lock() {
+                        *guard = Some(tx);
+                    }
+
+                    let writer = tokio::spawn(async move {
+                        while let Some(msg) = rx.recv().await {
+                            if write.send(Message::Text(msg.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+
+                    while let Some(Ok(msg)) = read.next().await {
+                        if let Message::Text(txt) = msg {
+                            if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                let _ = app.emit("skyfall://brain-event", val);
+                            }
+                        }
+                    }
+
+                    writer.abort();
+                    if let Ok(mut guard) = app.state::<BrainState>().tx.lock() {
+                        *guard = None;
+                    }
+                    let _ = app.emit("skyfall://brain-connected", false);
+                }
+                Err(_) => {
+                    let _ = app.emit("skyfall://brain-connected", false);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+    });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let port: u16 = std::env::var("SKYFALL_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8765);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(BrainState {
+            tx: Mutex::new(None),
+            _sidecar: Mutex::new(None),
+            current_mode: Mutex::new("background".into()),
+        })
+        .setup(move |app| {
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                overlay_platform::configure_overlay_window(&overlay);
+            }
+
+            let sidecar = brain_sidecar::BrainSidecar::ensure_running(port);
+            if let Ok(mut guard) = app.state::<BrainState>()._sidecar.lock() {
+                *guard = Some(sidecar);
+            }
+
+            let _ = setup_tray(app);
+
+            let default_sc = ShortcutConfig {
+                toggle_bar: "Control+Space".into(),
+                emergency_stop: "Control+Shift+Escape".into(),
+                toggle_guide: "Control+Shift+G".into(),
+                toggle_mode: "Control+Shift+M".into(),
+            };
+            let _ = register_shortcuts_from_config(app.handle(), &default_sc);
+            spawn_ws_bridge(app.handle().clone(), port);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            send_brain_event,
+            set_overlay_interactive,
+            resize_main_window,
+            update_shortcuts
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Skyfall");
+}
