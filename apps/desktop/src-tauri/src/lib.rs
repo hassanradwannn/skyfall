@@ -3,8 +3,9 @@ mod update_install;
 mod overlay_platform;
 
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -167,8 +168,19 @@ fn hide_main_window(app: AppHandle) {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct ShortcutUpdateResult {
+    ok: bool,
+    errors: HashMap<String, String>,
+}
+
 #[tauri::command]
-fn update_shortcuts(app: AppHandle, shortcuts: ShortcutConfig) -> Result<(), String> {
+fn pause_shortcuts(app: AppHandle) {
+    let _ = app.global_shortcut().unregister_all();
+}
+
+#[tauri::command]
+fn update_shortcuts(app: AppHandle, shortcuts: ShortcutConfig) -> ShortcutUpdateResult {
     register_shortcuts_from_config(&app, &shortcuts)
 }
 
@@ -203,10 +215,11 @@ where
         .map_err(|e| format!("Could not bind '{}': {}", cleaned, e))
 }
 
-fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Result<(), String> {
+fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> ShortcutUpdateResult {
     let _ = app.global_shortcut().unregister_all();
+    let mut errors: HashMap<String, String> = HashMap::new();
 
-    apply_shortcut(app, &cfg.toggle_bar, |h| {
+    if let Err(e) = apply_shortcut(app, &cfg.toggle_bar, |h| {
         if let Some(win) = h.get_webview_window("main") {
             if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
                 let _ = win.hide();
@@ -216,33 +229,41 @@ fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Resu
                 let _ = h.emit("skyfall://focus-bar", ());
             }
         }
-    })?;
+    }) {
+        errors.insert("toggle_bar".into(), e);
+    }
 
-    apply_shortcut(app, &cfg.toggle_listen, |h| {
+    if let Err(e) = apply_shortcut(app, &cfg.toggle_listen, |h| {
         if let Some(win) = h.get_webview_window("main") {
             let _ = win.show();
         }
         let _ = h.emit("skyfall://toggle-listen", ());
-    })?;
+    }) {
+        errors.insert("toggle_listen".into(), e);
+    }
 
-    apply_shortcut(app, &cfg.emergency_stop, |h| {
+    if let Err(e) = apply_shortcut(app, &cfg.emergency_stop, |h| {
         let _ = dispatch_brain_json(
             h,
             "input.cancel",
             json!({ "reason": "global_emergency_stop" }),
         );
-    })?;
+    }) {
+        errors.insert("emergency_stop".into(), e);
+    }
 
-    apply_shortcut(app, &cfg.toggle_guide, |h| {
+    if let Err(e) = apply_shortcut(app, &cfg.toggle_guide, |h| {
         if let Some(win) = h.get_webview_window("main") {
             let _ = win.show();
             let _ = win.set_focus();
         }
         let _ = h.emit("skyfall://focus-bar", ());
         let _ = dispatch_brain_json(h, "mode.set", json!({ "mode": "guide" }));
-    })?;
+    }) {
+        errors.insert("toggle_guide".into(), e);
+    }
 
-    apply_shortcut(app, &cfg.toggle_mode, |h| {
+    if let Err(e) = apply_shortcut(app, &cfg.toggle_mode, |h| {
         if let Some(win) = h.get_webview_window("main") {
             let _ = win.show();
         }
@@ -261,9 +282,14 @@ fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Resu
             target.to_string()
         };
         let _ = dispatch_brain_json(h, "mode.set", json!({ "mode": next }));
-    })?;
+    }) {
+        errors.insert("toggle_mode".into(), e);
+    }
 
-    Ok(())
+    ShortcutUpdateResult {
+        ok: errors.is_empty(),
+        errors,
+    }
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -528,7 +554,7 @@ pub fn run() {
             let default_sc = ShortcutConfig {
                 toggle_bar: "Control+Space".into(),
                 toggle_listen: "Control+Shift+L".into(),
-                emergency_stop: "Control+Shift+Escape".into(),
+                emergency_stop: "Control+Shift+X".into(),
                 toggle_guide: "Control+Shift+G".into(),
                 toggle_mode: "Control+Shift+M".into(),
             };
@@ -543,6 +569,7 @@ pub fn run() {
             cursor_overlay_offset,
             resize_main_window,
             hide_main_window,
+            pause_shortcuts,
             update_shortcuts,
             restart_skyfall
         ])

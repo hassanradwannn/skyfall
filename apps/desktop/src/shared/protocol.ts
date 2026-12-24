@@ -127,7 +127,7 @@ export interface ClockTelemetry {
 export const DEFAULT_SHORTCUTS: ShortcutMap = {
   toggle_bar: "Control+Space",
   toggle_listen: "Control+Shift+L",
-  emergency_stop: "Control+Shift+Escape",
+  emergency_stop: "Control+Shift+X",
   toggle_guide: "Control+Shift+G",
   toggle_mode: "Control+Shift+M",
 };

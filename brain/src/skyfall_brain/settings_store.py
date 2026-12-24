@@ -31,7 +31,7 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
         "shortcuts": {
             "toggle_bar": "Control+Space",
             "toggle_listen": "Control+Shift+L",
-            "emergency_stop": "Control+Shift+Escape",
+            "emergency_stop": "Control+Shift+X",
             "toggle_guide": "Control+Shift+G",
             "toggle_mode": "Control+Shift+M",
         },
@@ -48,11 +48,14 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
                     merged_sc = {
                         "toggle_bar": "Control+Space",
                         "toggle_listen": "Control+Shift+L",
-                        "emergency_stop": "Control+Shift+Escape",
+                        "emergency_stop": "Control+Shift+X",
                         "toggle_guide": "Control+Shift+G",
                         "toggle_mode": "Control+Shift+M",
                     }
                     merged_sc.update({str(k): str(v) for k, v in saved_sc.items()})
+                    # Control+Shift+Escape is reserved by Windows Task Manager and blocks RegisterHotKey
+                    if cfg.platform == "windows" and merged_sc.get("emergency_stop") == "Control+Shift+Escape":
+                        merged_sc["emergency_stop"] = "Control+Shift+X"
                     defaults["shortcuts"] = merged_sc
         except Exception:
             pass

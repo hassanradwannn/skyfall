@@ -40,20 +40,78 @@ interface SettingsPaneProps {
   onClose: () => void;
 }
 
-function formatKeyEvent(e: React.KeyboardEvent): string | null {
-  const ignore = new Set(["Control", "Shift", "Alt", "Meta"]);
-  if (ignore.has(e.key)) return null;
+const MODIFIER_CODES = new Set([
+  "ControlLeft",
+  "ControlRight",
+  "ShiftLeft",
+  "ShiftRight",
+  "AltLeft",
+  "AltRight",
+  "MetaLeft",
+  "MetaRight",
+]);
+
+const CODE_TO_SHORTCUT_KEY: Record<string, string> = {
+  Space: "Space",
+  Backquote: "Backquote",
+  Minus: "Minus",
+  Equal: "Equal",
+  BracketLeft: "BracketLeft",
+  BracketRight: "BracketRight",
+  Backslash: "Backslash",
+  Semicolon: "Semicolon",
+  Quote: "Quote",
+  Comma: "Comma",
+  Period: "Period",
+  Slash: "Slash",
+  Enter: "Enter",
+  Tab: "Tab",
+  Backspace: "Backspace",
+  Escape: "Escape",
+  Delete: "Delete",
+  Insert: "Insert",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+  ArrowUp: "ArrowUp",
+  ArrowDown: "ArrowDown",
+  ArrowLeft: "ArrowLeft",
+  ArrowRight: "ArrowRight",
+};
+
+function formatKeyEvent(e: KeyboardEvent): { combo?: string; hint?: string } {
+  if (MODIFIER_CODES.has(e.code) || ["Control", "Shift", "Alt", "Meta"].includes(e.key)) {
+    return {};
+  }
+
+  let key = "";
+  if (/^Key[A-Z]$/.test(e.code)) {
+    key = e.code.slice(3);
+  } else if (/^Digit[0-9]$/.test(e.code)) {
+    key = e.code.slice(5);
+  } else if (/^F([1-9]|1[0-9]|2[0-4])$/.test(e.code)) {
+    key = e.code;
+  } else if (CODE_TO_SHORTCUT_KEY[e.code]) {
+    key = CODE_TO_SHORTCUT_KEY[e.code];
+  } else if (e.key.length === 1 && /[a-zA-Z0-9]/.test(e.key)) {
+    key = e.key.toUpperCase();
+  } else {
+    return { hint: `Unsupported key (${e.code || e.key}). Try a letter, number, Space, or F-key.` };
+  }
+
   const mods: string[] = [];
   if (e.ctrlKey) mods.push("Control");
   if (e.altKey) mods.push("Alt");
   if (e.shiftKey) mods.push("Shift");
   if (e.metaKey) mods.push("Super");
-  if (mods.length === 0 && e.key !== "Escape") return null;
 
-  let key = e.key;
-  if (key === " ") key = "Space";
-  else if (key.length === 1) key = key.toUpperCase();
-  return [...mods, key].join("+");
+  const isFunctionKey = /^F([1-9]|1[0-9]|2[0-4])$/.test(key);
+  if (mods.length === 0 && !isFunctionKey) {
+    return { hint: "Include a modifier (Ctrl, Alt, Shift, or Super), or press Esc to cancel." };
+  }
+
+  return { combo: [...mods, key].join("+") };
 }
 
 export const SettingsPane: React.FC<SettingsPaneProps> = ({
@@ -119,25 +177,80 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
     flash(`Effort: ${effort}`);
   };
 
-  const applyShortcuts = async (next: ShortcutMap) => {
+  const applyShortcuts = async (next: ShortcutMap, changedField?: keyof ShortcutMap) => {
     setShortcutError("");
     try {
-      await invoke("update_shortcuts", { shortcuts: next });
+      const res = await invoke<{ ok: boolean; errors: Record<string, string> }>("update_shortcuts", {
+        shortcuts: next,
+      });
+      if (changedField && res?.errors?.[changedField]) {
+        // Restore previous valid shortcuts if the newly chosen combo itself couldn't bind
+        await invoke("update_shortcuts", { shortcuts: settings.shortcuts }).catch(() => {});
+        setShortcutError(res.errors[changedField]);
+        return;
+      }
       await onSavePatch({ shortcuts: next });
-      flash("Shortcut saved");
+      if (res && !res.ok) {
+        const msgs = Object.values(res.errors);
+        setShortcutError(`Saved, but another shortcut couldn't bind: ${msgs.join("; ")}`);
+      } else {
+        flash("Shortcut saved");
+      }
     } catch (err) {
+      await invoke("update_shortcuts", { shortcuts: settings.shortcuts }).catch(() => {});
       setShortcutError(String(err));
     }
   };
 
-  const handleKeyRecord = async (e: React.KeyboardEvent, field: keyof ShortcutMap) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const combo = formatKeyEvent(e);
-    if (!combo) return;
-    setRecordingKey(null);
-    await applyShortcuts({ ...settings.shortcuts, [field]: combo });
-  };
+  // Capture keybinds at the window level while pausing OS global shortcuts so existing bindings don't intercept
+  useEffect(() => {
+    if (!recordingKey) return;
+    let active = true;
+    invoke("pause_shortcuts").catch(() => {});
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!active) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+
+      if (e.code === "Escape" && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+        active = false;
+        setRecordingKey(null);
+        setShortcutError("");
+        invoke("update_shortcuts", { shortcuts: settings.shortcuts }).catch(() => {});
+        return;
+      }
+
+      const parsedKey = formatKeyEvent(e);
+      if (parsedKey.hint) {
+        setShortcutError(parsedKey.hint);
+        return;
+      }
+      if (!parsedKey.combo) return;
+
+      const duplicate = (Object.entries(settings.shortcuts) as [keyof ShortcutMap, string][]).find(
+        ([k, v]) => k !== recordingKey && v.toLowerCase() === parsedKey.combo!.toLowerCase(),
+      );
+      if (duplicate) {
+        setShortcutError(`'${parsedKey.combo}' is already assigned to another action.`);
+        return;
+      }
+
+      const targetField = recordingKey;
+      active = false;
+      setRecordingKey(null);
+      void applyShortcuts({ ...settings.shortcuts, [targetField]: parsedKey.combo }, targetField);
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      if (active) {
+        invoke("update_shortcuts", { shortcuts: settings.shortcuts }).catch(() => {});
+      }
+    };
+  }, [recordingKey, settings.shortcuts]);
 
   return (
     <div className="sf-window sf-settings-window">
@@ -403,10 +516,12 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                   <button
                     type="button"
                     className={`sf-keycap ${recordingKey === field ? "recording" : ""}`}
-                    onClick={() => setRecordingKey(field)}
-                    onKeyDown={(e) => recordingKey === field && handleKeyRecord(e, field)}
+                    onClick={() => {
+                      setShortcutError("");
+                      setRecordingKey((cur) => (cur === field ? null : field));
+                    }}
                   >
-                    {recordingKey === field ? "Press keys…" : settings.shortcuts[field]}
+                    {recordingKey === field ? "Press keys… (Esc to cancel)" : settings.shortcuts[field]}
                   </button>
                 </div>
               ))}
