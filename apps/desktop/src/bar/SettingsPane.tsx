@@ -194,6 +194,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               <div className="sf-list">
                 {PROVIDER_FAMILIES.map((fam) => {
                   const isSelected = activeFamily.vendor === fam.vendor;
+                  const status = diagnostics?.providers?.[fam.vendor];
                   return (
                     <button
                       key={fam.vendor}
@@ -205,12 +206,20 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                         <div className="sf-row-title">{fam.name}</div>
                         <div className="sf-row-sub">{fam.subtitle}</div>
                       </div>
-                      {isSelected && (
-                        <span className="sf-active-tag">
-                          <span className="sf-zenith-dot" />
-                          Active
-                        </span>
-                      )}
+                      <div className="sf-row-right">
+                        {status && (
+                          <span className={`sf-prov-badge ${status.ready ? "ready" : ""}`} title={status.path || status.detail}>
+                            <span className={`sf-prov-dot ${status.ready ? "ready" : ""}`} />
+                            {status.detail}
+                          </span>
+                        )}
+                        {isSelected && (
+                          <span className="sf-active-tag">
+                            <span className="sf-zenith-dot" />
+                            Active
+                          </span>
+                        )}
+                      </div>
                     </button>
                   );
                 })}
@@ -273,7 +282,18 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                   <div className="sf-install-callout">
                     <strong>Antigravity CLI (agy) not found on this machine.</strong>
                     <span>Install it in terminal:</span>
-                    <code>curl -fsSL https://antigravity.google/cli/install.sh | bash</code>
+                    <code>
+                      {diagnostics.platform === "windows"
+                        ? "irm https://antigravity.google/cli/install.ps1 | iex"
+                        : "curl -fsSL https://antigravity.google/cli/install.sh | bash"}
+                    </code>
+                  </div>
+                )}
+                {activeFamily.vendor === "chatgpt" && diagnostics && !diagnostics.providers?.chatgpt?.ready && (
+                  <div className="sf-install-callout">
+                    <strong>Codex CLI not found on this machine.</strong>
+                    <span>Install and sign in:</span>
+                    <code>npm i -g @openai/codex && codex login</code>
                   </div>
                 )}
                 <div className="sf-inline-row" style={{ marginTop: 6 }}>

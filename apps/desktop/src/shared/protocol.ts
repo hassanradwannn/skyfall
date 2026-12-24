@@ -55,6 +55,13 @@ export interface UpdaterState {
   error: string;
 }
 
+export interface ProviderDiscoveryStatus {
+  vendor: string;
+  ready: boolean;
+  detail: string;
+  path?: string;
+}
+
 export interface DiagnosticsState {
   platform: string;
   provider: string;
@@ -63,6 +70,9 @@ export interface DiagnosticsState {
   driver_connected: boolean;
   cua_driver_path: string;
   agy_cli_path: string;
+  codex_cli_path?: string;
+  mic_backend?: string;
+  providers?: Record<string, ProviderDiscoveryStatus>;
   keys_present: Record<string, boolean>;
 }
 

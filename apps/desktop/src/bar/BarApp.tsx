@@ -391,6 +391,10 @@ export const BarApp: React.FC = () => {
   const providerLabel = vendor === "antigravity" ? "Antigravity" : vendor;
   const providerIssue = (() => {
     if (!diagnostics) return "";
+    const disc = diagnostics.providers?.[vendor];
+    if (disc) {
+      return disc.ready ? "" : disc.detail;
+    }
     if (vendor === "antigravity" && !diagnostics.agy_cli_path) return "CLI missing";
     if (
       activeFam?.needsKey &&

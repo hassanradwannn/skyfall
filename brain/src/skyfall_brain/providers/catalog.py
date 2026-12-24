@@ -28,6 +28,7 @@ import httpx
 
 from ..config import Config
 from .antigravity import find_agy
+from .chatgpt import find_codex
 
 FALLBACK_MODELS: dict[str, list[tuple[str, str]]] = {
     "antigravity": [
@@ -331,6 +332,9 @@ async def list_models_for_vendor(vendor: str, config: Config) -> ModelListResult
 
     # 7. ChatGPT (Codex CLI)
     if v == "chatgpt":
-        return _fallback(v, "Uses models included with your signed-in ChatGPT Codex plan.")
+        exe = find_codex(getattr(config, "codex_bin", ""))
+        if not exe:
+            return _fallback(v, "Codex CLI not found — install with `npm i -g @openai/codex` and run `codex login`.")
+        return _fallback(v, f"Codex CLI detected ({exe}); uses models on your ChatGPT plan.")
 
     return _fallback(v)

@@ -27,9 +27,11 @@ from .config import Config
 from .driver.cua_bridge import CuaDriverBridge, find_cua_driver
 from .esc_watcher import DoubleEscapeWatcher
 from .loop import SkyfallLoop
+from .providers import create_provider
 from .providers.antigravity import find_agy
 from .providers.catalog import list_models_for_vendor
-from .providers import create_provider
+from .providers.chatgpt import find_codex
+from .providers.discovery import discover_all_providers
 from .settings_store import load_ui_settings, redact_settings_for_ui, save_ui_settings
 from .types import CursorState, ExecutionMode, Frame
 from .updater import SkyfallUpdater
@@ -136,7 +138,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
 
     update_task = asyncio.create_task(auto_update_worker())
 
-    def build_diagnostics() -> dict[str, Any]:
+    async def build_diagnostics() -> dict[str, Any]:
+        providers_map = await discover_all_providers(config)
         return {
             "platform": config.platform,
             "provider": loop.provider_spec,
@@ -145,7 +148,9 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
             "driver_connected": driver_ok,
             "cua_driver_path": find_cua_driver(config.cua_driver_bin) or "",
             "agy_cli_path": find_agy(config.agy_bin) or "",
+            "codex_cli_path": find_codex(config.codex_bin) or "",
             "mic_backend": detect_mic_backend() or "",
+            "providers": providers_map,
             "keys_present": {
                 v: bool(config.api_key(v))
                 for v in ("gemini", "openai", "anthropic", "openrouter", "deepseek", "vercel", "cartesia")
@@ -164,7 +169,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
         },
     )
     await emit("settings.state", redact_settings_for_ui(ui_settings))
-    await emit("diagnostics.state", build_diagnostics())
+    await emit("diagnostics.state", await build_diagnostics())
     await emit("updater.state", updater.status.to_dict())
     await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
 
@@ -321,9 +326,9 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 stt.spec = config.stt
                 stt.language = config.stt_language
                 await emit("settings.state", redact_settings_for_ui(updated))
-                await emit("diagnostics.state", build_diagnostics())
+                await emit("diagnostics.state", await build_diagnostics())
             elif mtype == "diagnostics.get":
-                await emit("diagnostics.state", build_diagnostics())
+                await emit("diagnostics.state", await build_diagnostics())
             elif mtype == "session.sync":
                 cur_ui = load_ui_settings(config)
                 await emit(
@@ -338,7 +343,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                     },
                 )
                 await emit("settings.state", redact_settings_for_ui(cur_ui))
-                await emit("diagnostics.state", build_diagnostics())
+                await emit("diagnostics.state", await build_diagnostics())
                 await emit("updater.state", updater.status.to_dict())
             elif mtype == "models.list":
                 vendor = str(data.get("vendor") or "").strip().lower()

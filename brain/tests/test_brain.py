@@ -250,3 +250,17 @@ def test_demo_override_preserves_provider_and_mic_rms():
         assert any(ev == "bubble.stream" for ev, _ in events)
 
     asyncio.run(_run())
+
+
+def test_discover_all_providers_covers_every_vendor():
+    from skyfall_brain.providers import SUPPORTED_VENDORS
+    from skyfall_brain.providers.discovery import discover_all_providers
+
+    cfg = Config()
+    cfg.extra_keys["openai"] = "sk-test"
+    found = asyncio.run(discover_all_providers(cfg))
+    for vendor in SUPPORTED_VENDORS:
+        assert vendor in found
+        assert "ready" in found[vendor] and "detail" in found[vendor]
+    assert found["openai"]["ready"] is True
+    assert found["fake"]["ready"] is True
