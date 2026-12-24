@@ -121,10 +121,43 @@ fn locate_brain_dir() -> Option<PathBuf> {
     None
 }
 
+fn locate_bundled_models_dir() -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("SKYFALL_MODELS_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("stt").is_dir() || p.join("tts").is_dir() {
+            return Some(p);
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("models"));
+            candidates.push(exe_dir.join("resources").join("models"));
+            candidates.push(exe_dir.join("../Resources/models"));
+            candidates.push(exe_dir.join("../lib/Skyfall/models"));
+            candidates.push(exe_dir.join("../share/skyfall/models"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(PathBuf::from("/usr/lib/Skyfall/models"));
+        candidates.push(PathBuf::from("/usr/share/skyfall/models"));
+    }
+    for cand in candidates {
+        if cand.join("stt").is_dir() || cand.join("tts").is_dir() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 fn configure_cmd(cmd: &mut Command, desktop_version: &str) {
     cmd.env("SKYFALL_DESKTOP_VERSION", desktop_version);
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("SKYFALL_UPDATE_BIN", exe);
+    }
+    if let Some(models_dir) = locate_bundled_models_dir() {
+        cmd.env("SKYFALL_MODELS_DIR", models_dir);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::inherit())

@@ -38,15 +38,40 @@ class SpeechSynthesizer:
 
     async def _speak_kokoro(self, text: str) -> None:
         def _run() -> None:
+            import io
+            import shutil
+            import subprocess
+            import wave
+
+            from kokoro_onnx import Kokoro  # type: ignore[import-not-found]
+            from .models import ensure_kokoro_model
+
+            if self._kokoro is None:
+                model_path, voices_path = ensure_kokoro_model()
+                self._kokoro = Kokoro(str(model_path), str(voices_path))
+
+            samples, sr = self._kokoro.create(text, voice="af_heart", speed=1.08, lang="en-us")
             try:
                 import sounddevice as sd  # type: ignore[import-not-found]
-                from kokoro_onnx import Kokoro  # type: ignore[import-not-found]
-            except ImportError:
+
+                sd.play(samples, sr)
+                sd.wait()
                 return
-            if self._kokoro is None:
-                return  # Requires user-downloaded kokoro-v1.0.onnx + voices-v1.0.bin
-            samples, sr = self._kokoro.create(text, voice="af_heart", speed=1.08, lang="en-us")
-            sd.play(samples, sr)
-            sd.wait()
+            except Exception:
+                pass
+
+            # Fallback to PulseAudio/ALSA playback on Linux when PortAudio is unavailable
+            player = shutil.which("paplay") or shutil.which("aplay")
+            if player:
+                import numpy as np  # type: ignore[import-not-found]
+
+                pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(int(sr))
+                    wf.writeframes(pcm)
+                subprocess.run([player], input=buf.getvalue(), check=False)
 
         await asyncio.to_thread(_run)

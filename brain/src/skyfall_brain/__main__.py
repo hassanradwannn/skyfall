@@ -7,6 +7,7 @@ import asyncio
 import json
 import sys
 
+from .audio.models import download_all_voice_models, voice_models_status
 from .config import Config
 from .driver.cua_bridge import find_cua_driver
 from .mcp_server import run_mcp_stdio
@@ -23,6 +24,7 @@ def cmd_doctor(cfg: Config) -> int:
         "mode": cfg.mode.value,
         "agy_cli": find_agy(cfg.agy_bin) or "not found (install Antigravity CLI for zero-key `antigravity:` mode)",
         "cua_driver": find_cua_driver(cfg.cua_driver_bin) or "not found (install cua-driver for background control)",
+        "voice_models": voice_models_status(),
         "keys_present": {
             v: bool(cfg.api_key(v))
             for v in ("gemini", "openai", "anthropic", "openrouter", "deepseek", "vercel", "cartesia")
@@ -48,11 +50,26 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("models", help="List supported vendor:model families")
     sub.add_parser("mcp", help="Run Skyfall MCP server over stdio")
 
+    p_dl = sub.add_parser("download-models", help="Download offline STT (Parakeet v3) and TTS (Kokoro-82M) models")
+    p_dl.add_argument("--dest", default=None, help="Destination directory (defaults to Skyfall user models dir)")
+    p_dl.add_argument("--stt", default="parakeet:v3", help="STT model spec to download (default: parakeet:v3)")
+    p_dl.add_argument("--skip-stt", action="store_true")
+    p_dl.add_argument("--skip-tts", action="store_true")
+
     args = parser.parse_args(argv)
     cfg = Config.load()
 
     if args.cmd == "doctor":
         return cmd_doctor(cfg)
+    if args.cmd == "download-models":
+        res = download_all_voice_models(
+            args.dest,
+            stt_spec=args.stt,
+            include_stt=not args.skip_stt,
+            include_tts=not args.skip_tts,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
     if args.cmd == "models":
         for v in SUPPORTED_VENDORS:
             print(v)

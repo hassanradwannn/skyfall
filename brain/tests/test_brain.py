@@ -264,3 +264,31 @@ def test_discover_all_providers_covers_every_vendor():
         assert "ready" in found[vendor] and "detail" in found[vendor]
     assert found["openai"]["ready"] is True
     assert found["fake"]["ready"] is True
+
+
+def test_voice_models_discovery_finds_bundled_files(tmp_path):
+    from skyfall_brain.audio.models import (
+        KOKORO_MODEL_FILENAME,
+        KOKORO_VOICES_FILENAME,
+        find_kokoro_paths,
+        find_stt_model_dir,
+        voice_models_status,
+    )
+
+    stt_dir = tmp_path / "stt" / "nemo-parakeet-tdt-0.6b-v3"
+    stt_dir.mkdir(parents=True)
+    (stt_dir / "encoder-model.int8.onnx").write_bytes(b"onnx")
+
+    tts_dir = tmp_path / "tts" / "kokoro"
+    tts_dir.mkdir(parents=True)
+    (tts_dir / KOKORO_MODEL_FILENAME).write_bytes(b"kokoro")
+    (tts_dir / KOKORO_VOICES_FILENAME).write_bytes(b"voices")
+
+    assert find_stt_model_dir("parakeet:v3", models_dir=tmp_path) == stt_dir
+    assert find_kokoro_paths(models_dir=tmp_path) == (
+        tts_dir / KOKORO_MODEL_FILENAME,
+        tts_dir / KOKORO_VOICES_FILENAME,
+    )
+    status = voice_models_status(models_dir=tmp_path)
+    assert status["stt_ready"] is True
+    assert status["tts_ready"] is True

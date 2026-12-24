@@ -14,12 +14,16 @@ echo "==> Setting up Skyfall Brain (Python)..."
 cd "$ROOT_DIR/brain"
 if command -v uv >/dev/null 2>&1; then
   uv venv --python 3.12 --allow-existing || uv venv --allow-existing
-  uv pip install -e ".[dev,local-stt,screen-ocr]" || uv pip install -e ".[dev,screen-ocr]" || uv pip install -e ".[dev]"
+  uv pip install -e ".[dev,local-stt,local-tts,screen-ocr]" || uv pip install -e ".[dev,local-stt,screen-ocr]" || uv pip install -e ".[dev]"
 else
   python3 -m venv .venv
   .venv/bin/pip install --upgrade pip
-  .venv/bin/pip install -e ".[dev,local-stt,screen-ocr]" || .venv/bin/pip install -e ".[dev,screen-ocr]" || .venv/bin/pip install -e ".[dev]"
+  .venv/bin/pip install -e ".[dev,local-stt,local-tts,screen-ocr]" || .venv/bin/pip install -e ".[dev,local-stt,screen-ocr]" || .venv/bin/pip install -e ".[dev]"
 fi
+
+# 1b. Download offline STT (Parakeet v3) & TTS (Kokoro-82M) voice models
+echo "==> Installing offline STT & TTS voice models..."
+.venv/bin/python -m skyfall_brain download-models || echo "--> Warning: voice model download failed (will retry on first use)"
 
 # 2. Check cua-driver
 if command -v cua-driver >/dev/null 2>&1; then

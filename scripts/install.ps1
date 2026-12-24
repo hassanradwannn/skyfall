@@ -6,13 +6,19 @@ Write-Host "==> Installing Skyfall from $Root" -ForegroundColor Cyan
 Push-Location (Join-Path $Root "brain")
 if (Get-Command uv -ErrorAction SilentlyContinue) {
     uv venv --allow-existing
-    uv pip install -e ".[dev,screen-ocr]"
+    uv pip install -e ".[dev,local-stt,local-tts,screen-ocr]"
+    if ($LASTEXITCODE -ne 0) { uv pip install -e ".[dev,local-stt,screen-ocr]" }
     if ($LASTEXITCODE -ne 0) { uv pip install -e ".[dev]" }
 } else {
     python -m venv .venv
-    .\.venv\Scripts\pip.exe install -e ".[dev,screen-ocr]"
+    .\.venv\Scripts\pip.exe install -e ".[dev,local-stt,local-tts,screen-ocr]"
+    if ($LASTEXITCODE -ne 0) { .\.venv\Scripts\pip.exe install -e ".[dev,local-stt,screen-ocr]" }
     if ($LASTEXITCODE -ne 0) { .\.venv\Scripts\pip.exe install -e ".[dev]" }
 }
+
+# 1b. Download offline STT (Parakeet v3) & TTS (Kokoro-82M) voice models
+Write-Host "==> Installing offline STT & TTS voice models..." -ForegroundColor Cyan
+.\.venv\Scripts\python.exe -m skyfall_brain download-models
 Pop-Location
 
 # 2. Register SKYFALL_BRAIN_DIR for installed Windows desktop binaries

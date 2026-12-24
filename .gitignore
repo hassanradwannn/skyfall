@@ -21,3 +21,6 @@ Thumbs.db
 .env
 .env.local
 .agents/
+graphify-out/
+apps/desktop/src-tauri/resources/models/stt/
+apps/desktop/src-tauri/resources/models/tts/

@@ -35,15 +35,14 @@ class SpeechRecognizer:
         if self._onnx_model is not None:
             return self._onnx_model
         import onnx_asr  # type: ignore[import-not-found]
+        from .models import ensure_stt_model, stt_model_name
 
-        model_map = {
-            "parakeet:v3": "nemo-parakeet-tdt-0.6b-v3",
-            "canary:180m-flash": "nemo-canary-180m-flash",
-            "whisper:small": "whisper-small",
-            "whisper:turbo": "whisper-large-v3-turbo",
-        }
-        name = model_map.get(self.spec, "nemo-parakeet-tdt-0.6b-v3")
-        self._onnx_model = onnx_asr.load_model(name)
+        name = stt_model_name(self.spec)
+        local_dir = ensure_stt_model(self.spec)
+        try:
+            self._onnx_model = onnx_asr.load_model(name, path=local_dir, quantization="int8")
+        except Exception:
+            self._onnx_model = onnx_asr.load_model(name, path=local_dir)
         return self._onnx_model
 
     async def transcribe(self, pcm16: bytes, sample_rate: int = 16_000) -> str:
