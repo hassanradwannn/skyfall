@@ -25,6 +25,7 @@ export interface ShortcutMap {
 export interface SkyfallSettings {
   onboarded: boolean;
   provider: string;
+  acp_command?: string[];
   effort: EffortLevel;
   mode: ExecutionMode;
   cursor_pace: CursorPace;
@@ -40,7 +41,7 @@ export interface SkyfallSettings {
 }
 
 export interface UpdaterState {
-  state: "idle" | "checking" | "up_to_date" | "available" | "updating" | "ready_to_restart" | "error";
+  state: "idle" | "checking" | "up_to_date" | "available" | "updating" | "ready_to_restart" | "ready_to_install" | "error";
   current_version: string;
   latest_version: string;
   current_commit: string;
@@ -238,6 +239,32 @@ export const PROVIDER_FAMILIES: ProviderFamily[] = [
       { id: "qwen3-vl:4b", label: "Qwen3-VL 4B" },
       { id: "qwen3-vl:8b", label: "Qwen3-VL 8B" },
     ],
+  },
+  {
+    vendor: "openai-realtime",
+    name: "OpenAI Realtime",
+    subtitle: "Screen-aware planning over the Realtime API",
+    needsKey: true,
+    keyEnv: "OPENAI_API_KEY",
+    supportsEffort: false,
+    models: [{ id: "gpt-realtime-2.1", label: "GPT Realtime 2.1" }],
+  },
+  {
+    vendor: "gemini-live",
+    name: "Gemini Live",
+    subtitle: "Screen-aware planning over the Live API",
+    needsKey: true,
+    keyEnv: "GEMINI_API_KEY",
+    supportsEffort: false,
+    models: [{ id: "gemini-3.1-flash-live-preview", label: "Gemini 3.1 Flash Live" }],
+  },
+  {
+    vendor: "acp",
+    name: "Custom ACP",
+    subtitle: "Connect a local ACP agent over stdio",
+    needsKey: false,
+    supportsEffort: false,
+    models: [{ id: "default", label: "Agent default" }],
   },
   {
     vendor: "fake",

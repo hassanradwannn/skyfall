@@ -34,6 +34,7 @@ class AntigravitySDKProvider:
         self.timing = StreamTiming()
         try:
             from google.antigravity import Agent, LocalAgentConfig  # type: ignore[import-not-found]
+            from google.antigravity.types import from_bytes  # type: ignore[import-not-found]
         except ImportError as exc:
             raise ProviderError(
                 "Install the Antigravity Python SDK first: `pip install google-antigravity` "
@@ -44,13 +45,16 @@ class AntigravitySDKProvider:
         convo = "\n\n".join(m.content for m in messages if m.role != "system" and m.content)
 
         cfg_kwargs: dict[str, Any] = {"system_instructions": system}
+        if self.model != "default":
+            cfg_kwargs["model"] = self.model
         if self._api_key:
             cfg_kwargs["api_key"] = self._api_key
 
         config = LocalAgentConfig(**cfg_kwargs)
         async with Agent(config) as agent:
             self.timing.mark_headers()
-            response = await agent.chat(convo)
+            prompt = [convo, *(from_bytes(frame.jpeg, "image/jpeg") for frame in images)] if images else convo
+            response = await agent.chat(prompt)
             async for token in response:
                 if token:
                     self.timing.mark_token()

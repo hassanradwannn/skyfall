@@ -24,6 +24,7 @@ import shutil
 import tempfile
 from collections import deque
 from pathlib import Path
+from weakref import WeakKeyDictionary
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .. import __version__
@@ -145,7 +146,7 @@ class ProcessACPTransport(ACPTransport):
                 limit=32 * 1024 * 1024,
             )
         except OSError as exc:
-            raise ProviderError(f"Could not start `agy acp`: {exc}") from exc
+            raise ProviderError(f"Could not start the ACP agent: {exc}") from exc
         _LIVE_PIDS.add(self.proc.pid)
         self._err_task = asyncio.create_task(self._drain_stderr())
 
@@ -159,13 +160,13 @@ class ProcessACPTransport(ACPTransport):
 
     async def send(self, msg: dict[str, Any]) -> None:
         if not self.proc or not self.proc.stdin or self.proc.stdin.is_closing():
-            raise ProviderError("`agy acp` process is not running")
+            raise ProviderError("The ACP agent is not running")
         data = (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
         self.proc.stdin.write(data)
         try:
             await self.proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError) as exc:
-            raise ProviderError("`agy acp` closed stdin") from exc
+            raise ProviderError("The ACP agent closed stdin") from exc
 
     async def recv(self) -> dict[str, Any] | None:
         assert self.proc and self.proc.stdout
@@ -204,14 +205,16 @@ class ProcessACPTransport(ACPTransport):
 class ACPClient:
     """Async JSON-RPC 2.0 client speaking Agent Client Protocol (ACP) to `agy acp`."""
 
-    def __init__(self, transport: ACPTransport):
+    def __init__(self, transport: ACPTransport, *, antigravity: bool = True):
         self.t = transport
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._updates: dict[str, asyncio.Queue[dict[str, Any] | None]] = {}
         self._reader: asyncio.Task[None] | None = None
         self.closed = False
-        self.supports_images = True
+        self.antigravity = antigravity
+        self.supports_images = False
+        self.turn_lock = asyncio.Lock()
         self.loop = asyncio.get_running_loop()
 
     async def start(self) -> None:
@@ -242,11 +245,15 @@ class ACPClient:
 
                 # Server-initiated request (e.g. permission request -> fail closed in planner mode)
                 if "id" in msg and "method" in msg:
-                    await self.t.send({
+                    reply = {
                         "jsonrpc": "2.0",
                         "id": msg["id"],
                         "error": {"code": -32601, "message": "Skyfall handles actions via its own safety gate"},
-                    })
+                    }
+                    if msg["method"] == "session/request_permission":
+                        reply.pop("error")
+                        reply["result"] = {"outcome": {"outcome": "cancelled"}}
+                    await self.t.send(reply)
                     continue
 
                 # Streaming notification (`session/update`)
@@ -259,7 +266,7 @@ class ACPClient:
         finally:
             self.closed = True
             err = ProviderError(
-                "`agy acp` exited" + (f": {self.t.stderr_tail()}" if self.t.stderr_tail() else "")
+                "The ACP agent exited" + (f": {self.t.stderr_tail()}" if self.t.stderr_tail() else "")
             )
             for fut in self._pending.values():
                 if not fut.done():
@@ -270,23 +277,24 @@ class ACPClient:
 
     async def request(self, method: str, params: dict[str, Any], timeout: float = 60.0) -> Any:
         if self.closed:
-            raise ProviderError("`agy acp` connection is closed")
+            raise ProviderError("The ACP connection is closed")
         self._next_id += 1
         rid = self._next_id
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
-        await self.t.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
         try:
+            await self.t.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
             async with asyncio.timeout(timeout):
                 msg = await fut
         except TimeoutError as exc:
+            raise ProviderError(f"The ACP agent timed out on {method}") from exc
+        finally:
             self._pending.pop(rid, None)
-            raise ProviderError(f"`agy acp` timed out on {method}") from exc
         if "error" in msg:
             err_msg = str((msg["error"] or {}).get("message") or msg["error"])
-            if "auth" in err_msg.lower() or "login" in err_msg.lower():
+            if self.antigravity and ("auth" in err_msg.lower() or "login" in err_msg.lower()):
                 raise ProviderError(f"Antigravity authentication required. {SIGN_IN_HINT}")
-            raise ProviderError(f"Antigravity ACP error on {method}: {err_msg}")
+            raise ProviderError(f"ACP error on {method}: {err_msg}")
         return msg.get("result")
 
     def subscribe(self, session_id: str) -> asyncio.Queue[dict[str, Any] | None]:
@@ -305,10 +313,11 @@ class ACPClient:
 
 
 _CLIENTS: dict[tuple[str, ...], ACPClient] = {}
+_CLIENT_START_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 # Persistent warm ACP sessions keyed by (argv, raw_model, effort) so follow-up
 # turns skip `session/new` + `session/set_model` and respond 1.5–2.5s faster!
 _WARM_SESSIONS: dict[tuple[tuple[str, ...], str, str], str] = {}
-_WARM_PROMPTED: set[str] = set()
+_WARM_PROMPTED: set[tuple[tuple[str, ...], str]] = set()
 
 
 async def _shared_client(
@@ -317,20 +326,23 @@ async def _shared_client(
 ) -> ACPClient:
     loop = asyncio.get_running_loop()
     key = tuple(argv)
-    existing = _CLIENTS.get(key)
-    if existing and not existing.closed and existing.loop is loop:
-        return existing
-    transport = transport_factory(argv) if transport_factory else ProcessACPTransport(argv)
-    if hasattr(transport, "start"):
-        await transport.start()
-    client = ACPClient(transport)
-    try:
-        await client.start()
-    except BaseException:
-        await client.close()
-        raise
-    _CLIENTS[key] = client
-    return client
+    async with _CLIENT_START_LOCKS.setdefault(loop, asyncio.Lock()):
+        existing = _CLIENTS.get(key)
+        if existing and not existing.closed and existing.loop is loop:
+            return existing
+        if existing:
+            await _evict_client(argv)
+        transport = transport_factory(argv) if transport_factory else ProcessACPTransport(argv)
+        if hasattr(transport, "start"):
+            await transport.start()
+        client = ACPClient(transport, antigravity=Path(argv[0]).stem.lower() == "agy")
+        try:
+            await client.start()
+        except BaseException:
+            await client.close()
+            raise
+        _CLIENTS[key] = client
+        return client
 
 
 async def _evict_client(argv: list[str]) -> None:
@@ -338,7 +350,7 @@ async def _evict_client(argv: list[str]) -> None:
     for sk in [k for k in _WARM_SESSIONS if k[0] == key]:
         sid = _WARM_SESSIONS.pop(sk, None)
         if sid:
-            _WARM_PROMPTED.discard(sid)
+            _WARM_PROMPTED.discard((key, sid))
     existing = _CLIENTS.pop(key, None)
     if existing:
         try:
@@ -484,7 +496,7 @@ class AntigravityProvider:
                 timeout=30.0,
             )
         except ProviderError as exc:
-            if "auth" in str(exc).lower() and self._transport_factory is None:
+            if client.antigravity and "auth" in str(exc).lower() and self._transport_factory is None:
                 await _evict_client(argv)
                 client = await _shared_client(argv, self._transport_factory)
                 sess = await client.request(
@@ -497,7 +509,7 @@ class AntigravityProvider:
 
         session_id = str((sess or {}).get("sessionId") or "")
         if not session_id:
-            raise ProviderError("`agy acp` did not return a sessionId")
+            raise ProviderError("The ACP agent did not return a session ID")
 
         await self._apply_session_preferences(client, session_id, sess)
         if self._transport_factory is None:
@@ -509,7 +521,8 @@ class AntigravityProvider:
         try:
             argv = self._build_argv()
             client = await _shared_client(argv, self._transport_factory)
-            await self._get_or_create_session(client, argv)
+            async with client.turn_lock:
+                await self._get_or_create_session(client, argv)
             return True
         except Exception:
             return False
@@ -527,22 +540,32 @@ class AntigravityProvider:
         client = await _shared_client(argv, self._transport_factory)
         self.timing.mark_headers()
 
+        async with client.turn_lock:
+            async for chunk in self._stream_turn(client, argv, messages, images):
+                yield chunk
+
+    async def _stream_turn(
+        self, client: ACPClient, argv: list[str], messages: Sequence[Message], images: Sequence[Frame],
+    ) -> AsyncIterator[str]:
         sess_key = (tuple(argv), self.raw_model, self.effort)
         session_id, _created = await self._get_or_create_session(client, argv)
         # Re-fetch client in case auth retry swapped it
         client = await _shared_client(argv, self._transport_factory)
 
+        if images and not client.supports_images:
+            raise ProviderError("This ACP agent does not support image input.")
         q = client.subscribe(session_id)
         system = "\n\n".join(m.content for m in messages if m.role == "system" and m.content)
         convo = "\n\n".join(f"[{m.role}]\n{m.content}" for m in messages if m.role != "system" and m.content)
         # Always include the system prompt on the first actual prompt of a warm session (even if prewarmed!)
-        needs_system = session_id not in _WARM_PROMPTED
+        prompt_key = (tuple(argv), session_id)
+        needs_system = prompt_key not in _WARM_PROMPTED
         prompt_text = f"{system}\n\n{convo}".strip() if needs_system else convo.strip()
         if self._transport_factory is None:
-            _WARM_PROMPTED.add(session_id)
+            _WARM_PROMPTED.add(prompt_key)
 
         prompt_blocks: list[dict[str, Any]] = []
-        if images and client.supports_images:
+        if images:
             for frame in images:
                 prompt_blocks.append({
                     "type": "image",
@@ -559,6 +582,7 @@ class AntigravityProvider:
             )
         )
 
+        get_task: asyncio.Task[dict[str, Any] | None] | None = None
         try:
             while True:
                 get_task = asyncio.create_task(q.get())
@@ -569,6 +593,7 @@ class AntigravityProvider:
                 if get_task in done:
                     evt = get_task.result()
                     if evt is None:
+                        await prompt_task
                         break
                     chunk = _extract_chunk_text(evt)
                     if chunk:
@@ -591,7 +616,7 @@ class AntigravityProvider:
                     except ProviderError:
                         # Drop stale session so next turn creates a fresh one cleanly
                         _WARM_SESSIONS.pop(sess_key, None)
-                        _WARM_PROMPTED.discard(session_id)
+                        _WARM_PROMPTED.discard(prompt_key)
                         raise
                     if self.timing.first_token_at is None and isinstance(res, dict):
                         fallback = res.get("text") or res.get("response")
@@ -600,8 +625,19 @@ class AntigravityProvider:
                             yield fallback
                     break
         finally:
+            if get_task is not None and not get_task.done():
+                get_task.cancel()
             if not prompt_task.done():
                 prompt_task.cancel()
+                _WARM_SESSIONS.pop(sess_key, None)
+                _WARM_PROMPTED.discard(prompt_key)
+                try:
+                    await client.t.send({
+                        "jsonrpc": "2.0", "method": "session/cancel",
+                        "params": {"sessionId": session_id},
+                    })
+                except (ProviderError, OSError):
+                    pass
             client.unsubscribe(session_id)
             self.timing.mark_done()
 

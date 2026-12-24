@@ -14,8 +14,11 @@ import asyncio
 import hashlib
 import os
 import platform
+import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -24,11 +27,22 @@ from typing import Any, Awaitable, Callable
 import httpx
 
 from . import __version__
+from .update_handoff import PendingUpdate, read_pending, update_dir, write_pending
 
 GITHUB_REPO = os.environ.get("SKYFALL_UPDATE_REPO", "hassanradwannn/skyfall")
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
+
+
+def _command_env() -> dict[str, str]:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    if os.name != "nt":
+        home = Path.home()
+        env["PATH"] = os.pathsep.join(
+            (str(home / ".local" / "bin"), str(home / ".cargo" / "bin"), env.get("PATH", ""))
+        )
+    return env
 
 
 def _parse_semver(tag: str) -> tuple[int, ...]:
@@ -40,6 +54,33 @@ def _parse_semver(tag: str) -> tuple[int, ...]:
         except ValueError:
             parts.append(0)
     return tuple(parts) or (0, 0, 0)
+
+
+def _release_asset(assets: list[dict[str, Any]], system: str, machine: str, appimage: bool) -> tuple[str, dict[str, Any]]:
+    formats = {
+        "windows": (("nsis", ".exe"), ("msi", ".msi")),
+        "darwin": (("dmg", ".dmg"),),
+        "linux": (("appimage", ".appimage"),) if appimage else (("deb", ".deb"),),
+    }
+    machine = machine.lower()
+    supported = {
+        "amd64": {"x64", "amd64", "x86_64"}, "x86_64": {"x64", "amd64", "x86_64"},
+        "arm64": {"arm64", "aarch64"}, "aarch64": {"arm64", "aarch64"},
+    }.get(machine, {machine})
+    architectures = {"x64", "amd64", "x86_64", "arm64", "aarch64", "i686", "x86"}
+    for kind, suffix in formats.get(system, ()):
+        eligible = []
+        for asset in assets:
+            name = str(asset.get("name", "")).lower()
+            if not name.endswith(suffix) or not re.fullmatch(r"[a-z0-9_.+-]+", name):
+                continue
+            words = set(re.findall(r"x86_64|[a-z0-9]+", name))
+            named_arch = words & architectures
+            if "universal" in words or not named_arch or supported & named_arch:
+                eligible.append(asset)
+        if eligible:
+            return kind, next((a for a in eligible if "universal" in str(a["name"]).lower()), eligible[0])
+    raise RuntimeError(f"No compatible Skyfall installer was published for {system} {machine}.")
 
 
 def locate_repo_root() -> Path | None:
@@ -57,7 +98,7 @@ def locate_repo_root() -> Path | None:
 
 @dataclass
 class UpdateStatus:
-    state: str = "idle"  # idle | checking | up_to_date | available | updating | ready_to_restart | error
+    state: str = "idle"  # idle | checking | up_to_date | available | updating | ready_to_restart | ready_to_install | error
     current_version: str = __version__
     latest_version: str = __version__
     current_commit: str = ""
@@ -82,103 +123,169 @@ def _run_git(repo: Path, args: list[str], timeout: float = 15.0) -> tuple[int, s
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=_command_env(),
         )
         return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
     except Exception as exc:
         return 1, "", str(exc)
 
 
+def _git_output(repo: Path, *args: str, timeout: float = 15.0) -> str:
+    rc, output, error = _run_git(repo, list(args), timeout)
+    if rc:
+        raise RuntimeError(error or f"Could not run git {args[0]}.")
+    return output
+
+
+def _source_revision(repo: Path) -> tuple[str, str, int, str]:
+    _git_output(repo, "fetch", "--quiet", "--no-tags", "origin", "main", timeout=20.0)
+    head = _git_output(repo, "rev-parse", "HEAD")
+    remote = _git_output(repo, "rev-parse", "origin/main")
+    installed = head
+
+    # A released binary can be installed over an older source checkout.
+    # Count commits from its release tag if both revisions are on this branch.
+    release_tag = f"v{__version__}"
+    release_ref = f"refs/tags/{release_tag}^{{commit}}"
+    rc, tag, _ = _run_git(repo, ["rev-parse", "--verify", "--quiet", release_ref])
+    if rc and head != remote:
+        fetched, _, _ = _run_git(repo, ["fetch", "--quiet", "--no-tags", "origin", "tag", release_tag], 15.0)
+        if fetched == 0:
+            rc, tag, _ = _run_git(repo, ["rev-parse", "--verify", "--quiet", release_ref])
+    if (
+        rc == 0
+        and _run_git(repo, ["merge-base", "--is-ancestor", head, tag])[0] == 0
+        and _run_git(repo, ["merge-base", "--is-ancestor", tag, remote])[0] == 0
+    ):
+        installed = tag
+
+    behind = int(_git_output(repo, "rev-list", "--count", f"{installed}..{remote}"))
+    summary = _git_output(repo, "log", "-1", "--pretty=%s", remote) if behind else ""
+    return installed, remote, behind, summary
+
+
 class SkyfallUpdater:
     """Manages automatic background checks, manual checks, and internal updates."""
 
     def __init__(self) -> None:
-        self.repo_root = locate_repo_root()
+        self.repo_root = None if os.environ.get("APPIMAGE") else locate_repo_root()
+        desktop = os.environ.get("SKYFALL_UPDATE_BIN")
+        if self.repo_root and desktop and not os.environ.get("SKYFALL_REPO_DIR"):
+            target_dir = (self.repo_root / "apps" / "desktop" / "src-tauri" / "target").resolve()
+            if not Path(desktop).resolve().is_relative_to(target_dir):
+                # A packaged desktop can use a separately installed source Brain.
+                self.repo_root = None
         self.status = UpdateStatus(
             install_kind="source" if self.repo_root else "release",
+            current_version=__version__ if self.repo_root else os.environ.get("SKYFALL_DESKTOP_VERSION", __version__),
         )
+        self.status.latest_version = self.status.current_version
         self._lock = asyncio.Lock()
+
+    def _staging(self) -> Path:
+        assert self.repo_root
+        return self.repo_root / "apps" / "desktop" / "src-tauri" / "target" / "skyfall-update"
+
+    def _executable(self) -> str:
+        if running := (os.environ.get("APPIMAGE") or os.environ.get("SKYFALL_UPDATE_BIN")):
+            return running
+        if self.repo_root:
+            filename = "skyfall-desktop.exe" if os.name == "nt" else "skyfall-desktop"
+            return str(self._staging().parent / "release" / filename)
+        return ""
+
+    def _show_pending(self, plan: PendingUpdate) -> None:
+        self.status.latest_version = plan.version
+        self.status.commits_behind = 0
+        if plan.kind in {"source", "appimage"}:
+            self.status.state = "ready_to_restart"
+            self.status.summary = "Update ready to activate."
+            self.status.progress_text = "Restart Skyfall to finish the update."
+        else:
+            self.status.state = "ready_to_install"
+            self.status.summary = "Installer ready."
+            self.status.progress_text = "Open the verified installer to finish the update."
 
     async def check(self, *, on_progress: ProgressCallback | None = None) -> UpdateStatus:
         async with self._lock:
-            self.status.state = "checking"
-            self.status.error = ""
-            self.status.progress_text = "Checking GitHub for updates…"
-            if on_progress:
-                await on_progress(self.status.to_dict())
+            return await self._check_locked(on_progress)
 
-            # 1. Check git commits when installed from source
-            git_behind = 0
-            cur_sha = ""
-            remote_sha = ""
-            commit_summary = ""
-            if self.repo_root and shutil.which("git"):
-                rc_h, cur_sha, _ = await asyncio.to_thread(_run_git, self.repo_root, ["rev-parse", "--short", "HEAD"])
-                rc_f, _, _ = await asyncio.to_thread(
-                    _run_git, self.repo_root, ["fetch", "--quiet", "origin", "main"], 20.0
-                )
-                if rc_f == 0:
-                    rc_c, count_s, _ = await asyncio.to_thread(
-                        _run_git, self.repo_root, ["rev-list", "--count", "HEAD..origin/main"]
-                    )
-                    if rc_c == 0 and count_s.isdigit():
-                        git_behind = int(count_s)
-                    _, remote_sha, _ = await asyncio.to_thread(
-                        _run_git, self.repo_root, ["rev-parse", "--short", "origin/main"]
-                    )
-                    if git_behind > 0:
-                        _, commit_summary, _ = await asyncio.to_thread(
-                            _run_git, self.repo_root, ["log", "-1", "--pretty=%s", "origin/main"]
-                        )
-                elif rc_h != 0:
-                    cur_sha = ""
-
-            # 2. Check latest GitHub Release tag (works on every platform/install type)
-            release_tag = ""
-            release_url = f"https://github.com/{GITHUB_REPO}/releases"
-            release_name = ""
-            try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    resp = await client.get(
-                        RELEASES_API,
-                        headers={"Accept": "application/vnd.github+json", "User-Agent": f"Skyfall/{__version__}"},
-                    )
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        release_tag = str(data.get("tag_name") or "").lstrip("vV")
-                        release_url = str(data.get("html_url") or release_url)
-                        release_name = str(data.get("name") or "")
-            except Exception:
-                # Non-fatal when offline or no release published yet
-                pass
-
-            self.status.current_commit = cur_sha
-            self.status.latest_commit = remote_sha or cur_sha
-            self.status.commits_behind = git_behind
-            self.status.checked_at = time.time()
-            self.status.release_url = release_url
-            self.status.progress_text = ""
-
-            release_newer = bool(release_tag and _parse_semver(release_tag) > _parse_semver(__version__))
-            if release_newer:
-                self.status.state = "available"
-                self.status.latest_version = release_tag
-                self.status.summary = release_name or f"Version {release_tag} is available."
-            elif git_behind > 0:
-                self.status.state = "available"
-                self.status.latest_version = f"{__version__}+{remote_sha}"
-                plural = "commit" if git_behind == 1 else "commits"
-                self.status.summary = f"{git_behind} new {plural} available: {commit_summary[:80]}"
-            else:
-                self.status.state = "up_to_date"
-                self.status.latest_version = release_tag or __version__
-                self.status.summary = f"Skyfall {__version__} is up to date."
-
+    async def _check_locked(self, on_progress: ProgressCallback | None) -> UpdateStatus:
+        plan = read_pending(self._executable())
+        if plan and plan.kind != "source" and _parse_semver(plan.version) <= _parse_semver(self.status.current_version):
+            (update_dir() / "pending.json").unlink(missing_ok=True)
+            plan = None
+        if plan:
+            self._show_pending(plan)
+            error_path = update_dir() / "handoff-error.txt"
+            if error_path.is_file():
+                self.status.progress_text = error_path.read_text(encoding="utf-8").strip()
+        if self.status.state in {"ready_to_restart", "ready_to_install"}:
             if on_progress:
                 await on_progress(self.status.to_dict())
             return self.status
 
+        self.status.state = "checking"
+        self.status.error = ""
+        self.status.progress_text = "Checking GitHub for updates…"
+        if on_progress:
+            await on_progress(self.status.to_dict())
+
+        try:
+            if self.repo_root:
+                if not shutil.which("git", path=_command_env()["PATH"]):
+                    raise RuntimeError("Git is needed to check this source installation.")
+                installed, remote, behind, summary = await asyncio.to_thread(_source_revision, self.repo_root)
+                self.status.current_commit = installed[:7]
+                self.status.latest_commit = remote[:7]
+                self.status.commits_behind = behind
+                self.status.latest_version = __version__
+                needs_rebuild = (self._staging() / "needs-rebuild").is_file()
+                if behind or needs_rebuild:
+                    self.status.state = "available"
+                    self.status.latest_version = f"{__version__}+{remote[:7]}"
+                    if needs_rebuild:
+                        self.status.summary = "The previous build did not finish. Retry the update."
+                    else:
+                        self.status.summary = f"Update available: {summary[:100]}"
+                else:
+                    self.status.state = "up_to_date"
+                    self.status.summary = f"Skyfall {__version__} is up to date."
+            else:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    response = await client.get(
+                        RELEASES_API,
+                        headers={"Accept": "application/vnd.github+json", "User-Agent": f"Skyfall/{__version__}"},
+                    )
+                    response.raise_for_status()
+                    release = response.json()
+                tag = str(release.get("tag_name") or "").lstrip("vV")
+                if not tag:
+                    raise RuntimeError("GitHub did not return a release version.")
+                self.status.release_url = str(release.get("html_url") or self.status.release_url)
+                if _parse_semver(tag) > _parse_semver(self.status.current_version):
+                    self.status.state = "available"
+                    self.status.latest_version = tag
+                    self.status.summary = str(release.get("name") or f"Version {tag} is available.")
+                else:
+                    self.status.state = "up_to_date"
+                    self.status.latest_version = self.status.current_version
+                    self.status.summary = f"Skyfall {self.status.current_version} is up to date."
+            self.status.progress_text = ""
+        except Exception as exc:
+            self.status.state = "error"
+            self.status.error = str(exc)
+            self.status.progress_text = f"Could not check for updates: {exc}"
+        self.status.checked_at = time.time()
+        if on_progress:
+            await on_progress(self.status.to_dict())
+        return self.status
+
     async def apply(self, *, on_progress: ProgressCallback | None = None) -> UpdateStatus:
         async with self._lock:
+            await self._check_locked(on_progress)
+            if self.status.state != "available":
+                return self.status
             self.status.state = "updating"
             self.status.error = ""
 
@@ -188,18 +295,19 @@ class SkyfallUpdater:
                     await on_progress(self.status.to_dict())
 
             try:
-                if self.repo_root and shutil.which("git"):
-                    await self._apply_source_update(self.repo_root, step)
+                if self.repo_root:
+                    plan = await self._apply_source_update(self.repo_root, step)
                 else:
-                    await self._apply_release_update(step)
-
-                self.status.state = "ready_to_restart"
-                self.status.commits_behind = 0
-                self.status.progress_text = "Update installed. Click Restart Skyfall to switch to the new version."
-                self.status.summary = "Update installed and ready."
+                    plan = await self._apply_release_update(step)
+                write_pending(plan)
+                (update_dir() / "handoff-error.txt").unlink(missing_ok=True)
+                if self.repo_root:
+                    (self._staging() / "needs-rebuild").unlink(missing_ok=True)
+                self._show_pending(plan)
             except Exception as exc:
                 self.status.state = "error"
                 self.status.error = str(exc)
+                self.status.summary = "Update failed."
                 self.status.progress_text = f"Update failed: {exc}"
 
             if on_progress:
@@ -207,96 +315,122 @@ class SkyfallUpdater:
             return self.status
 
     async def _run_step_cmd(self, argv: list[str], cwd: Path, timeout: float = 300.0) -> None:
-        env = os.environ.copy()
-        home = str(Path.home())
-        if os.name != "nt":
-            env["PATH"] = f"{home}/.local/bin:{home}/.cargo/bin:{env.get('PATH', '')}"
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
-            env=env,
+            env=_command_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         try:
             async with asyncio.timeout(timeout):
-                _out, err = await proc.communicate()
+                output, error = await proc.communicate()
         except TimeoutError as exc:
-            proc.kill()
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
             raise RuntimeError(f"Command timed out: {' '.join(argv)}") from exc
         if proc.returncode != 0:
-            tail = (err or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
-            raise RuntimeError(f"{' '.join(argv[:2])} failed: {' | '.join(tail)}")
+            diagnostics = (error or output).decode("utf-8", "replace").strip()
+            if argv[:2] == ["git", "merge"] and "would be overwritten" in diagnostics:
+                raise RuntimeError("The update overlaps local Skyfall edits. Git stopped before replacing them.")
+            tail = " | ".join(diagnostics.splitlines()[-3:])
+            raise RuntimeError(f"{' '.join(argv[:2])} failed: {tail or f'exit code {proc.returncode}'}")
 
-    async def _apply_source_update(self, repo: Path, step: Callable[[str], Awaitable[None]]) -> None:
-        await step("Pulling latest changes from GitHub…")
-        await self._run_step_cmd(["git", "fetch", "origin", "main"], repo, timeout=45.0)
-        await self._run_step_cmd(["git", "pull", "--ff-only", "origin", "main"], repo, timeout=45.0)
-
-        brain_dir = repo / "brain"
-        if brain_dir.is_dir():
-            await step("Updating Skyfall Python Brain…")
-            if uv := shutil.which("uv"):
-                await self._run_step_cmd([uv, "pip", "install", "-e", "."], brain_dir, timeout=120.0)
-
+    async def _apply_source_update(self, repo: Path, step: Callable[[str], Awaitable[None]]) -> PendingUpdate:
+        search_path = _command_env()["PATH"]
+        npm = shutil.which("npm", path=search_path)
+        cargo = shutil.which("cargo", path=search_path)
+        if not npm or not cargo:
+            missing = ", ".join(name for name, command in (("npm", npm), ("cargo", cargo)) if not command)
+            raise RuntimeError(f"Skyfall needs {missing} to rebuild this source installation.")
+        uv = shutil.which("uv", path=search_path)
+        python_install = [uv, "pip", "install", "--python", sys.executable] if uv else [
+            sys.executable, "-m", "pip", "install",
+        ]
         desktop_dir = repo / "apps" / "desktop"
-        if desktop_dir.is_dir() and (npm := shutil.which("npm")):
-            await step("Building Skyfall Desktop UI…")
-            await self._run_step_cmd([npm, "install", "--no-audit", "--no-fund"], desktop_dir, timeout=180.0)
-            await self._run_step_cmd([npm, "run", "build"], desktop_dir, timeout=120.0)
-
         tauri_dir = desktop_dir / "src-tauri"
-        if tauri_dir.is_dir() and (cargo := shutil.which("cargo")):
-            await step("Compiling updated Skyfall Desktop binary…")
-            await self._run_step_cmd(
-                [cargo, "build", "--release", "--features", "custom-protocol"],
-                tauri_dir,
-                timeout=360.0,
-            )
-
-        _, new_sha, _ = await asyncio.to_thread(_run_git, repo, ["rev-parse", "--short", "HEAD"])
-        self.status.current_commit = new_sha
+        staging = self._staging()
+        staging.mkdir(parents=True, exist_ok=True)
+        marker = staging / "needs-rebuild"
+        pending_rebuild = marker.exists()
+        marker.touch()
+        try:
+            await step("Updating the source checkout…")
+            await self._run_step_cmd(["git", "merge", "--ff-only", "origin/main"], repo, timeout=45.0)
+        except Exception:
+            if not pending_rebuild:
+                marker.unlink(missing_ok=True)
+            raise
+        await step("Updating Skyfall Python Brain…")
+        await self._run_step_cmd([*python_install, "-e", "."], repo / "brain", timeout=180.0)
+        await step("Building Skyfall Desktop UI…")
+        await self._run_step_cmd([npm, "ci", "--no-audit", "--no-fund"], desktop_dir, timeout=180.0)
+        await self._run_step_cmd([npm, "run", "build"], desktop_dir, timeout=120.0)
+        await step("Compiling updated Skyfall Desktop binary…")
+        await self._run_step_cmd(
+            [cargo, "build", "--locked", "--release", "--features", "custom-protocol", "--target-dir", str(staging)],
+            tauri_dir,
+            timeout=360.0,
+        )
+        new_sha = await asyncio.to_thread(_git_output, repo, "rev-parse", "--short", "HEAD")
         self.status.latest_commit = new_sha
+        executable = self._executable()
+        candidate = staging / "release" / Path(executable).name
+        if not candidate.is_file() or not Path(executable).is_file():
+            raise RuntimeError("Could not find both the installed and rebuilt Skyfall executables.")
+        return PendingUpdate("source", str(candidate), executable, self.status.latest_version)
 
-    async def _apply_release_update(self, step: Callable[[str], Awaitable[None]]) -> None:
+    async def _apply_release_update(self, step: Callable[[str], Awaitable[None]]) -> PendingUpdate:
+        executable = self._executable()
+        if not executable or not Path(executable).is_file():
+            raise RuntimeError("Start Skyfall from its installed application before updating it.")
         await step("Fetching latest release metadata…")
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
             resp = await client.get(
                 RELEASES_API,
                 headers={"Accept": "application/vnd.github+json", "User-Agent": f"Skyfall/{__version__}"},
             )
-            if resp.status_code != 200:
-                raise RuntimeError("No packaged GitHub Release found yet.")
+            resp.raise_for_status()
             rel = resp.json()
             assets = rel.get("assets") or []
+            version = str(rel.get("tag_name") or "").lstrip("vV")
+            if _parse_semver(version) <= _parse_semver(self.status.current_version):
+                raise RuntimeError("GitHub no longer lists a newer release.")
+            kind, asset = _release_asset(assets, platform.system().lower(), platform.machine(), bool(os.environ.get("APPIMAGE")))
+            filename = str(asset["name"])
+            expected = str(asset.get("digest") or "").removeprefix("sha256:").lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", expected):
+                checksums = next((a for a in assets if a.get("name") == "SHA256SUMS"), None)
+                if checksums:
+                    response = await client.get(str(checksums["browser_download_url"]))
+                    response.raise_for_status()
+                    for line in response.text.splitlines():
+                        digest, _, name = line.partition(" ")
+                        if name.strip().removeprefix("*") == filename:
+                            expected = digest.lower()
+                            break
+            if not re.fullmatch(r"[0-9a-f]{64}", expected):
+                raise RuntimeError("The release has no SHA-256 checksum for this installer.")
 
-            sys_name = platform.system().lower()
-            want_ext = ".AppImage" if sys_name == "linux" else ".dmg" if sys_name == "darwin" else ".exe"
-            target = next((a for a in assets if str(a.get("name", "")).endswith(want_ext)), None)
-            if not target:
-                raise RuntimeError(f"No {want_ext} release asset found for {sys_name}.")
-
-            dl_dir = Path.home() / ".cache" / "skyfall" / "updates"
-            dl_dir.mkdir(parents=True, exist_ok=True)
-            dest = dl_dir / str(target["name"])
-
-            await step(f"Downloading {target['name']}…")
-            r_bin = await client.get(str(target["browser_download_url"]))
-            r_bin.raise_for_status()
-            data = r_bin.content
-
-            # Verify SHA256SUMS if published alongside release
-            sums_asset = next((a for a in assets if str(a.get("name", "")) == "SHA256SUMS"), None)
-            if sums_asset:
-                await step("Verifying SHA-256 checksum…")
-                r_sum = await client.get(str(sums_asset["browser_download_url"]))
-                r_sum.raise_for_status()
-                digest = hashlib.sha256(data).hexdigest().lower()
-                if digest not in r_sum.text.lower():
-                    raise RuntimeError("SHA-256 checksum mismatch; aborting update.")
-
-            dest.write_bytes(data)
-            if sys_name == "linux" and os.environ.get("APPIMAGE"):
-                dest.chmod(0o755)
-                os.replace(dest, os.environ["APPIMAGE"])
-            self.status.latest_version = str(rel.get("tag_name") or __version__).lstrip("vV")
+            directory = update_dir()
+            directory.mkdir(parents=True, exist_ok=True)
+            dest = directory / filename
+            await step(f"Downloading {filename}…")
+            digest = hashlib.sha256()
+            temp = None
+            try:
+                async with client.stream("GET", str(asset["browser_download_url"])) as download:
+                    download.raise_for_status()
+                    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as handle:
+                        temp = Path(handle.name)
+                        async for chunk in download.aiter_bytes():
+                            handle.write(chunk)
+                            digest.update(chunk)
+                if digest.hexdigest() != expected:
+                    raise RuntimeError("The installer checksum did not match the release.")
+                os.replace(temp, dest)
+            finally:
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
+            return PendingUpdate(kind, str(dest), executable, version)

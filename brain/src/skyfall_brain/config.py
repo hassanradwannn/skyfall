@@ -74,6 +74,7 @@ class Config:
     platform: str = field(default_factory=detect_platform)
     agy_bin: str = ""
     codex_bin: str = ""
+    acp_command: list[str] = field(default_factory=list)
     cua_driver_bin: str = ""
     cua_socket: str = ""
     effort: str = "low"
@@ -104,6 +105,7 @@ class Config:
                 "port",
                 "agy_bin",
                 "codex_bin",
+                "acp_command",
                 "cua_driver_bin",
                 "cua_socket",
                 "effort",

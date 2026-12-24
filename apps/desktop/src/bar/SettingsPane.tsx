@@ -88,6 +88,10 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   }, [tab, activeFamily.vendor]);
 
   const [customModel, setCustomModel] = useState("");
+  const savedAcpCommand = JSON.stringify(settings.acp_command || []);
+  const [acpCommand, setAcpCommand] = useState(savedAcpCommand);
+  const [acpError, setAcpError] = useState("");
+  useEffect(() => setAcpCommand(savedAcpCommand), [savedAcpCommand]);
   const [keyValue, setKeyValue] = useState("");
   const [savedToast, setSavedToast] = useState("");
   const [recordingKey, setRecordingKey] = useState<keyof ShortcutMap | null>(null);
@@ -213,6 +217,36 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               </div>
 
               <div className="sf-divider" />
+
+              {activeFamily.vendor === "acp" && (
+                <div className="sf-field">
+                  <label htmlFor="acp-command">Local agent command</label>
+                  <textarea
+                    id="acp-command"
+                    className="sf-input"
+                    rows={2}
+                    placeholder={'["my-agent", "acp"]'}
+                    value={acpCommand}
+                    onChange={(event) => { setAcpCommand(event.target.value); setAcpError(""); }}
+                  />
+                  <div className="sf-hint">Enter a JSON array with the executable first, followed by its arguments.</div>
+                  {acpError && <div className="sf-hint" role="alert">{acpError}</div>}
+                  <button type="button" className="sf-btn-secondary" onClick={async () => {
+                    let args: unknown;
+                    try { args = JSON.parse(acpCommand); } catch { args = null; }
+                    if (!Array.isArray(args) || typeof args[0] !== "string" || !args[0].trim() ||
+                        !args.every((arg) => typeof arg === "string" && !arg.includes("\0"))) {
+                      setAcpError('Enter a command like ["my-agent", "acp"].');
+                      return;
+                    }
+                    await onSavePatch({ acp_command: args });
+                    setAcpError("");
+                    flash("ACP command saved");
+                  }}>
+                    Save command
+                  </button>
+                </div>
+              )}
 
               {/* Model & Reasoning Effort Controls for the selected provider */}
               <div className="sf-field">
@@ -543,6 +577,13 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                   <div style={{ marginTop: 10 }}>
                     <button type="button" className="sf-btn-primary" onClick={onRestartApp}>
                       Restart Skyfall
+                    </button>
+                  </div>
+                )}
+                {updater?.state === "ready_to_install" && (
+                  <div style={{ marginTop: 10 }}>
+                    <button type="button" className="sf-btn-primary" onClick={onRestartApp}>
+                      Open installer
                     </button>
                   </div>
                 )}

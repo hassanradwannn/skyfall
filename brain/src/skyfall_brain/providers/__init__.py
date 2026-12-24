@@ -6,6 +6,8 @@ from typing import Any
 
 from . import anthropic, antigravity, antigravity_sdk, chatgpt, fake, gemini, openai_compatible
 from .base import Provider, ProviderError
+from .custom_acp import CustomACPProvider
+from .realtime import GeminiLiveProvider, OpenAIRealtimeProvider
 
 OPENAI_COMPAT_VENDORS = {
     "openai",
@@ -22,6 +24,7 @@ SUPPORTED_VENDORS = (
     "antigravity",
     "antigravity-sdk",
     "chatgpt",
+    "acp",
     "gemini",
     "gemini-live",
     "openai",
@@ -54,8 +57,14 @@ def create_provider(spec: str, config: Any) -> Provider:
         return antigravity_sdk.create(model, config)
     if vendor == "chatgpt":
         return chatgpt.create(model, config)
+    if vendor == "acp":
+        return CustomACPProvider(model, config.acp_command)
     if vendor == "gemini":
         return gemini.create(model, config)
+    if vendor == "gemini-live":
+        return GeminiLiveProvider(model, config.api_key("gemini-live") or config.api_key("gemini"))
+    if vendor == "openai-realtime":
+        return OpenAIRealtimeProvider(model, config.api_key("openai-realtime") or config.api_key("openai"))
     if vendor == "anthropic":
         return anthropic.create(model, config)
     if vendor in OPENAI_COMPAT_VENDORS:

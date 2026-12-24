@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import struct
+import sys
 import time
 import uuid
 from typing import Any
@@ -27,6 +29,7 @@ from .esc_watcher import DoubleEscapeWatcher
 from .loop import SkyfallLoop
 from .providers.antigravity import find_agy
 from .providers.catalog import list_models_for_vendor
+from .providers import create_provider
 from .settings_store import load_ui_settings, redact_settings_for_ui, save_ui_settings
 from .types import CursorState, ExecutionMode, Frame
 from .updater import SkyfallUpdater
@@ -34,11 +37,13 @@ from .updater import SkyfallUpdater
 MEDIA_HEADER = struct.Struct("<2sBBHHIB")
 
 
-async def handle_session(ws: Any, config: Config) -> None:
+async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> None:
     session_id = uuid.uuid4().hex[:10]
 
     # Load persisted UI settings & apply saved values to runtime config
     ui_settings = load_ui_settings(config)
+    if isinstance(ui_settings.get("acp_command"), list):
+        config.acp_command = ui_settings["acp_command"]
     for vendor, key_val in (ui_settings.get("api_keys") or {}).items():
         if isinstance(key_val, str) and key_val.strip():
             config.extra_keys[vendor] = key_val.strip()
@@ -97,30 +102,26 @@ async def handle_session(ws: Any, config: Config) -> None:
             pass
 
     loop = SkyfallLoop(config=config, emit=emit, driver=driver, frames=frames)
-    updater = SkyfallUpdater()
 
     async def _on_global_double_esc() -> None:
         mic.request_stop()
         pcm_buffer.clear()
         await emit("voice.listening", {"active": False, "status": ""})
         await loop.cancel(reason="global_double_escape")
+        await emit("ui.hide_bar", {"reason": "global_double_escape"})
 
     esc_watcher = DoubleEscapeWatcher(_on_global_double_esc)
     esc_watcher.start()
 
-    # Pre-warm persistent Antigravity ACP session in the background so even Turn 1 is fast!
-    if config.provider.startswith("antigravity:"):
-        async def _prewarm_agy() -> None:
-            from .providers import create_provider
+    async def prewarm_provider(spec: str) -> None:
+        try:
+            provider = create_provider(spec, config)
+            if prewarm := getattr(provider, "prewarm", None):
+                await prewarm()
+        except Exception:
+            pass
 
-            try:
-                prov = create_provider(config.provider, config)
-                if hasattr(prov, "prewarm"):
-                    await prov.prewarm()
-            except Exception:
-                pass
-
-        asyncio.create_task(_prewarm_agy())
+    asyncio.create_task(prewarm_provider(config.provider))
 
     async def emit_updater(payload: dict[str, Any]) -> None:
         await emit("updater.state", payload)
@@ -303,11 +304,14 @@ async def handle_session(ws: Any, config: Config) -> None:
                 if spec := str(data.get("provider") or "").strip():
                     loop.set_provider(spec)
                     save_ui_settings({"provider": spec}, config)
+                    asyncio.create_task(prewarm_provider(spec))
                     await emit("task.status", {"provider": spec})
             elif mtype == "settings.update":
                 updated = save_ui_settings(data, config)
                 if isinstance(updated.get("provider"), str):
                     loop.set_provider(updated["provider"])
+                    if {"provider", "effort", "acp_command"} & data.keys():
+                        asyncio.create_task(prewarm_provider(updated["provider"]))
                 if isinstance(updated.get("mode"), str):
                     try:
                         loop.set_mode(ExecutionMode(updated["mode"]))
@@ -364,13 +368,17 @@ async def handle_session(ws: Any, config: Config) -> None:
 
 
 async def serve(config: Config) -> None:
+    if sys.platform.startswith("linux"):
+        # Provider subprocesses can also launch CUA through their MCP setup.
+        os.environ["CUA_DRIVER_RS_A11Y_ADVERTISE_MODE"] = "is_enabled_only"
+    updater = SkyfallUpdater()
     print(
         f"skyfall-brain listening on ws://{config.host}:{config.port}/v1/session "
         f"provider={config.provider} mode={config.mode.value}",
         flush=True,
     )
     async with websockets.serve(
-        lambda ws: handle_session(ws, config),
+        lambda ws: handle_session(ws, config, updater),
         config.host,
         config.port,
         max_size=16 * 1024 * 1024,

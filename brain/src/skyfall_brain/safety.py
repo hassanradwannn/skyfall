@@ -28,6 +28,19 @@ _DENIED_HOTKEYS = {
     "cmd+q",
 }
 
+_MODIFIER_ALIASES = {
+    "control": "ctrl", "option": "alt", "command": "cmd",
+    "win": "super", "windows": "super", "meta": "super", "return": "enter",
+}
+_SCREEN_READER_HOTKEYS = {
+    frozenset(("super", "alt", "s")),       # GNOME Orca
+    frozenset(("ctrl", "alt", "s")),        # Older GNOME configurations
+    frozenset(("ctrl", "super", "enter")),  # Windows Narrator
+    frozenset(("cmd", "f5")),               # macOS VoiceOver
+    frozenset(("cmd", "fn", "f5")),
+}
+_SCREEN_READER_NAMES = {"orca", "narrator", "voiceover", "screen reader", "screenreader"}
+
 
 @dataclass(slots=True)
 class SafetyVerdict:
@@ -47,6 +60,19 @@ def assess(
     if mode == ExecutionMode.GUIDE and cmd.is_acting:
         return SafetyVerdict("deny", reason="Guide mode never clicks or types.")
 
+    if cmd.op == "open":
+        target = str(cmd.args.get("target") or "").casefold().strip()
+        app = target.replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe").removesuffix(".app")
+        if app in _SCREEN_READER_NAMES:
+            return SafetyVerdict("deny", reason="Skyfall leaves the screen reader setting alone.")
+    if element and cmd.op in ("press_el", "click", "double"):
+        label = element.label.casefold().strip()
+        if label in _SCREEN_READER_NAMES or (
+            element.role.casefold() in {"toggle", "switch", "checkbox", "check box"}
+            and re.search(r"\b(screen reader|narrator|voiceover|orca)\b", label)
+        ):
+            return SafetyVerdict("deny", reason="Skyfall leaves the screen reader setting alone.")
+
     # Never type into or read password fields without explicit confirmation
     if element and element.is_password:
         return SafetyVerdict(
@@ -59,6 +85,9 @@ def assess(
     # Check hotkeys
     if cmd.op == "press":
         combo = cmd.args.get("keys", "").lower().replace(" ", "")
+        keys = frozenset(_MODIFIER_ALIASES.get(key, key) for key in combo.split("+"))
+        if keys in _SCREEN_READER_HOTKEYS:
+            return SafetyVerdict("deny", reason="Skyfall leaves the screen reader setting alone.")
         if combo in ("alt+f4", "cmd+q"):
             return SafetyVerdict(
                 "confirm",

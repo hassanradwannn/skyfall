@@ -67,10 +67,10 @@ export const BarApp: React.FC = () => {
     listeningRef.current = listening;
   }, [listening]);
 
-  // Dock Floating Command Bar cleanly at top-center; center Onboarding & Settings Studio!
+  // Dock sleek compact Floating Command Bar at top-center; center Onboarding & Settings Studio!
   useEffect(() => {
     if (view === "bar") {
-      invoke("resize_main_window", { width: 620, height: 54, dockTop: true }).catch(() => {});
+      invoke("resize_main_window", { width: 420, height: 42, dockTop: true }).catch(() => {});
     } else if (view === "onboarding") {
       invoke("resize_main_window", { width: 640, height: 560, dockTop: false }).catch(() => {});
     } else {
@@ -78,7 +78,7 @@ export const BarApp: React.FC = () => {
     }
   }, [view]);
 
-  // Double-tap Escape returns Skyfall straight to Idle and cancels anything running
+  // Double-tap Escape cancels anything running, returns to Idle, and hides the bar (like Skydive)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
@@ -86,6 +86,7 @@ export const BarApp: React.FC = () => {
       if (now - lastEscRef.current <= 700) {
         lastEscRef.current = 0;
         stopAll("double_escape");
+        invoke("hide_main_window").catch(() => {});
       } else {
         lastEscRef.current = now;
       }
@@ -194,6 +195,10 @@ export const BarApp: React.FC = () => {
       }, 40);
     });
 
+    const unlistenShowBar = listen("skyfall://show-bar", () => {
+      setView("bar");
+    });
+
     const unlistenSettings = listen("skyfall://open-settings", () => {
       setSettingsTab("providers");
       setView("settings");
@@ -220,6 +225,7 @@ export const BarApp: React.FC = () => {
       unlistenBrain.then((f) => f());
       unlistenConn.then((f) => f());
       unlistenFocus.then((f) => f());
+      unlistenShowBar.then((f) => f());
       unlistenSettings.then((f) => f());
       unlistenOnboard.then((f) => f());
       unlistenUpdates.then((f) => f());
@@ -369,7 +375,9 @@ export const BarApp: React.FC = () => {
           await invoke("send_brain_event", { eventType: "updater.apply", data: {} }).catch(() => {});
         }}
         onRestartApp={async () => {
-          await invoke("restart_skyfall").catch(() => {});
+          await invoke("restart_skyfall").catch((error: unknown) => {
+            setUpdater((current) => current && { ...current, progress_text: String(error) });
+          });
         }}
         onOpenOnboarding={() => setView("onboarding")}
         onTestDemo={runDemoPrompt}
@@ -403,7 +411,7 @@ export const BarApp: React.FC = () => {
       {isWorking && <div className="sf-bar-progress" aria-hidden="true" />}
 
       <div className="sf-bar-drag" data-tauri-drag-region title="Drag to move Skyfall">
-        <SkyfallLogo size={20} />
+        <SkyfallLogo size={17} />
       </div>
 
       {listening && (
@@ -433,7 +441,7 @@ export const BarApp: React.FC = () => {
             heardText
               ? `“${heardText}”`
               : listening
-                ? voiceStatus || "Listening… or type here"
+                ? voiceStatus || "Listening…"
                 : "Ask Skyfall…"
           }
           autoFocus
@@ -442,7 +450,7 @@ export const BarApp: React.FC = () => {
 
       {isWorking ? (
         <span className="sf-bar-pill sf-bar-pill-working" data-tauri-drag-region>
-          <Loader2 size={12} className="sf-spin" />
+          <Loader2 size={11} className="sf-spin" />
           <span>{activityLabel || (cursorState === "thinking" ? "Thinking" : "Working")}</span>
         </span>
       ) : listening ? (
@@ -450,7 +458,7 @@ export const BarApp: React.FC = () => {
           <span className="sf-pulse-dot" />
           <span>Listening</span>
         </span>
-      ) : updater?.state === "available" || updater?.state === "ready_to_restart" ? (
+      ) : updater?.state === "available" || updater?.state === "ready_to_restart" || updater?.state === "ready_to_install" ? (
         <button
           type="button"
           className="sf-bar-pill sf-bar-pill-update"
@@ -459,7 +467,7 @@ export const BarApp: React.FC = () => {
             setView("settings");
           }}
         >
-          {updater.state === "ready_to_restart" ? "Restart" : "Update"}
+          {updater.state === "ready_to_restart" ? "Restart" : updater.state === "ready_to_install" ? "Install" : "Update"}
         </button>
       ) : providerIssue ? (
         <button
@@ -469,22 +477,21 @@ export const BarApp: React.FC = () => {
             setSettingsTab("providers");
             setView("settings");
           }}
-          title="Click to configure provider"
+          title={`${providerLabel}: ${providerIssue} — click to configure`}
         >
           <span className="sf-warn-dot" />
-          <span>
-            {providerLabel} · {providerIssue}
-          </span>
+          <span>{providerIssue}</span>
         </button>
       ) : (
-        <span className="sf-bar-pill" data-tauri-drag-region>
+        <span
+          className="sf-bar-pill sf-bar-pill-compact"
+          data-tauri-drag-region
+          title={`${settings.mode} · ${providerLabel}${lastClock ? ` · ${Math.round(lastClock.total_ms)}ms` : ""}`}
+        >
           <span className={`sf-conn-dot ${connected ? "online" : ""}`} />
-          {settings.mode} · {providerLabel}
-          {lastClock ? ` · ${Math.round(lastClock.total_ms)}ms` : ""}
+          <span>{settings.mode === "background" ? "Bg" : settings.mode}</span>
         </span>
       )}
-
-      <span className="sf-bar-sep" />
 
       <button
         type="button"
@@ -493,31 +500,35 @@ export const BarApp: React.FC = () => {
         title={`Speak to Skyfall (${settings.shortcuts.toggle_listen})`}
         aria-label="Toggle microphone"
       >
-        <Mic size={16} />
+        <Mic size={14} />
       </button>
 
-      <button
-        type="button"
-        className={`sf-bar-icon ${isWorking || listening ? "stop-active" : ""}`}
-        onClick={() => stopAll("bar_stop")}
-        title="Cancel & return to idle (Esc × 2)"
-        aria-label="Stop"
-      >
-        <Square size={13} />
-      </button>
+      {(isWorking || listening) && (
+        <button
+          type="button"
+          className="sf-bar-icon stop-active"
+          onClick={() => stopAll("bar_stop")}
+          title="Cancel & hide (Esc × 2)"
+          aria-label="Stop"
+        >
+          <Square size={11} />
+        </button>
+      )}
 
-      <button
-        type="button"
-        className="sf-bar-icon"
-        onClick={() => {
-          setSettingsTab("providers");
-          setView("settings");
-        }}
-        title="Settings"
-        aria-label="Settings"
-      >
-        <Settings size={16} />
-      </button>
+      <div className="sf-bar-hover-actions">
+        <button
+          type="button"
+          className="sf-bar-icon"
+          onClick={() => {
+            setSettingsTab("providers");
+            setView("settings");
+          }}
+          title="Settings"
+          aria-label="Settings"
+        >
+          <Settings size={14} />
+        </button>
+      </div>
     </div>
   );
 };

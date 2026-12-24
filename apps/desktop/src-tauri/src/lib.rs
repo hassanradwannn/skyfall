@@ -1,4 +1,5 @@
 mod brain_sidecar;
+mod update_install;
 mod overlay_platform;
 
 use futures_util::{SinkExt, StreamExt};
@@ -160,13 +161,26 @@ fn resize_main_window(app: AppHandle, width: f64, height: f64, dock_top: Option<
 }
 
 #[tauri::command]
+fn hide_main_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
 fn update_shortcuts(app: AppHandle, shortcuts: ShortcutConfig) -> Result<(), String> {
     register_shortcuts_from_config(&app, &shortcuts)
 }
 
 #[tauri::command]
-fn restart_skyfall(app: AppHandle) {
-    app.restart();
+fn restart_skyfall(app: AppHandle) -> Result<(), String> {
+    if update_install::start()? {
+        if let Ok(mut sidecar) = app.state::<BrainState>()._sidecar.lock() {
+            sidecar.take();
+        }
+        app.exit(0);
+    }
+    Ok(())
 }
 
 fn apply_shortcut<F>(app: &AppHandle, spec: &str, handler: F) -> Result<(), String>
@@ -220,17 +234,26 @@ fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Resu
     })?;
 
     apply_shortcut(app, &cfg.toggle_guide, |h| {
+        if let Some(win) = h.get_webview_window("main") {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+        let _ = h.emit("skyfall://focus-bar", ());
         let _ = dispatch_brain_json(h, "mode.set", json!({ "mode": "guide" }));
     })?;
 
     apply_shortcut(app, &cfg.toggle_mode, |h| {
+        if let Some(win) = h.get_webview_window("main") {
+            let _ = win.show();
+        }
+        let _ = h.emit("skyfall://show-bar", ());
         let next = {
             let state = h.state::<BrainState>();
             let cur = state
                 .current_mode
                 .lock()
                 .map(|g| g.clone())
-                .unwrap_or_else(|_| "background".into());
+                .unwrap_or_else(|_| "drive".into());
             let target = if cur == "drive" { "background" } else { "drive" };
             if let Ok(mut g) = state.current_mode.lock() {
                 *g = target.to_string();
@@ -445,6 +468,11 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                                                 let _ = app.emit("skyfall://mic-level", lvl);
                                             }
                                         }
+                                        "ui.hide_bar" => {
+                                            if let Some(win) = app.get_webview_window("main") {
+                                                let _ = win.hide();
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -490,7 +518,7 @@ pub fn run() {
                 overlay_platform::configure_overlay_window(&overlay);
             }
 
-            let sidecar = brain_sidecar::BrainSidecar::ensure_running(port);
+            let sidecar = brain_sidecar::BrainSidecar::ensure_running(port, &app.package_info().version.to_string());
             if let Ok(mut guard) = app.state::<BrainState>()._sidecar.lock() {
                 *guard = Some(sidecar);
             }
@@ -514,6 +542,7 @@ pub fn run() {
             set_overlay_visible,
             cursor_overlay_offset,
             resize_main_window,
+            hide_main_window,
             update_shortcuts,
             restart_skyfall
         ])

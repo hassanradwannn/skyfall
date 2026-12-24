@@ -53,7 +53,7 @@ class GeminiLiveSession:
         setup: dict[str, Any] = {
             "setup": {
                 "model": f"models/{self.model}",
-                "generationConfig": {"responseModalities": ["AUDIO", "TEXT"]},
+                "generationConfig": {"responseModalities": ["AUDIO"]},
                 "systemInstruction": {"parts": [{"text": system}]},
                 "inputAudioTranscription": {},
                 "outputAudioTranscription": {},
@@ -69,7 +69,9 @@ class GeminiLiveSession:
                 }
             ]
         await self._ws.send(json.dumps(setup))
-        await self._ws.recv()  # setupComplete
+        reply = json.loads(await self._ws.recv())
+        if "setupComplete" not in reply:
+            raise ProviderError(f"Gemini Live could not start: {reply.get('error', 'no setup confirmation')}")
 
     async def send_audio(self, pcm16: bytes) -> None:
         if not self._ws:
@@ -93,7 +95,7 @@ class GeminiLiveSession:
         await self._ws.send(
             json.dumps({
                 "realtimeInput": {
-                    "mediaChunks": [{"mimeType": "image/jpeg", "data": frame.b64()}]
+                    "video": {"mimeType": "image/jpeg", "data": frame.b64()}
                 }
             })
         )
@@ -103,10 +105,7 @@ class GeminiLiveSession:
             return
         await self._ws.send(
             json.dumps({
-                "clientContent": {
-                    "turns": [{"role": "user", "parts": [{"text": text}]}],
-                    "turnComplete": True,
-                }
+                "realtimeInput": {"text": text}
             })
         )
 
@@ -125,6 +124,9 @@ class GeminiLiveSession:
         assert self._ws is not None
         async for raw in self._ws:
             msg = json.loads(raw)
+            if "error" in msg:
+                error = msg["error"]
+                raise ProviderError(f"Gemini Live: {error.get('message', error)}")
             if tc := msg.get("toolCall"):
                 for fc in tc.get("functionCalls") or []:
                     yield LiveEvent(

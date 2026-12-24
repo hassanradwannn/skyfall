@@ -30,11 +30,11 @@ export function createFlight(
   const dist = Math.hypot(dx, dy);
 
   // Fitts's-Law-like duration scaling
-  const base = pace === "deliberate" ? 360 : pace === "fastest" ? 110 : 210;
-  const maxD = pace === "deliberate" ? 720 : pace === "fastest" ? 220 : 440;
+  const base = pace === "deliberate" ? 1050 : pace === "fastest" ? 480 : 690;
+  const maxD = pace === "deliberate" ? 1850 : pace === "fastest" ? 850 : 1350;
   const durationMs = dist < 0.5
     ? 0
-    : Math.min(maxD, base + Math.sqrt(dist) * (pace === "fastest" ? 4.5 : 10));
+    : Math.min(maxD, base + dist * (pace === "fastest" ? 0.28 : pace === "balanced" ? 0.45 : 0.52));
 
   // Subtle signature arc perpendicular to travel vector
   const nx = dist > 1 ? -dy / dist : 0;
@@ -51,16 +51,12 @@ export function createFlight(
   };
 }
 
-function easeOutCubic(t: number): number {
-  return 1 - Math.pow(1 - t, 3);
-}
-
 export function sampleFlight(
   flight: FlightPath,
   now: number,
 ): { point: Point; angleDeg: number; done: boolean } {
   const rawT = flight.durationMs <= 0 ? 1 : Math.min(1, Math.max(0, (now - flight.startTime) / flight.durationMs));
-  const t = easeOutCubic(rawT);
+  const t = rawT * rawT * (3 - 2 * rawT);
   const u = 1 - t;
 
   const x =

@@ -17,6 +17,12 @@ Cross-platform (**Windows, Linux, and macOS**) open-source desktop AI agent insp
   - **Tier 2:** Always-warm `ChangeGate` continuous screen ring buffer + streaming line-by-line DSL execution + parallel safety/decision gate.
   - **Tier 3:** Full-duplex Gemini Live / OpenAI Realtime + speculative local ONNX STT (`parakeet:v3` / `whisper`) & local `Kokoro-82M` / `Cartesia Sonic` TTS.
 
+## Custom ACP and text-only models
+
+In **Settings → Providers → Custom ACP**, enter the launch command as a JSON array, such as `["my-agent", "acp"]`. Use the agent's default model or enter its model ID. For source and CLI setups, the equivalent is `provider = "acp:default"` and `acp_command = ["my-agent", "acp"]` in Skyfall's `config.toml`. Sign in to the agent using its own CLI first when required.
+
+Vision-capable models receive a desktop image. Models that cannot accept images receive local screen text and accessibility observations. Source installs can add local screen text recognition with `uv pip install -e '.[screen-ocr]'` from the `brain` directory.
+
 ## Keyboard Shortcuts
 
 | Shortcut (Win/Linux · macOS) | Action |

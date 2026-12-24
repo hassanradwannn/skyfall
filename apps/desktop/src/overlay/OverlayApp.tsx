@@ -21,6 +21,7 @@ export const OverlayApp: React.FC = () => {
   });
   const [angleDeg, setAngleDeg] = useState(0);
   const [clicking, setClicking] = useState(false);
+  const [parked, setParked] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
 
   // Floating jet-black Montserrat speech bubble (handles replies AND hands-free voice asks!)
@@ -39,6 +40,15 @@ export const OverlayApp: React.FC = () => {
   const posRef = useRef<Point>(pos);
   const flightRef = useRef<{ path: FlightPath; moveId: string | null } | null>(null);
   const bubbleFadeTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (cursorState !== "done" && cursorState !== "error") return;
+    const timer = window.setTimeout(() => {
+      setCursorState("idle");
+      setStatusLabel("");
+    }, cursorState === "done" ? 3200 : 6500);
+    return () => window.clearTimeout(timer);
+  }, [cursorState]);
 
   // WebKitGTK's animation-frame timestamp can use a different time origin.
   useEffect(() => {
@@ -101,6 +111,7 @@ export const OverlayApp: React.FC = () => {
   useEffect(() => {
     const hasVisual = Boolean(
       cursorState !== "idle" ||
+        parked ||
         bubbleTargetText ||
         transcriptText ||
         inks.length > 0 ||
@@ -108,7 +119,7 @@ export const OverlayApp: React.FC = () => {
     );
     invoke("set_overlay_visible", { visible: hasVisual }).catch(() => {});
     invoke("set_overlay_interactive", { interactive: false }).catch(() => {});
-  }, [cursorState, bubbleTargetText, transcriptText, inks.length, somPoints.length]);
+  }, [cursorState, parked, bubbleTargetText, transcriptText, inks.length, somPoints.length]);
 
   useEffect(() => {
     let disposed = false;
@@ -144,20 +155,10 @@ export const OverlayApp: React.FC = () => {
             flightRef.current = null;
             setArrived(null);
             setAngleDeg(0);
+            setParked(false);
           }
           setCursorState(st);
           setStatusLabel(String(d.label || ""));
-          if (st === "done") {
-            window.setTimeout(() => {
-              setCursorState((cur) => (cur === "done" ? "idle" : cur));
-              setStatusLabel("");
-            }, 3200);
-          } else if (st === "error") {
-            window.setTimeout(() => {
-              setCursorState((cur) => (cur === "error" ? "idle" : cur));
-              setStatusLabel("");
-            }, 6500);
-          }
           break;
         }
         case "cursor.move": {
@@ -166,10 +167,17 @@ export const OverlayApp: React.FC = () => {
           const pace = (d.pace as CursorPace) || "balanced";
           refreshOffset();
           setArrived(null);
-          flightRef.current = {
-            path: createFlight(posRef.current, { x, y }, pace, performance.now()),
-            moveId: typeof d.move_id === "string" ? d.move_id : null,
-          };
+          setParked(false);
+          const moveId = typeof d.move_id === "string" ? d.move_id : null;
+          const current = flightRef.current;
+          if (current?.path.to.x === x && current.path.to.y === y) {
+            current.moveId = moveId ?? current.moveId;
+          } else {
+            flightRef.current = {
+              path: createFlight(posRef.current, { x, y }, pace, performance.now()),
+              moveId,
+            };
+          }
           break;
         }
         case "cursor.click_fx": {
@@ -180,6 +188,7 @@ export const OverlayApp: React.FC = () => {
           setPos(posRef.current);
           setAngleDeg(0);
           setClicking(true);
+          setParked(true);
           window.setTimeout(() => setClicking(false), 180);
           const rid = Date.now() + Math.random();
           setRipples((prev) => [...prev, { id: rid, x, y }]);

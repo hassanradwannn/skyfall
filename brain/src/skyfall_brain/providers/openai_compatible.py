@@ -88,6 +88,9 @@ class OpenAICompatibleProvider:
                         chunk = json.loads(raw)
                     except ValueError:
                         continue
+                    if error := chunk.get("error"):
+                        message = error.get("message") if isinstance(error, dict) else error
+                        raise ProviderError(str(message or error)[:400])
                     for ch in chunk.get("choices") or []:
                         delta = (ch.get("delta") or {}).get("content")
                         if delta:

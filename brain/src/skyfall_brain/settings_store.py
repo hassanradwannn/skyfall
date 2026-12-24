@@ -17,6 +17,7 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "onboarded": False,
         "provider": cfg.provider,
+        "acp_command": cfg.acp_command,
         "effort": cfg.effort,
         "mode": cfg.mode.value,
         "cursor_pace": cfg.cursor_pace,
@@ -72,12 +73,17 @@ def save_ui_settings(patch: dict[str, Any], cfg: Config) -> dict[str, Any]:
             sc = dict(current.get("shortcuts") or {})
             sc.update({str(sk): str(sv) for sk, sv in v.items()})
             current["shortcuts"] = sc
+        elif k == "acp_command":
+            if isinstance(v, list) and all(isinstance(arg, str) and "\0" not in arg for arg in v):
+                current[k] = v
         else:
             current[k] = v
 
     # Apply live to runtime Config
     if isinstance(current.get("provider"), str):
         cfg.provider = current["provider"]
+    if isinstance(current.get("acp_command"), list):
+        cfg.acp_command = current["acp_command"]
     if isinstance(current.get("effort"), str) and current["effort"] in ("low", "medium", "high", "max"):
         cfg.effort = current["effort"]
     if isinstance(current.get("cursor_pace"), str):

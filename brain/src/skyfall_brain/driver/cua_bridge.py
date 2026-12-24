@@ -14,6 +14,8 @@ Key invariant:
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import os
 import shutil
@@ -22,8 +24,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
+from ..capture_gate import encode_jpeg
 from ..commands import Command
-from ..types import ActionResult, ElementInfo
+from ..types import ActionResult, ElementInfo, Frame
 
 _SHELL_APP_NAMES = {
     "gjs",
@@ -104,6 +109,9 @@ class CuaDriverBridge:
         if self.socket_path:
             argv.extend(["--socket", self.socket_path])
         env = os.environ.copy()
+        if sys.platform.startswith("linux"):
+            # Keep AT-SPI available without voting to enable a screen reader.
+            env["CUA_DRIVER_RS_A11Y_ADVERTISE_MODE"] = "is_enabled_only"
         if self.socket_path:
             env["CUA_DRIVER_EMBEDDED"] = "1"
         try:
@@ -209,6 +217,20 @@ class CuaDriverBridge:
         if not self.connected:
             return {"isError": True, "structuredContent": {"code": "driver_disconnected"}}
         return await self._rpc("tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
+
+    async def capture_desktop(self) -> Frame | None:
+        if not self.connected:
+            return None
+        try:
+            result = await self.call_tool("get_desktop_state", {"session": self.session_label}, timeout=3.0)
+            for item in result.get("content", []):
+                if item.get("type") == "image" and item.get("data"):
+                    with Image.open(io.BytesIO(base64.b64decode(item["data"]))) as image:
+                        jpeg, width, height = await asyncio.to_thread(encode_jpeg, image, 1920)
+                    return Frame(jpeg, width, height)
+        except (TimeoutError, OSError, RuntimeError, ValueError):
+            pass
+        return None
 
     def _is_real_window(self, w: dict[str, Any]) -> bool:
         app = str(w.get("app_name") or "").strip().lower()
@@ -342,6 +364,8 @@ class CuaDriverBridge:
                 "window_id": self.active_window_id,
                 "max_elements": 40,
                 "max_depth": 6,
+                "tree_format": "elements",
+                "include_screenshot": False,
                 "session": self.session_label,
             }
             if query:
@@ -355,9 +379,9 @@ class CuaDriverBridge:
         for idx, el in enumerate(raw_els, start=1):
             if not isinstance(el, dict):
                 continue
-            bounds = el.get("bounds") or el.get("rect") or {}
-            w = int(bounds.get("width") or 24)
-            h = int(bounds.get("height") or 24)
+            bounds = el.get("frame") or el.get("bounds") or el.get("rect") or {}
+            w = int(bounds.get("width") or bounds.get("w") or 24)
+            h = int(bounds.get("height") or bounds.get("h") or 24)
             x = int((bounds.get("x") or 0) + w / 2)
             y = int((bounds.get("y") or 0) + h / 2)
             parsed[idx] = ElementInfo(

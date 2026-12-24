@@ -14,11 +14,11 @@ echo "==> Setting up Skyfall Brain (Python)..."
 cd "$ROOT_DIR/brain"
 if command -v uv >/dev/null 2>&1; then
   uv venv --python 3.12 --allow-existing || uv venv --allow-existing
-  uv pip install -e ".[dev,local-stt]" || uv pip install -e ".[dev]"
+  uv pip install -e ".[dev,local-stt,screen-ocr]" || uv pip install -e ".[dev,screen-ocr]" || uv pip install -e ".[dev]"
 else
   python3 -m venv .venv
   .venv/bin/pip install --upgrade pip
-  .venv/bin/pip install -e ".[dev,local-stt]" || .venv/bin/pip install -e ".[dev]"
+  .venv/bin/pip install -e ".[dev,local-stt,screen-ocr]" || .venv/bin/pip install -e ".[dev,screen-ocr]" || .venv/bin/pip install -e ".[dev]"
 fi
 
 # 2. Check cua-driver
