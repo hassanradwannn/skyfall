@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "skyfall-brain"
-version = "0.2.11"
+version = "0.2.12"
 description = "Cross-platform Skydive-class desktop agent brain with universal vendor:model + Antigravity providers, streaming DSL execution, and cua-driver integration."
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -23,7 +23,8 @@ screen-ocr = [
     "rapidocr-onnxruntime>=1.4.4,<2",
 ]
 local-stt = [
-    "onnx-asr>=0.5.0",
+    "onnx-asr[hub]>=0.5.0",
+    "huggingface-hub>=0.27.0",
     "onnxruntime>=1.20.0",
     "numpy>=2.0.0",
 ]

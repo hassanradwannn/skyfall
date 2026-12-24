@@ -115,11 +115,25 @@ def ensure_stt_model(
     name = stt_model_name(spec)
     root = Path(models_dir) if models_dir is not None else user_models_dir()
     target = root / "stt" / name
-    target.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Remove empty placeholder dir so onnx-asr triggers Hub download into `target`
+    if target.is_dir() and not any(target.iterdir()):
+        target.rmdir()
+
     try:
-        onnx_asr.load_model(name, path=target, quantization=quantization)
+        from onnx_asr.resolver import create_asr_resolver  # type: ignore[import-not-found]
+
+        resolver = create_asr_resolver(name, local_dir=target)
+        try:
+            resolver._download_model(quantization, local_files_only=False)
+        except Exception:
+            resolver._download_model(None, local_files_only=False)
     except Exception:
-        onnx_asr.load_model(name, path=target)
+        # Fallback for older onnx-asr versions
+        try:
+            onnx_asr.load_model(name, path=target, quantization=quantization)
+        except Exception:
+            onnx_asr.load_model(name, path=target)
     return target
 
 
