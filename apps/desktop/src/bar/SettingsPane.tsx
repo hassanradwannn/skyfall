@@ -36,6 +36,8 @@ interface SettingsPaneProps {
   onApplyUpdate: () => Promise<void>;
   onRestartApp: () => Promise<void>;
   onOpenOnboarding: () => void;
+  voiceModelProgress?: { active: boolean; message: string };
+  onInstallVoiceModels?: () => Promise<void>;
   onTestDemo: (prompt: string) => Promise<void>;
   onClose: () => void;
 }
@@ -127,6 +129,8 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   onApplyUpdate,
   onRestartApp,
   onOpenOnboarding,
+  voiceModelProgress,
+  onInstallVoiceModels,
   onTestDemo,
   onClose,
 }) => {
@@ -659,6 +663,56 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                   value={settings.stt_language}
                   onChange={(e) => onSavePatch({ stt_language: e.target.value })}
                 />
+              </div>
+
+              <div className="sf-divider" />
+
+              <div className="sf-update-box">
+                <div className="sf-update-row">
+                  <div>
+                    <div className="sf-row-title">Offline Voice Models</div>
+                    <div className="sf-row-sub">
+                      {voiceModelProgress?.message ||
+                        (diagnostics?.voice_models?.stt_ready && diagnostics?.voice_models?.tts_ready
+                          ? "Parakeet v3 INT8 (STT) and Kokoro-82M INT8 (TTS) are installed locally."
+                          : "Install bundled offline STT and TTS models for instant local voice.")}
+                    </div>
+                  </div>
+                  {onInstallVoiceModels && (
+                    <button
+                      type="button"
+                      className="sf-btn-secondary"
+                      disabled={voiceModelProgress?.active}
+                      onClick={() => onInstallVoiceModels()}
+                    >
+                      {voiceModelProgress?.active
+                        ? "Installing…"
+                        : diagnostics?.voice_models?.stt_ready && diagnostics?.voice_models?.tts_ready
+                          ? "Verify"
+                          : "Install models"}
+                    </button>
+                  )}
+                </div>
+                <div className="sf-diag" style={{ marginTop: 10 }}>
+                  <div className="sf-diag-line">
+                    <span>STT (Parakeet v3 INT8)</span>
+                    <span className={`sf-prov-badge ${diagnostics?.voice_models?.stt_ready ? "ready" : ""}`}>
+                      <span className={`sf-prov-dot ${diagnostics?.voice_models?.stt_ready ? "ready" : ""}`} />
+                      {diagnostics?.voice_models?.stt_ready ? "Ready" : "Not installed"}
+                    </span>
+                  </div>
+                  <div className="sf-diag-line">
+                    <span>TTS (Kokoro-82M INT8)</span>
+                    <span className={`sf-prov-badge ${diagnostics?.voice_models?.tts_ready ? "ready" : ""}`}>
+                      <span className={`sf-prov-dot ${diagnostics?.voice_models?.tts_ready ? "ready" : ""}`} />
+                      {diagnostics?.voice_models?.tts_ready ? "Ready" : "Not installed"}
+                    </span>
+                  </div>
+                  <div className="sf-diag-line">
+                    <span>Microphone backend</span>
+                    <strong>{diagnostics?.mic_backend || "Browser Web Speech"}</strong>
+                  </div>
+                </div>
               </div>
             </div>
           )}

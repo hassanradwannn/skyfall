@@ -62,6 +62,15 @@ export interface ProviderDiscoveryStatus {
   path?: string;
 }
 
+export interface VoiceModelsStatus {
+  models_dir: string;
+  stt_ready: boolean;
+  stt_path: string;
+  tts_ready: boolean;
+  tts_model_path: string;
+  tts_voices_path: string;
+}
+
 export interface DiagnosticsState {
   platform: string;
   provider: string;
@@ -72,6 +81,7 @@ export interface DiagnosticsState {
   agy_cli_path: string;
   codex_cli_path?: string;
   mic_backend?: string;
+  voice_models?: VoiceModelsStatus;
   providers?: Record<string, ProviderDiscoveryStatus>;
   keys_present: Record<string, boolean>;
 }

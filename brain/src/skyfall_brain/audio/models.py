@@ -5,9 +5,11 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
+
+ProgressCallback = Callable[[str, str], None]
 
 DEFAULT_STT_SPEC = "parakeet:v3"
 
@@ -87,15 +89,35 @@ def find_kokoro_paths(models_dir: Path | str | None = None) -> tuple[Path, Path]
     return None
 
 
-def _stream_download(url: str, dest: Path) -> None:
+def _stream_download(
+    url: str,
+    dest: Path,
+    *,
+    label: str = "",
+    on_progress: ProgressCallback | None = None,
+) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    with httpx.stream("GET", url, follow_redirects=True, timeout=120.0) as resp:
+    name = label or dest.name
+    with httpx.stream("GET", url, follow_redirects=True, timeout=180.0) as resp:
         resp.raise_for_status()
+        total = int(resp.headers.get("content-length") or 0)
+        done = 0
+        last_pct = -1
         with tmp.open("wb") as fh:
             for chunk in resp.iter_bytes(chunk_size=1024 * 256):
-                if chunk:
-                    fh.write(chunk)
+                if not chunk:
+                    continue
+                fh.write(chunk)
+                done += len(chunk)
+                if total > 0:
+                    pct = int(done * 100 / total)
+                    if pct != last_pct and (pct == 100 or pct % 5 == 0):
+                        last_pct = pct
+                        msg = f"{name}: {done / 1_048_576:.1f} / {total / 1_048_576:.1f} MB ({pct}%)"
+                        print(f"    {msg}", flush=True)
+                        if on_progress:
+                            on_progress("downloading", msg)
     tmp.replace(dest)
 
 
@@ -137,7 +159,11 @@ def ensure_stt_model(
     return target
 
 
-def ensure_kokoro_model(models_dir: Path | str | None = None) -> tuple[Path, Path]:
+def ensure_kokoro_model(
+    models_dir: Path | str | None = None,
+    *,
+    on_progress: ProgressCallback | None = None,
+) -> tuple[Path, Path]:
     """Ensure Kokoro-82M INT8 ONNX + voices.bin are present locally."""
     existing = find_kokoro_paths(models_dir=models_dir)
     if existing is not None:
@@ -151,9 +177,19 @@ def ensure_kokoro_model(models_dir: Path | str | None = None) -> tuple[Path, Pat
     voices_path = tts_dir / KOKORO_VOICES_FILENAME
 
     if not model_path.is_file() or model_path.stat().st_size == 0:
-        _stream_download(f"{KOKORO_RELEASE_BASE}/{KOKORO_MODEL_FILENAME}", model_path)
+        _stream_download(
+            f"{KOKORO_RELEASE_BASE}/{KOKORO_MODEL_FILENAME}",
+            model_path,
+            label="Kokoro-82M INT8 TTS",
+            on_progress=on_progress,
+        )
     if not voices_path.is_file() or voices_path.stat().st_size == 0:
-        _stream_download(f"{KOKORO_RELEASE_BASE}/{KOKORO_VOICES_FILENAME}", voices_path)
+        _stream_download(
+            f"{KOKORO_RELEASE_BASE}/{KOKORO_VOICES_FILENAME}",
+            voices_path,
+            label="Kokoro voices",
+            on_progress=on_progress,
+        )
 
     return model_path, voices_path
 
@@ -164,6 +200,7 @@ def download_all_voice_models(
     stt_spec: str = DEFAULT_STT_SPEC,
     include_stt: bool = True,
     include_tts: bool = True,
+    on_progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     """Download both local STT and local TTS models into `dest` (or user models dir)."""
     root = Path(dest) if dest is not None else user_models_dir()
@@ -171,18 +208,26 @@ def download_all_voice_models(
     result: dict[str, Any] = {"models_dir": str(root)}
 
     if include_stt:
-        print(f"==> Ensuring local STT model ({stt_spec}) in {root / 'stt'}...", flush=True)
+        msg = f"Installing offline STT ({stt_spec})…"
+        print(f"==> [1/2] {msg} -> {root / 'stt'}", flush=True)
+        if on_progress:
+            on_progress("stt", msg)
         stt_path = ensure_stt_model(stt_spec, models_dir=root)
         result["stt_path"] = str(stt_path)
         print(f"--> STT model ready: {stt_path}", flush=True)
 
     if include_tts:
-        print(f"==> Ensuring local TTS model (Kokoro-82M INT8) in {root / 'tts' / 'kokoro'}...", flush=True)
-        model_p, voices_p = ensure_kokoro_model(models_dir=root)
+        msg = "Installing offline TTS (Kokoro-82M INT8)…"
+        print(f"==> [2/2] {msg} -> {root / 'tts' / 'kokoro'}", flush=True)
+        if on_progress:
+            on_progress("tts", msg)
+        model_p, voices_p = ensure_kokoro_model(models_dir=root, on_progress=on_progress)
         result["tts_model_path"] = str(model_p)
         result["tts_voices_path"] = str(voices_p)
         print(f"--> TTS model ready: {model_p}", flush=True)
 
+    if on_progress:
+        on_progress("done", "Offline STT & TTS models ready.")
     return result
 
 

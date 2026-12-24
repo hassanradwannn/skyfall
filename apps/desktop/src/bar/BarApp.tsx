@@ -56,6 +56,10 @@ export const BarApp: React.FC = () => {
   const [cursorState, setCursorState] = useState<CursorState>("idle");
   const [activityLabel, setActivityLabel] = useState("");
   const [lastClock, setLastClock] = useState<ClockTelemetry | null>(null);
+  const [voiceModelProgress, setVoiceModelProgress] = useState<{ active: boolean; message: string }>({
+    active: false,
+    message: "",
+  });
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<any>(null);
@@ -168,6 +172,11 @@ export const BarApp: React.FC = () => {
       } else if (msg.type === "voice.listen_request") {
         // Hands-free voice approval: auto-open mic so the user just says "Allow" or "Cancel"!
         startVoice();
+      } else if (msg.type === "voice.models.progress") {
+        setVoiceModelProgress({
+          active: Boolean(d.active),
+          message: String(d.message || ""),
+        });
       }
     });
 
@@ -380,6 +389,11 @@ export const BarApp: React.FC = () => {
           });
         }}
         onOpenOnboarding={() => setView("onboarding")}
+        voiceModelProgress={voiceModelProgress}
+        onInstallVoiceModels={async () => {
+          setVoiceModelProgress({ active: true, message: "Starting voice model download…" });
+          await invoke("send_brain_event", { eventType: "voice.models.install", data: {} }).catch(() => {});
+        }}
         onTestDemo={runDemoPrompt}
         onClose={() => setView("bar")}
       />

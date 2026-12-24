@@ -20,6 +20,7 @@ from typing import Any
 import websockets
 
 from .audio.mic import MicRecorder, detect_mic_backend
+from .audio.models import download_all_voice_models, voice_models_status
 from .audio.stt import SpeechRecognizer
 from .capture import BackgroundCapturer
 from .capture_gate import FrameRingBuffer
@@ -150,6 +151,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
             "agy_cli_path": find_agy(config.agy_bin) or "",
             "codex_cli_path": find_codex(config.codex_bin) or "",
             "mic_backend": detect_mic_backend() or "",
+            "voice_models": voice_models_status(),
             "providers": providers_map,
             "keys_present": {
                 v: bool(config.api_key(v))
@@ -357,6 +359,25 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 asyncio.create_task(updater.check(on_progress=emit_updater))
             elif mtype == "updater.apply":
                 asyncio.create_task(updater.apply(on_progress=emit_updater))
+            elif mtype == "voice.models.install":
+                async def _install_voice_models() -> None:
+                    ev_loop = asyncio.get_running_loop()
+                    await emit("voice.models.progress", {"active": True, "stage": "start", "message": "Preparing offline STT & TTS models…"})
+
+                    def _cb(stage: str, msg: str) -> None:
+                        ev_loop.call_soon_threadsafe(
+                            asyncio.create_task,
+                            emit("voice.models.progress", {"active": stage != "done", "stage": stage, "message": msg}),
+                        )
+
+                    try:
+                        await asyncio.to_thread(download_all_voice_models, stt_spec=config.stt or "parakeet:v3", on_progress=_cb)
+                        await emit("voice.models.progress", {"active": False, "stage": "done", "message": "Offline STT & TTS models ready."})
+                    except Exception as exc:
+                        await emit("voice.models.progress", {"active": False, "stage": "error", "message": f"Download failed: {exc}"})
+                    await emit("diagnostics.state", await build_diagnostics())
+
+                asyncio.create_task(_install_voice_models())
             elif mtype == "confirm.reply":
                 loop.resolve_confirm(str(data.get("id") or ""), bool(data.get("approved")))
             elif mtype == "foreground.reply":
