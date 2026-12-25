@@ -19,7 +19,7 @@ from typing import Any
 
 import websockets
 
-from .audio.mic import MicRecorder, detect_mic_backend
+from .audio.mic import MicRecorder, detect_mic_backend, list_audio_inputs
 from .audio.models import download_all_voice_models, voice_models_status
 from .audio.stt import SpeechRecognizer
 from .capture import BackgroundCapturer, list_monitors
@@ -89,6 +89,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
         config.stt = ui_settings["stt"]
     if isinstance(ui_settings.get("stt_language"), str):
         config.stt_language = ui_settings["stt_language"]
+    if isinstance(ui_settings.get("mic_device"), str):
+        config.mic_device = ui_settings["mic_device"]
     if isinstance(ui_settings.get("tts"), str):
         config.tts = ui_settings["tts"]
 
@@ -107,9 +109,9 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
         api_key=config.api_key("openai"),
         language=config.stt_language,
     )
-    mic = MicRecorder()
+    mic = MicRecorder(preferred_device=config.mic_device)
     mic_task: asyncio.Task[None] | None = None
-    approval_mic = MicRecorder()
+    approval_mic = MicRecorder(preferred_device=config.mic_device)
     approval_mic_task: asyncio.Task[None] | None = None
     voice_session_active = False
     installing_vendors: set[str] = set()
@@ -210,6 +212,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
             "agy_cli_path": find_agy(config.agy_bin) or "",
             "codex_cli_path": find_codex(config.codex_bin) or "",
             "mic_backend": detect_mic_backend() or "",
+            "mic_devices": await asyncio.to_thread(list_audio_inputs),
             "voice_models": voice_models_status(),
             "providers": providers_map,
             "keys_present": {
@@ -539,6 +542,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 loop.tts.backend = config.tts if config.speak_replies else "none"
                 stt.spec = config.stt
                 stt.language = config.stt_language
+                mic.set_preferred_device(config.mic_device)
+                approval_mic.set_preferred_device(config.mic_device)
                 await emit("settings.state", redact_settings_for_ui(updated))
                 await emit("diagnostics.state", await build_diagnostics())
             elif mtype == "diagnostics.get":

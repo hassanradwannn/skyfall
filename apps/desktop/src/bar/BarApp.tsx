@@ -32,6 +32,7 @@ const INITIAL_SETTINGS: SkyfallSettings = {
   speak_replies: false,
   stt: "parakeet:v3",
   stt_language: "",
+  mic_device: "auto",
   tts: "none",
   ask_before_foreground: false,
   always_show_bubbles: true,
@@ -475,6 +476,9 @@ export const BarApp: React.FC = () => {
         }}
         onOpenOnboarding={() => setView("onboarding")}
         voiceModelProgress={voiceModelProgress}
+        onRefreshDiagnostics={async () => {
+          await invoke("send_brain_event", { eventType: "diagnostics.get", data: {} }).catch(() => {});
+        }}
         onInstallVoiceModels={async () => {
           setVoiceModelProgress({ active: true, message: "Starting voice model download…" });
           await invoke("send_brain_event", { eventType: "voice.models.install", data: {} }).catch(() => {});

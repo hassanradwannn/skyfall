@@ -43,6 +43,7 @@ interface SettingsPaneProps {
   onRestartApp: () => Promise<void>;
   onOpenOnboarding: () => void;
   voiceModelProgress?: { active: boolean; message: string };
+  onRefreshDiagnostics?: () => Promise<void>;
   onInstallVoiceModels?: () => Promise<void>;
   onTestDemo: (prompt: string) => Promise<void>;
   onClose: () => void;
@@ -139,6 +140,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   onRestartApp,
   onOpenOnboarding,
   voiceModelProgress,
+  onRefreshDiagnostics,
   onInstallVoiceModels,
   onTestDemo,
   onClose,
@@ -666,7 +668,47 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
           {tab === "voice" && (
             <div className="sf-pane">
               <h2>Voice & Audio</h2>
-              <p className="sf-muted">Configure local speech recognition and optional spoken replies.</p>
+              <p className="sf-muted">Configure your microphone, local speech recognition, and optional spoken replies.</p>
+
+              <div className="sf-field">
+                <div className="sf-field-head">
+                  <label>Input microphone</label>
+                  {onRefreshDiagnostics && (
+                    <button
+                      type="button"
+                      className="sf-link-btn"
+                      onClick={async () => {
+                        await onRefreshDiagnostics();
+                        flash("Microphones refreshed");
+                      }}
+                    >
+                      <RefreshCw size={11} />
+                      <span>Refresh</span>
+                    </button>
+                  )}
+                </div>
+                <CustomSelect
+                  value={settings.mic_device || "auto"}
+                  searchable={(diagnostics?.mic_devices?.length ?? 0) > 5}
+                  placeholder="Select microphone…"
+                  options={(
+                    diagnostics?.mic_devices && diagnostics.mic_devices.length > 0
+                      ? diagnostics.mic_devices
+                      : [{ id: "auto", label: "Auto (Recommended)", detail: "Automatically uses your best live microphone" }]
+                  ).map((d) => ({
+                    id: d.id,
+                    label: d.label,
+                    meta: d.detail,
+                  }))}
+                  onChange={async (val) => {
+                    await onSavePatch({ mic_device: val });
+                    flash("Microphone updated");
+                  }}
+                />
+                <div className="sf-hint">
+                  Auto listens across your active microphones and locks onto whichever one you speak into. Choose a specific device to pin it.
+                </div>
+              </div>
 
               <div className="sf-field">
                 <label>Speech-to-text (STT)</label>

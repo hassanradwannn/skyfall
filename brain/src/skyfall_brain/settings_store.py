@@ -24,6 +24,7 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
         "speak_replies": cfg.speak_replies,
         "stt": cfg.stt,
         "stt_language": cfg.stt_language,
+        "mic_device": cfg.mic_device,
         "tts": cfg.tts,
         "ask_before_foreground": False,
         "always_show_bubbles": True,
@@ -99,6 +100,8 @@ def save_ui_settings(patch: dict[str, Any], cfg: Config) -> dict[str, Any]:
         cfg.stt = current["stt"]
     if isinstance(current.get("stt_language"), str):
         cfg.stt_language = current["stt_language"]
+    if isinstance(current.get("mic_device"), str):
+        cfg.mic_device = current["mic_device"]
     if isinstance(current.get("tts"), str):
         cfg.tts = current["tts"]
 

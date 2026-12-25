@@ -875,6 +875,14 @@ def test_windows_mic_resample_and_dead_default_failover(monkeypatch):
     listed = mic_mod._list_sounddevice_inputs_sync(_FakeSD(), max_devices=3)
     assert listed == [(1, 44100), (2, 48000)]
 
+    # Explicit user-selected microphone resolves by stable name (even across hostAPI truncations)
+    resolved = mic_mod._resolve_preferred_sd_device_sync(_FakeSD(), "sd:Dell USB Mic")
+    assert resolved == (2, 48000)
+    rec = mic_mod.MicRecorder(preferred_device="auto")
+    rec.set_preferred_device("sd:Dell USB Mic")
+    assert rec.preferred_device == "sd:Dell USB Mic"
+    assert rec._sd_device is None and rec._sd_device_proven is False
+
 
 def test_steer_filter_and_instant_highest_priority_override(monkeypatch):
     import time

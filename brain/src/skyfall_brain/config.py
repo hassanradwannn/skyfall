@@ -66,6 +66,7 @@ class Config:
     ask_before_foreground: bool = False
     stt: str = "parakeet:v3"
     stt_language: str = ""
+    mic_device: str = "auto"
     tts: str = "kokoro"          # "kokoro" | "cartesia" | "none"
     speak_replies: bool = False  # Text bubbles always shown; voice replies opt-in
     cursor_pace: str = "balanced"  # "deliberate" | "balanced" | "fastest"
@@ -98,6 +99,7 @@ class Config:
                 "ask_before_foreground",
                 "stt",
                 "stt_language",
+                "mic_device",
                 "tts",
                 "speak_replies",
                 "cursor_pace",

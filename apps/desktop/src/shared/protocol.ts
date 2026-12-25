@@ -32,6 +32,7 @@ export interface SkyfallSettings {
   speak_replies: boolean;
   stt: string;
   stt_language: string;
+  mic_device?: string;
   tts: string;
   ask_before_foreground: boolean;
   always_show_bubbles: boolean;
@@ -71,6 +72,12 @@ export interface VoiceModelsStatus {
   tts_voices_path: string;
 }
 
+export interface AudioInputDevice {
+  id: string;
+  label: string;
+  detail?: string;
+}
+
 export interface DiagnosticsState {
   platform: string;
   provider: string;
@@ -82,6 +89,7 @@ export interface DiagnosticsState {
   agy_cli_path: string;
   codex_cli_path?: string;
   mic_backend?: string;
+  mic_devices?: AudioInputDevice[];
   voice_models?: VoiceModelsStatus;
   providers?: Record<string, ProviderDiscoveryStatus>;
   keys_present: Record<string, boolean>;

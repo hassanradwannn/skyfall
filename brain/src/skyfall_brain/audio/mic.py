@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import shutil
 import struct
+import subprocess
 import sys
 import time
 from typing import Awaitable, Callable
@@ -264,15 +266,162 @@ def _list_sounddevice_inputs_sync(sd: object, max_devices: int = 3) -> list[tupl
     return [(idx, sr) for _k, (_hr, idx, sr) in ordered[:max_devices]]
 
 
+def list_audio_inputs() -> list[dict[str, str]]:
+    """Enumerate available input microphones across Windows, Linux (PulseAudio/ALSA), and macOS.
+
+    Returns stable IDs (`auto`, `pa:<source>`, `alsa:<dev>`, `sd:<device_name>`) so the user
+    can explicitly choose a microphone in Settings -> Voice without breaking when USB indices shift.
+    """
+    out: list[dict[str, str]] = [
+        {
+            "id": "auto",
+            "label": "Auto (Recommended)",
+            "detail": "Automatically uses your best live microphone",
+        }
+    ]
+    backend = detect_mic_backend()
+
+    if backend == "parecord" and shutil.which("pactl"):
+        try:
+            res = subprocess.run(
+                ["pactl", "list", "sources"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            cur_name = ""
+            cur_desc = ""
+            cur_state = ""
+
+            def _flush() -> None:
+                if not cur_name or cur_name.endswith(".monitor"):
+                    return
+                label = cur_desc or cur_name
+                out.append(
+                    {
+                        "id": f"pa:{cur_name}",
+                        "label": label,
+                        "detail": cur_name if cur_desc and cur_desc != cur_name else (cur_state.lower() or "PulseAudio"),
+                    }
+                )
+
+            for raw_line in (res.stdout or "").splitlines():
+                line = raw_line.strip()
+                if line.startswith("Source #"):
+                    _flush()
+                    cur_name = cur_desc = cur_state = ""
+                elif line.startswith("Name:"):
+                    cur_name = line.split(":", 1)[1].strip()
+                elif line.startswith("Description:"):
+                    cur_desc = line.split(":", 1)[1].strip()
+                elif line.startswith("State:"):
+                    cur_state = line.split(":", 1)[1].strip()
+            _flush()
+            if len(out) > 1:
+                return out
+        except Exception:
+            pass
+
+    if backend == "arecord" and shutil.which("arecord"):
+        try:
+            res = subprocess.run(
+                ["arecord", "-l"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            import re
+
+            for line in (res.stdout or "").splitlines():
+                m = re.match(r"card\s+(\d+):\s*[^[]+\[([^\]]+)\],\s*device\s+(\d+):\s*([^[]+)", line)
+                if m:
+                    card, card_name, dev, dev_name = m.groups()
+                    out.append(
+                        {
+                            "id": f"alsa:plughw:{card},{dev}",
+                            "label": f"{card_name.strip()} — {dev_name.strip()}",
+                            "detail": f"ALSA plughw:{card},{dev}",
+                        }
+                    )
+            if len(out) > 1:
+                return out
+        except Exception:
+            pass
+
+    try:
+        import sounddevice as sd  # type: ignore[import-not-found]
+
+        devices = sd.query_devices()
+        try:
+            hostapis = sd.query_hostapis()
+        except Exception:
+            hostapis = []
+        picked = _list_sounddevice_inputs_sync(sd, max_devices=12)
+        seen_ids: set[str] = set()
+        for idx, sr in picked:
+            if not (0 <= idx < len(devices)):
+                continue
+            d = devices[idx]
+            name = str(d.get("name") or f"Microphone {idx}").strip()
+            dev_id = f"sd:{name}"
+            if dev_id in seen_ids:
+                continue
+            seen_ids.add(dev_id)
+            hi = int(d.get("hostapi") or 0)
+            hname = str(hostapis[hi].get("name") or "") if 0 <= hi < len(hostapis) else ""
+            khz = f"{sr / 1000:.1f} kHz".replace(".0 kHz", " kHz")
+            detail = f"{hname} · {khz}" if hname else khz
+            out.append({"id": dev_id, "label": name, "detail": detail})
+    except Exception:
+        pass
+
+    return out
+
+
+def _resolve_preferred_sd_device_sync(sd: object, preferred: str) -> tuple[int, int] | None:
+    """Resolve a saved `sd:<device_name>` preference to `(device_idx, native_rate)`."""
+    if not preferred or preferred == "auto":
+        return None
+    target = preferred.removeprefix("sd:").strip().lower()
+    if not target:
+        return None
+    try:
+        devices = sd.query_devices()  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    picked = _list_sounddevice_inputs_sync(sd, max_devices=20)
+    # Exact match first among deduplicated best-hostAPI inputs
+    for idx, sr in picked:
+        if 0 <= idx < len(devices) and str(devices[idx].get("name") or "").strip().lower() == target:
+            return idx, sr
+    # Prefix / substring match (handles MME 31-char truncation vs WASAPI full name)
+    for idx, sr in picked:
+        if 0 <= idx < len(devices):
+            nm = str(devices[idx].get("name") or "").strip().lower()
+            if nm.startswith(target[:24]) or target.startswith(nm[:24]):
+                return idx, sr
+    return None
+
+
 class MicRecorder:
     """Captures 16 kHz mono PCM16 audio with automatic silence-after-speech stop."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, preferred_device: str = "auto") -> None:
         self._stop_event = asyncio.Event()
         self._proc: asyncio.subprocess.Process | None = None
         self.active = False
+        self.preferred_device: str = (preferred_device or "auto").strip() or "auto"
         self._sd_device: tuple[int | None, int] | None = None
         self._sd_device_proven = False
+
+    def set_preferred_device(self, device: str) -> None:
+        cleaned = (device or "auto").strip() or "auto"
+        if cleaned != self.preferred_device:
+            self.preferred_device = cleaned
+            self._sd_device = None
+            self._sd_device_proven = False
 
     @property
     def backend(self) -> str | None:
@@ -351,6 +500,7 @@ class MicRecorder:
         min_speech_ms: float,
         require_speech: bool,
     ) -> bytes:
+        pref = (self.preferred_device or "auto").strip()
         if backend == "parecord":
             argv = [
                 "parecord",
@@ -360,6 +510,8 @@ class MicRecorder:
                 "--raw",
                 "--latency-msec=60",
             ]
+            if pref.startswith("pa:") and len(pref) > 3:
+                argv.append(f"--device={pref[3:]}")
         else:
             argv = [
                 "arecord",
@@ -373,6 +525,8 @@ class MicRecorder:
                 "-t",
                 "raw",
             ]
+            if pref.startswith("alsa:") and len(pref) > 5:
+                argv[1:1] = ["-D", pref[5:]]
 
         self._proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -446,11 +600,19 @@ class MicRecorder:
         import contextlib
         import sounddevice as sd  # type: ignore[import-not-found]
 
-        # If we already locked onto a proven live mic on an earlier turn, open only that device;
-        # otherwise listen across up to 3 distinct physical input mics simultaneously so an unplugged
-        # OS default jack never silences a live USB/monitor/headset mic (even noise-gated ones!).
-        if self._sd_device is not None and self._sd_device_proven:
-            targets: list[tuple[int | None, int]] = [self._sd_device]
+        # 1. Explicit user-selected microphone (`sd:<name>`) takes absolute priority.
+        # 2. Otherwise, if we already locked onto a proven live mic on an earlier turn, open only that;
+        # 3. Otherwise listen across up to 3 distinct physical input mics simultaneously so an unplugged
+        #    OS default jack never silences a live USB/monitor/headset mic (even noise-gated ones!).
+        explicit_pref = self.preferred_device if self.preferred_device not in ("", "auto") else ""
+        explicit_resolved: tuple[int, int] | None = None
+        if explicit_pref:
+            explicit_resolved = await asyncio.to_thread(_resolve_preferred_sd_device_sync, sd, explicit_pref)
+
+        if explicit_resolved is not None:
+            targets: list[tuple[int | None, int]] = [explicit_resolved]
+        elif self._sd_device is not None and self._sd_device_proven:
+            targets = [self._sd_device]
         else:
             found = await asyncio.to_thread(_list_sounddevice_inputs_sync, sd, 3)
             if found:
