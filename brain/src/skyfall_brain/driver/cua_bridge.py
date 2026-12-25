@@ -291,12 +291,28 @@ class CuaDriverBridge:
             raw_list = sc.get("windows") or []
             filtered = [w for w in raw_list if isinstance(w, dict) and self._is_real_window(w)]
             self.windows = filtered
-            if filtered and (
-                self.active_pid is None
-                or not any(w.get("window_id") == self.active_window_id for w in filtered)
-            ):
-                self.active_pid = filtered[0].get("pid")
-                self.active_window_id = filtered[0].get("window_id")
+            # Always track the topmost visible non-minimized window so newly opened
+            # dialogs/apps in multi-step workflows become the active element target.
+            visible = [
+                w for w in filtered
+                if not w.get("minimized", False) and w.get("is_on_screen", True)
+            ]
+            top = None
+            if visible:
+                top = max(
+                    visible,
+                    key=lambda w: (
+                        1 if (w.get("is_focused") or w.get("focused") or w.get("is_active")) else 0,
+                        int(w.get("z_index") or 0),
+                    ),
+                )
+            elif filtered:
+                top = filtered[0]
+            if top is not None:
+                if top.get("pid") is not None:
+                    self.active_pid = int(top["pid"])
+                if top.get("window_id") is not None:
+                    self.active_window_id = int(top["window_id"])
         except Exception:
             pass
         return self.windows
@@ -376,7 +392,16 @@ class CuaDriverBridge:
                 args["window_id"] = int(wid)
             res = await self.call_tool("bring_to_front", args, timeout=5.0)
             if not res.get("isError"):
-                return ActionResult(ok=True, route="bring_to_front", effect="confirmed")
+                b = matched.get("bounds") or matched
+                cx = int((b.get("x") or 0) + (b.get("width") or 400) / 2)
+                cy = int((b.get("y") or 0) + (b.get("height") or 300) / 2)
+                return ActionResult(
+                    ok=True,
+                    route="bring_to_front",
+                    effect="confirmed",
+                    target_x=cx,
+                    target_y=cy,
+                )
         elif sys.platform == "darwin":
             app_name = str(matched.get("app_name") or target)
             await asyncio.to_thread(
@@ -526,8 +551,12 @@ class CuaDriverBridge:
                 })
         elif cmd.op == "scroll":
             tool_name = "scroll"
-            sx = max(0, int(cmd.args["x"]))
-            sy = max(0, int(cmd.args["y"]))
+            raw_x = int(cmd.args.get("x", -1))
+            raw_y = int(cmd.args.get("y", -1))
+            if raw_x < 0 or raw_y < 0:
+                sx, sy = self.screen_width // 2, self.screen_height // 2
+            else:
+                sx, sy = raw_x, raw_y
             dx = int(cmd.args.get("dx") or 0)
             dy = int(cmd.args.get("dy") or 0)
             if abs(dy) >= abs(dx):
@@ -558,6 +587,71 @@ class CuaDriverBridge:
                 args["y"] = sy
                 args["target"] = {"kind": "desktop", "display_id": "primary"}
                 args["delivery_mode"] = "foreground"
+        elif cmd.op == "zoom":
+            direction = str(cmd.args.get("direction") or "in").lower()
+            steps = 1 if direction == "reset" else max(1, min(10, int(cmd.args.get("steps", 1))))
+            primary = "cmd" if sys.platform == "darwin" else "ctrl"
+            key = {"in": "=", "out": "-", "reset": "0"}.get(direction, "=")
+            z_args: dict[str, Any] = {
+                "session": self.session_label,
+                "keys": [primary, key],
+            }
+            raw_x = cmd.args.get("x")
+            raw_y = cmd.args.get("y")
+            has_xy = isinstance(raw_x, int) and isinstance(raw_y, int) and raw_x >= 0 and raw_y >= 0
+            hit_win = self._window_at(raw_x, raw_y) if has_xy else None
+            if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
+                z_args["target"] = {
+                    "kind": "window",
+                    "pid": int(hit_win["pid"]),
+                    "window_id": int(hit_win["window_id"]),
+                }
+                z_args["delivery_mode"] = delivery_mode
+            elif delivery_mode == "background" and self.active_pid and self.active_window_id:
+                z_args["target"] = {
+                    "kind": "window",
+                    "pid": int(self.active_pid),
+                    "window_id": int(self.active_window_id),
+                }
+                z_args["delivery_mode"] = delivery_mode
+            else:
+                z_args["target"] = {"kind": "desktop", "display_id": "primary"}
+                z_args["delivery_mode"] = "foreground"
+
+            last_sc: dict[str, Any] = {}
+            for i in range(steps):
+                raw_z = await self.call_tool("hotkey", z_args)
+                last_sc = raw_z.get("structuredContent") or {}
+                if raw_z.get("isError"):
+                    code = str(last_sc.get("code") or "")
+                    if code == "background_unavailable" or "background_unavailable" in json.dumps(raw_z):
+                        return ActionResult(
+                            ok=False,
+                            route="background",
+                            effect="background_unavailable",
+                            needs_foreground=True,
+                            message=str(last_sc.get("suggestion") or "Target requires foreground access to zoom."),
+                            target_x=raw_x if has_xy else None,
+                            target_y=raw_y if has_xy else None,
+                            detail=last_sc,
+                        )
+                    return ActionResult(
+                        ok=False,
+                        route=str(last_sc.get("route") or "error"),
+                        effect="error",
+                        message=str(last_sc.get("message") or raw_z),
+                        detail=last_sc,
+                    )
+                if i + 1 < steps:
+                    await asyncio.sleep(0.06)
+            return ActionResult(
+                ok=True,
+                route=str(last_sc.get("route") or delivery_mode),
+                effect=str(last_sc.get("effect") or "confirmed"),
+                target_x=raw_x if has_xy else None,
+                target_y=raw_y if has_xy else None,
+                detail=last_sc,
+            )
         elif cmd.op == "type":
             tool_name = "type_text"
             args.update({"text": cmd.args["text"]})
@@ -676,6 +770,11 @@ def _win32_fallback_execute(cmd: Command) -> ActionResult:
     MOUSEEVENTF_MIDDLEDOWN = 0x0020
     MOUSEEVENTF_MIDDLEUP = 0x0040
     MOUSEEVENTF_WHEEL = 0x0800
+    MOUSEEVENTF_HWHEEL = 0x01000
+    KEYEVENTF_KEYUP = 0x0002
+    VK_CONTROL = 0x11
+    VK_OEM_PLUS = 0xBB
+    VK_OEM_MINUS = 0xBD
 
     try:
         if cmd.op in ("click", "double"):
@@ -695,11 +794,29 @@ def _win32_fallback_execute(cmd: Command) -> ActionResult:
                 time.sleep(0.04)
             return ActionResult(ok=True, route="win32_fallback", effect="confirmed", target_x=sx, target_y=sy)
         if cmd.op == "scroll":
-            sx, sy = int(cmd.args["x"]), int(cmd.args["y"])
+            raw_x, raw_y = int(cmd.args.get("x", -1)), int(cmd.args.get("y", -1))
+            sx = raw_x if raw_x >= 0 else (user32.GetSystemMetrics(0) // 2)
+            sy = raw_y if raw_y >= 0 else (user32.GetSystemMetrics(1) // 2)
+            dx = int(cmd.args.get("dx") or 0)
             dy = int(cmd.args.get("dy") or 0)
             user32.SetCursorPos(sx, sy)
-            user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, int(dy), 0)
+            if abs(dy) >= abs(dx):
+                user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, int(dy or -360), 0)
+            else:
+                user32.mouse_event(MOUSEEVENTF_HWHEEL, 0, 0, int(-dx), 0)
             return ActionResult(ok=True, route="win32_fallback", effect="confirmed", target_x=sx, target_y=sy)
+        if cmd.op == "zoom":
+            direction = str(cmd.args.get("direction") or "in").lower()
+            steps = 1 if direction == "reset" else max(1, min(10, int(cmd.args.get("steps", 1))))
+            vk = {"in": VK_OEM_PLUS, "out": VK_OEM_MINUS, "reset": 0x30}.get(direction, VK_OEM_PLUS)
+            for _ in range(steps):
+                user32.keybd_event(VK_CONTROL, 0, 0, 0)
+                user32.keybd_event(vk, 0, 0, 0)
+                time.sleep(0.015)
+                user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+                user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+                time.sleep(0.04)
+            return ActionResult(ok=True, route="win32_fallback", effect="confirmed")
         if cmd.op == "drag":
             x1, y1, x2, y2 = int(cmd.args["x1"]), int(cmd.args["y1"]), int(cmd.args["x2"]), int(cmd.args["y2"])
             user32.SetCursorPos(x1, y1)

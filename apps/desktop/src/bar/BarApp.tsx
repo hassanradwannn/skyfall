@@ -203,7 +203,7 @@ export const BarApp: React.FC = () => {
         setHeardText("");
       } else if (msg.type === "voice.listen_request") {
         // Hands-free voice approval: auto-open mic so the user just says "Allow" or "Cancel"!
-        startVoice();
+        startVoice(String(d.reason || "confirm"));
       } else if (msg.type === "voice.models.progress") {
         setVoiceModelProgress({
           active: Boolean(d.active),
@@ -324,8 +324,8 @@ export const BarApp: React.FC = () => {
     }).catch(() => {});
   };
 
-  const startVoice = () => {
-    if (listeningRef.current) return;
+  const startVoice = (reason?: string) => {
+    if (listeningRef.current && !reason) return;
     if (!connectedRef.current) {
       setVoiceStatus("Connecting to Brain…");
       window.setTimeout(() => setVoiceStatus((cur) => (cur === "Connecting to Brain…" ? "" : cur)), 2500);
@@ -333,14 +333,17 @@ export const BarApp: React.FC = () => {
     }
     setListening(true);
     setHeardText("");
-    setVoiceStatus("Listening…");
+    setVoiceStatus(reason ? "Say Allow or Cancel…" : "Listening…");
     // Always prefer native Brain MicRecorder + bundled offline Parakeet v3 STT (works on
     // Windows WebView2 where webkitSpeechRecognition immediately errors with `network`,
     // Linux WebKit2GTK, and macOS, AND supports continuous follow-up listening!).
     const diag = diagnosticsRef.current;
     const hasNativeMic = diag === null || Boolean(diag.mic_backend);
     if (hasNativeMic) {
-      invoke("send_brain_event", { eventType: "input.voice.start", data: {} }).catch(() => {
+      invoke("send_brain_event", {
+        eventType: "input.voice.start",
+        data: reason ? { reason } : {},
+      }).catch(() => {
         setListening(false);
         setVoiceStatus("");
       });

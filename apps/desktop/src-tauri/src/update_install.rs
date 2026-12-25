@@ -1,5 +1,7 @@
 use serde::Deserialize;
-use std::{env, fs, path::{Path, PathBuf}, process::Command};
+#[cfg(windows)]
+use std::path::Path;
+use std::{env, fs, path::PathBuf, process::Command};
 
 #[derive(Deserialize)]
 struct PendingUpdate {

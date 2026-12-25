@@ -332,3 +332,230 @@ def test_collapse_effort_variants_dedupes_only_effort_suffixes():
         ("orchestrator-neon", "Orchestrator (Neon)"),
         ("orchestrator-carbon", "Orchestrator (Carbon)"),
     ]
+
+
+def test_parse_bare_done_scroll_variants_and_zoom():
+    done_cmd = parse_line("done")
+    assert done_cmd is not None and done_cmd.op == "done" and not done_cmd.is_acting
+
+    z_in = parse_line("zoom in")
+    assert z_in is not None and z_in.op == "zoom" and z_in.args == {"direction": "in", "steps": 1}
+    assert z_in.is_acting is True
+    assert assess(z_in, mode=ExecutionMode.GUIDE).decision == "deny"
+    assert assess(z_in, mode=ExecutionMode.DRIVE).decision == "allow"
+
+    z_out = parse_line("zoom out 3")
+    assert z_out is not None and z_out.args == {"direction": "out", "steps": 3}
+
+    z_xy = parse_line("zoom in 500 400 2")
+    assert z_xy is not None and z_xy.args == {"direction": "in", "steps": 2, "x": 500, "y": 400}
+
+    z_steps_xy = parse_line("zoom in 2 500 400")
+    assert z_steps_xy is not None and z_steps_xy.args == {"direction": "in", "steps": 2, "x": 500, "y": 400}
+
+    z_xy_only = parse_line("zoom out 500 400")
+    assert z_xy_only is not None and z_xy_only.args == {"direction": "out", "steps": 1, "x": 500, "y": 400}
+
+    z_reset = parse_line("zoom reset")
+    assert z_reset is not None and z_reset.args == {"direction": "reset", "steps": 1}
+
+    s_dir = parse_line("scroll 500 500 down 4")
+    assert s_dir is not None and s_dir.op == "scroll" and s_dir.args["dy"] == -480
+
+    s_bare = parse_line("scroll up 2")
+    assert s_bare is not None and s_bare.op == "scroll" and s_bare.args == {"x": -1, "y": -1, "dx": 0, "dy": 240}
+
+    m = InstantMatcher()
+    assert m.match("zoom in") and m.match("zoom in").lines == ["zoom in"]
+    assert m.match("zoom out") and m.match("zoom out").lines == ["zoom out"]
+    assert m.match("reset zoom") and m.match("reset zoom").lines == ["zoom reset"]
+
+
+def test_multistep_workflow_loop_reobserves_until_done(monkeypatch):
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.providers.base import StreamTiming
+
+    monkeypatch.setattr(loop_mod, "STEP_SETTLE_SEC", 0.0)
+    monkeypatch.setattr(loop_mod, "STEP_SETTLE_AFTER_WAIT_SEC", 0.0)
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda _max=1920: None)
+
+    class _ScriptedMultiStepProvider:
+        name = "scripted:multi"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+            self.calls: list[list[Message]] = []
+            self._scripts = [
+                "click 200 150 left\n",
+                'type "demo-folder"\npress enter\n',
+                "click 700 600 left\ndone\n",
+            ]
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            idx = len(self.calls)
+            self.calls.append(list(messages))
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            yield self._scripts[idx]
+            self.timing.mark_done()
+
+    prov = _ScriptedMultiStepProvider()
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _spec, _cfg: prov)
+
+    async def _run():
+        cfg = Config(provider="scripted:multi", mode=ExecutionMode.DRIVE)
+        driver = _BackgroundNeedsForegroundDriver()
+        frames = FrameRingBuffer()
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        async def emit(ev, data):
+            events.append((ev, data))
+
+        sky = SkyfallLoop(config=cfg, emit=emit, driver=driver, frames=frames)
+        await sky.handle_utterance("create a new folder and open it")
+        assert len(prov.calls) == 3
+        assert "Step 1 completed." in prov.calls[1][-1].content
+        assert "click 200 150 left -> ok" in prov.calls[1][-1].content
+        assert "Step 2 completed." in prov.calls[2][-1].content
+        assert [op for op, _ in driver.calls] == ["click", "type", "press", "click"]
+        assert len(sky._session_history) == 2
+
+    asyncio.run(_run())
+
+
+def test_single_step_and_chat_finish_in_one_step(monkeypatch):
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.providers.base import StreamTiming
+
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda _max=1920: None)
+
+    class _OneShotProvider:
+        name = "scripted:one"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self, reply: str) -> None:
+            self.reply = reply
+            self.timing = StreamTiming()
+            self.count = 0
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            self.count += 1
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            yield self.reply
+            self.timing.mark_done()
+
+    async def _run():
+        driver = _BackgroundNeedsForegroundDriver()
+        frames = FrameRingBuffer()
+
+        async def emit(_ev, _data):
+            pass
+
+        # 1. Single action with bare `done` runs only once
+        p1 = _OneShotProvider("click 100 100 left\ndone\n")
+        monkeypatch.setattr(loop_mod, "create_provider", lambda _spec, _cfg: p1)
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=driver, frames=frames)
+        await sky.handle_utterance("click once")
+        assert p1.count == 1
+
+        # 2. Conversational `say` without `done` runs only once
+        p2 = _OneShotProvider('say "Just answering your question."')
+        monkeypatch.setattr(loop_mod, "create_provider", lambda _spec, _cfg: p2)
+        await sky.handle_utterance("what are you?")
+        assert p2.count == 1
+
+    asyncio.run(_run())
+
+
+def test_session_context_persists_until_double_esc_and_resets_warm_acp(monkeypatch):
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.providers import antigravity as agy_mod
+    from skyfall_brain.providers.base import StreamTiming
+
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda _max=1920: None)
+
+    class _RecordingProvider:
+        name = "scripted:ctx"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+            self.seen: list[list[Message]] = []
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            self.seen.append(list(messages))
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            yield 'say "Got it."\ndone\n'
+            self.timing.mark_done()
+
+    prov = _RecordingProvider()
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _spec, _cfg: prov)
+
+    async def _run():
+        driver = _BackgroundNeedsForegroundDriver()
+        frames = FrameRingBuffer()
+
+        async def emit(_ev, _data):
+            pass
+
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=driver, frames=frames)
+        agy_mod._WARM_SESSIONS[(("agy", "acp"), "hydrogen", "low")] = "warm-sid-1"
+        agy_mod._WARM_PROMPTED.add((("agy", "acp"), "warm-sid-1"))
+
+        await sky.handle_utterance("open the reports folder")
+        # Regular stop must NOT wipe session history
+        await sky.cancel("bar_stop")
+        assert len(sky._session_history) == 2
+
+        await sky.handle_utterance("now zoom in on it")
+        # Turn 2 sees Turn 1 in history!
+        turn2_texts = [m.content for m in prov.seen[1]]
+        assert any("open the reports folder" in t for t in turn2_texts)
+
+        # Double-Esc MUST wipe session history AND drop warm ACP session IDs!
+        await sky.cancel("double_escape")
+        assert sky._session_history == []
+        assert agy_mod._WARM_SESSIONS == {}
+        assert agy_mod._WARM_PROMPTED == set()
+
+        await sky.handle_utterance("brand new topic")
+        turn3_texts = [m.content for m in prov.seen[2]]
+        assert not any("open the reports folder" in t for t in turn3_texts)
+        assert not any("now zoom in on it" in t for t in turn3_texts)
+
+    asyncio.run(_run())
+
+
+def test_release_asset_picks_correct_os_capsule():
+    from skyfall_brain.updater import _release_asset
+
+    assets = [
+        {"name": "Skyfall_0.2.20_amd64.AppImage"},
+        {"name": "Skyfall_0.2.20_amd64.deb"},
+        {"name": "Skyfall_0.2.20_linux-x64-capsule.tar.gz"},
+        {"name": "Skyfall_0.2.20_x64-setup.exe"},
+        {"name": "Skyfall_0.2.20_x64_en-US.msi"},
+        {"name": "Skyfall_0.2.20_windows-x64-capsule.zip"},
+        {"name": "Skyfall_0.2.20_universal.dmg"},
+        {"name": "Skyfall_0.2.20_macos-universal-capsule.tar.gz"},
+    ]
+    kind_win, asset_win = _release_asset(assets, "windows", "AMD64", False)
+    assert kind_win == "capsule_win" and asset_win["name"] == "Skyfall_0.2.20_windows-x64-capsule.zip"
+
+    kind_lin, asset_lin = _release_asset(assets, "linux", "x86_64", False)
+    assert kind_lin == "capsule_linux" and asset_lin["name"] == "Skyfall_0.2.20_linux-x64-capsule.tar.gz"
+
+    kind_ai, asset_ai = _release_asset(assets, "linux", "x86_64", True)
+    assert kind_ai == "appimage" and asset_ai["name"] == "Skyfall_0.2.20_amd64.AppImage"
+
+    kind_mac_arm, asset_mac_arm = _release_asset(assets, "darwin", "arm64", False)
+    assert kind_mac_arm == "capsule_macos" and asset_mac_arm["name"] == "Skyfall_0.2.20_macos-universal-capsule.tar.gz"
+
+    kind_mac_x64, asset_mac_x64 = _release_asset(assets, "darwin", "x86_64", False)
+    assert kind_mac_x64 == "capsule_macos" and asset_mac_x64["name"] == "Skyfall_0.2.20_macos-universal-capsule.tar.gz"

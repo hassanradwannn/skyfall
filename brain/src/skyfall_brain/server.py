@@ -95,6 +95,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
     )
     mic = MicRecorder()
     mic_task: asyncio.Task[None] | None = None
+    approval_mic = MicRecorder()
+    approval_mic_task: asyncio.Task[None] | None = None
     voice_session_active = False
     installing_vendors: set[str] = set()
     pcm_buffer = bytearray()
@@ -118,6 +120,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
         nonlocal voice_session_active
         voice_session_active = False
         mic.request_stop()
+        approval_mic.request_stop()
         pcm_buffer.clear()
         await emit("voice.listening", {"active": False, "status": ""})
         await loop.cancel(reason="global_double_escape")
@@ -246,9 +249,41 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                     )
                 )
             elif mtype == "input.voice.start":
-                if mic_task and not mic_task.done():
+                listen_reason = str(data.get("reason") or "").strip().lower()
+                if listen_reason in ("confirm", "foreground") and mic_task and not mic_task.done() and not mic.active:
+                    # One-shot hands-free voice approval while the main voice turn awaits confirmation
+                    if approval_mic_task and not approval_mic_task.done():
+                        approval_mic.request_stop()
+
+                    async def _run_approval_mic() -> None:
+                        await emit("voice.listening", {"active": True, "status": "Say Allow or Cancel…", "followup": True})
+                        try:
+                            async def _on_lvl(lvl: float) -> None:
+                                await emit("voice.level", {"level": round(lvl, 3)})
+
+                            pcm = await approval_mic.record(
+                                on_level=_on_lvl,
+                                max_seconds=8.0,
+                                silence_seconds=0.9,
+                                no_speech_timeout=6.0,
+                                speech_threshold=0.022,
+                                require_speech=True,
+                            )
+                            if pcm and len(pcm) >= 3200:
+                                heard = await stt.transcribe(pcm)
+                                if heard:
+                                    await emit("bubble.transcript", {"text": heard, "final": True})
+                                    await loop.handle_utterance(heard)
+                        except Exception:
+                            pass
+                        finally:
+                            await emit("voice.listening", {"active": False, "status": ""})
+
+                    approval_mic_task = asyncio.create_task(_run_approval_mic())
+                elif mic_task and not mic_task.done():
                     voice_session_active = False
                     mic.request_stop()
+                    approval_mic.request_stop()
                 else:
                     voice_session_active = True
 
@@ -268,8 +303,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                                     pcm = await mic.record(
                                         on_level=_on_lvl,
                                         max_seconds=15.0,
-                                        silence_seconds=1.25,
-                                        no_speech_timeout=6.5 if is_followup else 8.5,
+                                        silence_seconds=1.15,
+                                        no_speech_timeout=3.0 if is_followup else 8.0,
                                         speech_threshold=0.022,
                                         require_speech=True,
                                     )
@@ -278,7 +313,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                                     break
 
                                 if not voice_session_active or not pcm or len(pcm) < 3200:
-                                    # Went silent or user cancelled — end follow-up listening cleanly
+                                    # Went silent > 3s on follow-up or user cancelled — stop listening cleanly
                                     break
 
                                 await emit("voice.listening", {"active": False, "status": "Transcribing…"})
@@ -308,7 +343,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                                 await loop.tts.wait_until_done()
                                 if not voice_session_active:
                                     break
-                                await asyncio.sleep(0.25)
+                                await asyncio.sleep(0.2)
                                 turn += 1
                         finally:
                             voice_session_active = False
@@ -319,6 +354,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
             elif mtype == "input.voice.stop":
                 voice_session_active = False
                 mic.request_stop()
+                approval_mic.request_stop()
             elif mtype == "input.voice.partial":
                 await emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
                 if txt := data.get("text"):
@@ -346,6 +382,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
             elif mtype == "input.cancel":
                 voice_session_active = False
                 mic.request_stop()
+                approval_mic.request_stop()
                 pcm_buffer.clear()
                 await emit("voice.listening", {"active": False, "status": ""})
                 await loop.cancel(reason=str(data.get("reason") or "escape"))
@@ -455,8 +492,11 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
     finally:
         await esc_watcher.stop()
         mic.request_stop()
+        approval_mic.request_stop()
         if mic_task and not mic_task.done():
             mic_task.cancel()
+        if approval_mic_task and not approval_mic_task.done():
+            approval_mic_task.cancel()
         update_task.cancel()
         await capturer.stop()
         await loop.cancel("disconnect")

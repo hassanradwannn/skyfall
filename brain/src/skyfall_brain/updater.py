@@ -69,9 +69,9 @@ def _release_asset(
 ) -> tuple[str, dict[str, Any]]:
     if prefer_capsule:
         formats = {
-            "windows": (("capsule_win", "-capsule.zip"), ("nsis", ".exe"), ("msi", ".msi")),
-            "darwin": (("capsule_macos", "-capsule.tar.gz"), ("dmg", ".dmg")),
-            "linux": (("appimage", ".appimage"),) if appimage else (("capsule_linux", "-capsule.tar.gz"), ("deb", ".deb")),
+            "windows": (("capsule_win", "windows-x64-capsule.zip"), ("capsule_win", "-capsule.zip"), ("nsis", ".exe"), ("msi", ".msi")),
+            "darwin": (("capsule_macos", "macos-universal-capsule.tar.gz"), ("dmg", ".dmg")),
+            "linux": (("appimage", ".appimage"),) if appimage else (("capsule_linux", "linux-x64-capsule.tar.gz"), ("deb", ".deb")),
         }
     else:
         formats = {
@@ -85,6 +85,11 @@ def _release_asset(
         "arm64": {"arm64", "aarch64"}, "aarch64": {"arm64", "aarch64"},
     }.get(machine, {machine})
     architectures = {"x64", "amd64", "x86_64", "arm64", "aarch64", "i686", "x86"}
+    other_os_tokens = {
+        "windows": {"linux", "macos", "darwin"},
+        "darwin": {"linux", "windows"},
+        "linux": {"macos", "darwin", "windows"},
+    }.get(system, set())
     for kind, suffix in formats.get(system, ()):
         eligible = []
         for asset in assets:
@@ -92,6 +97,8 @@ def _release_asset(
             if not name.endswith(suffix) or not re.fullmatch(r"[a-z0-9_.+-]+", name):
                 continue
             words = set(re.findall(r"x86_64|[a-z0-9]+", name))
+            if words & other_os_tokens:
+                continue
             named_arch = words & architectures
             if "universal" in words or not named_arch or supported & named_arch:
                 eligible.append(asset)

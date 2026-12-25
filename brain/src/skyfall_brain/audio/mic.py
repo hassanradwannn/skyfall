@@ -191,21 +191,21 @@ class MicRecorder:
             if on_level is not None:
                 await on_level(rms)
 
-            if elapsed_audio_ms <= 280.0:
+            if elapsed_audio_ms <= 160.0 and rms < 0.06:
                 calib_samples.append(rms)
                 ordered = sorted(calib_samples)
-                noise_floor = min(0.08, ordered[len(ordered) // 2])
+                noise_floor = min(0.06, ordered[len(ordered) // 2])
                 continue
 
-            adaptive_thresh = max(speech_threshold, min(0.14, noise_floor * 2.1 + 0.012))
+            adaptive_thresh = max(speech_threshold, min(0.12, noise_floor * 2.0 + 0.012))
             if rms >= adaptive_thresh:
                 speech_ms += chunk_ms
                 last_voice_at = now
-                if speech_ms >= 200.0:
+                if speech_ms >= 120.0:
                     heard_speech = True
             else:
                 if not heard_speech:
-                    noise_floor = min(0.08, noise_floor * 0.92 + rms * 0.08)
+                    noise_floor = min(0.06, noise_floor * 0.92 + rms * 0.08)
                 elif now - last_voice_at >= silence_seconds:
                     break
 
@@ -263,20 +263,20 @@ class MicRecorder:
                 rms = _pcm_rms(chunk)
                 if on_level is not None:
                     await on_level(rms)
-                if elapsed_audio_ms <= 280.0:
+                if elapsed_audio_ms <= 160.0 and rms < 0.06:
                     calib_samples.append(rms)
                     ordered = sorted(calib_samples)
-                    noise_floor = min(0.08, ordered[len(ordered) // 2])
+                    noise_floor = min(0.06, ordered[len(ordered) // 2])
                     continue
-                adaptive_thresh = max(speech_threshold, min(0.14, noise_floor * 2.1 + 0.012))
+                adaptive_thresh = max(speech_threshold, min(0.12, noise_floor * 2.0 + 0.012))
                 if rms >= adaptive_thresh:
                     speech_ms += chunk_ms
                     last_voice_at = now
-                    if speech_ms >= 200.0:
+                    if speech_ms >= 120.0:
                         heard_speech = True
                 else:
                     if not heard_speech:
-                        noise_floor = min(0.08, noise_floor * 0.92 + rms * 0.08)
+                        noise_floor = min(0.06, noise_floor * 0.92 + rms * 0.08)
                     elif now - last_voice_at >= silence_seconds:
                         break
 

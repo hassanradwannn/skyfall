@@ -351,6 +351,13 @@ async def _shared_client(
         return client
 
 
+def reset_warm_sessions() -> None:
+    """Drop all cached warm ACP session IDs (e.g. on double-Esc) while keeping the fast
+    warm subprocess alive so the next command starts a clean new session immediately."""
+    _WARM_SESSIONS.clear()
+    _WARM_PROMPTED.clear()
+
+
 async def _evict_client(argv: list[str]) -> None:
     key = tuple(argv)
     for sk in [k for k in _WARM_SESSIONS if k[0] == key]:
@@ -481,7 +488,13 @@ class AntigravityProvider:
             except ProviderError:
                 pass
 
-        if self.effort and isinstance(sess_result, dict):
+        # Only set thought/effort config option separately if the chosen modelId doesn't already
+        # bake the effort tier into its ID (e.g. `gemini-4-hydrogen-low`).
+        model_has_effort = bool(
+            target_model_id
+            and any(target_model_id.lower().endswith(f"-{s}") for s in ("low", "medium", "high", "xhigh"))
+        )
+        if self.effort and not model_has_effort and isinstance(sess_result, dict):
             opts = sess_result.get("configOptions") or []
             if isinstance(opts, list):
                 for opt in opts:
@@ -492,7 +505,7 @@ class AntigravityProvider:
                         try:
                             await client.request(
                                 "session/set_config_option",
-                                {"sessionId": session_id, "configId": cid, "value": self.effort},
+                                {"sessionId": session_id, "configId": cid, "value": effort_suffix},
                                 timeout=5.0,
                             )
                         except ProviderError:
@@ -517,7 +530,10 @@ class AntigravityProvider:
                 timeout=30.0,
             )
         except ProviderError as exc:
-            if client.antigravity and "auth" in str(exc).lower() and self._transport_factory is None:
+            msg_low = str(exc).lower()
+            if self._transport_factory is None and (
+                (client.antigravity and "auth" in msg_low) or "timed out" in msg_low
+            ):
                 await _evict_client(argv)
                 client = await _shared_client(argv, self._transport_factory)
                 sess = await client.request(
@@ -577,11 +593,18 @@ class AntigravityProvider:
             raise ProviderError("This ACP agent does not support image input.")
         q = client.subscribe(session_id)
         system = "\n\n".join(m.content for m in messages if m.role == "system" and m.content)
-        convo = "\n\n".join(f"[{m.role}]\n{m.content}" for m in messages if m.role != "system" and m.content)
-        # Always include the system prompt on the first actual prompt of a warm session (even if prewarmed!)
+        non_sys = [m for m in messages if m.role != "system" and m.content]
+        # Always include system prompt + full history on the first prompt of a fresh ACP session
+        # (including after double-Esc reset or mid-session model switch). Once the warm ACP session
+        # already holds prior turns server-side, send ONLY the newest user turn so history is never duplicated!
         prompt_key = (tuple(argv), session_id)
         needs_system = prompt_key not in _WARM_PROMPTED
-        prompt_text = f"{system}\n\n{convo}".strip() if needs_system else convo.strip()
+        if needs_system:
+            convo = "\n\n".join(f"[{m.role}]\n{m.content}" for m in non_sys)
+            prompt_text = f"{system}\n\n{convo}".strip()
+        else:
+            latest_user = next((m.content for m in reversed(non_sys) if m.role == "user"), "")
+            prompt_text = latest_user.strip() or "\n\n".join(m.content for m in non_sys).strip()
         if self._transport_factory is None:
             _WARM_PROMPTED.add(prompt_key)
 

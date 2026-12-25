@@ -99,17 +99,19 @@ jobs:
       - name: Check that every base installer and capsule is present and generate SHA256SUMS
         shell: bash
         run: |
+          mkdir -p release-flat
+          find release-assets -type f -exec cp -v {} release-flat/ \;
           for pattern in "*.AppImage" "*.deb" "*.exe" "*.msi" "*.dmg" "*windows-x64-capsule.zip" "*macos-universal-capsule.tar.gz" "*linux-x64-capsule.tar.gz"; do
-            if ! find release-assets -name "$pattern" -type f -print -quit | grep -q .; then
+            if ! find release-flat -maxdepth 1 -name "$pattern" -type f -print -quit | grep -q .; then
               echo "::error::Missing release asset matching $pattern"
               exit 1
             fi
           done
-          (cd release-assets && sha256sum * > SHA256SUMS)
-          cat release-assets/SHA256SUMS
+          (cd release-flat && sha256sum * > SHA256SUMS)
+          cat release-flat/SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           name: Skyfall ${{ github.ref_name }}
           draft: false
           fail_on_unmatched_files: true
-          files: release-assets/**/*
+          files: release-flat/*

@@ -27,6 +27,7 @@ class Command:
             "double",
             "drag",
             "scroll",
+            "zoom",
             "type",
             "press",
             "press_el",
@@ -96,14 +97,71 @@ def parse_line(raw_line: str) -> Command | None:
                 raw=line,
             )
 
-    elif op == "scroll" and len(rest) >= 4:
-        coords = [_parse_int(v) for v in rest[:4]]
-        if all(c is not None for c in coords):
-            return Command(
-                "scroll",
-                {"x": coords[0], "y": coords[1], "dx": coords[2], "dy": coords[3]},
-                raw=line,
-            )
+    elif op == "scroll" and len(rest) >= 1:
+        # Form 1: scroll X Y DX DY
+        if len(rest) >= 4:
+            coords = [_parse_int(v) for v in rest[:4]]
+            if all(c is not None for c in coords):
+                return Command(
+                    "scroll",
+                    {"x": coords[0], "y": coords[1], "dx": coords[2], "dy": coords[3]},
+                    raw=line,
+                )
+        # Form 2: scroll X Y up|down|left|right [AMOUNT]
+        if len(rest) >= 3 and rest[2].lower() in ("up", "down", "left", "right"):
+            x, y = _parse_int(rest[0]), _parse_int(rest[1])
+            if x is not None and y is not None:
+                amt = _parse_int(rest[3]) if len(rest) >= 4 else None
+                mag = max(120, min(2400, (amt * 120) if (amt and amt <= 20) else (amt or 360)))
+                dx, dy = {
+                    "down": (0, -mag),
+                    "up": (0, mag),
+                    "left": (mag, 0),
+                    "right": (-mag, 0),
+                }[rest[2].lower()]
+                return Command("scroll", {"x": x, "y": y, "dx": dx, "dy": dy}, raw=line)
+        # Form 3: scroll up|down|left|right [AMOUNT]
+        if rest[0].lower() in ("up", "down", "left", "right"):
+            amt = _parse_int(rest[1]) if len(rest) >= 2 else None
+            mag = max(120, min(2400, (amt * 120) if (amt and amt <= 20) else (amt or 360)))
+            dx, dy = {
+                "down": (0, -mag),
+                "up": (0, mag),
+                "left": (mag, 0),
+                "right": (-mag, 0),
+            }[rest[0].lower()]
+            return Command("scroll", {"x": -1, "y": -1, "dx": dx, "dy": dy}, raw=line)
+
+    elif op == "zoom" and len(rest) >= 1:
+        direction = rest[0].lower()
+        if direction in ("100", "100%", "normal", "default"):
+            direction = "reset"
+        if direction in ("in", "out", "reset"):
+            zargs: dict[str, Any] = {"direction": direction, "steps": 1}
+            nums = [_parse_int(tok) for tok in rest[1:4]]
+            if len(rest) == 2 and nums[0] is not None:
+                zargs["steps"] = max(1, min(10, nums[0]))
+            elif len(rest) == 3 and nums[0] is not None and nums[1] is not None:
+                zargs["x"] = nums[0]
+                zargs["y"] = nums[1]
+            elif len(rest) >= 4 and all(n is not None for n in nums):
+                v1, v2, v3 = nums[0], nums[1], nums[2]
+                assert v1 is not None and v2 is not None and v3 is not None
+                if v1 <= 10 and (v2 > 10 or v3 > 10):
+                    # Prompt order: `zoom in STEPS X Y`
+                    zargs["steps"] = max(1, min(10, v1))
+                    zargs["x"] = v2
+                    zargs["y"] = v3
+                elif v3 <= 10:
+                    # Alternate order: `zoom in X Y STEPS`
+                    zargs["x"] = v1
+                    zargs["y"] = v2
+                    zargs["steps"] = max(1, min(10, v3))
+                else:
+                    zargs["steps"] = max(1, min(10, v1))
+                    zargs["x"] = v2
+                    zargs["y"] = v3
+            return Command("zoom", zargs, raw=line)
 
     elif op == "press" and len(rest) >= 1:
         if m := _ELEMENT_RE.match(rest[0]):
@@ -128,8 +186,11 @@ def parse_line(raw_line: str) -> Command | None:
         if ms is not None:
             return Command("wait", {"ms": max(0, min(10_000, ms))}, raw=line)
 
-    elif op in ("say", "done") and len(rest) >= 1:
-        return Command(op, {"text": " ".join(rest)}, raw=line)
+    elif op == "say" and len(rest) >= 1:
+        return Command("say", {"text": " ".join(rest)}, raw=line)
+
+    elif op == "done":
+        return Command("done", {"text": " ".join(rest)}, raw=line)
 
     elif op == "point" and len(rest) >= 1:
         if m := _ELEMENT_RE.match(rest[0]):
