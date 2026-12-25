@@ -93,6 +93,57 @@ def replace_executable(payload: Path, target: Path) -> None:
         temp.unlink(missing_ok=True)
 
 
+def _relaunch_kwargs() -> dict[str, object]:
+    kwargs: dict[str, object] = {"close_fds": True}
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+def _install_macos_dmg_and_relaunch(payload: Path, executable: Path, env: dict[str, str]) -> bool:
+    """Mount DMG, replace the running Skyfall.app bundle if writable, and relaunch it."""
+    app_bundle = next((p for p in executable.parents if p.suffix == ".app"), None)
+    if app_bundle is None or not os.access(app_bundle.parent, os.W_OK):
+        return False
+    mount_dir = Path(tempfile.mkdtemp(prefix="skyfall-dmg-"))
+    mounted = False
+    try:
+        res = subprocess.run(
+            ["/usr/bin/hdiutil", "attach", "-nobrowse", "-quiet", "-mountpoint", str(mount_dir), str(payload)],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+        mounted = True
+        src_app = next(mount_dir.glob("*.app"), None)
+        if src_app is None:
+            return False
+        staged_app = app_bundle.parent / f".{app_bundle.name}.new"
+        if staged_app.exists():
+            shutil.rmtree(staged_app)
+        ditto = subprocess.run(["/usr/bin/ditto", str(src_app), str(staged_app)], check=False)
+        if ditto.returncode != 0:
+            shutil.rmtree(staged_app, ignore_errors=True)
+            return False
+        backup_app = app_bundle.parent / f".{app_bundle.name}.bak"
+        if backup_app.exists():
+            shutil.rmtree(backup_app, ignore_errors=True)
+        os.replace(app_bundle, backup_app)
+        try:
+            os.replace(staged_app, app_bundle)
+            shutil.rmtree(backup_app, ignore_errors=True)
+        except OSError:
+            os.replace(backup_app, app_bundle)
+            raise
+        subprocess.Popen(["/usr/bin/open", "-a", str(app_bundle)], env=env, **_relaunch_kwargs())
+        return True
+    finally:
+        if mounted:
+            subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", str(mount_dir)], check=False)
+        shutil.rmtree(mount_dir, ignore_errors=True)
+
+
 def activate(plan: PendingUpdate) -> None:
     payload = Path(plan.payload)
     executable = Path(plan.executable)
@@ -109,24 +160,29 @@ def activate(plan: PendingUpdate) -> None:
             shutil.copy2(executable, backup)
             replace_executable(payload, executable)
             try:
-                subprocess.Popen(args, env=env, close_fds=True)
+                subprocess.Popen(args, env=env, **_relaunch_kwargs())
             except OSError:
                 os.replace(backup, executable)
                 raise
     elif plan.kind == "nsis":
-        args = [str(payload)]
+        subprocess.Popen([str(payload), "/S"], env=env, **_relaunch_kwargs())
     elif plan.kind == "msi":
-        args = ["msiexec.exe", "/i", str(payload)]
+        subprocess.Popen(["msiexec.exe", "/i", str(payload), "/passive", "/norestart"], env=env, **_relaunch_kwargs())
     elif plan.kind == "dmg":
-        args = ["/usr/bin/open", str(payload)]
+        if not _install_macos_dmg_and_relaunch(payload, executable, env):
+            subprocess.Popen(["/usr/bin/open", str(payload)], env=env, **_relaunch_kwargs())
     elif plan.kind == "deb":
-        args = ["xdg-open", str(payload)]
+        if shutil.which("pkexec") and shutil.which("apt-get"):
+            res = subprocess.run(["pkexec", "apt-get", "install", "-y", str(payload)], check=False)
+            if res.returncode == 0:
+                subprocess.Popen([str(executable)], env=env, **_relaunch_kwargs())
+            else:
+                subprocess.Popen(["xdg-open", str(payload)], env=env, **_relaunch_kwargs())
+        else:
+            subprocess.Popen(["xdg-open", str(payload)], env=env, **_relaunch_kwargs())
     else:
         raise ValueError("Unknown Skyfall update type.")
-    if plan.kind not in {"source", "appimage"}:
-        subprocess.Popen(args, env=env, close_fds=True)
-    if plan.kind not in {"dmg", "deb"}:
-        (update_dir() / "pending.json").unlink(missing_ok=True)
+    (update_dir() / "pending.json").unlink(missing_ok=True)
 
 
 def run_handoff(parent_pid: int, executable: str) -> None:
@@ -137,15 +193,14 @@ def run_handoff(parent_pid: int, executable: str) -> None:
         plan = read_pending(executable)
         if not plan:
             raise RuntimeError("The staged update could not be found.")
-        if plan.kind not in {"dmg", "deb"}:
-            wait_for_exit(parent_pid)
-            closed = True
+        wait_for_exit(parent_pid)
+        closed = True
         activate(plan)
     except (OSError, RuntimeError, ValueError) as exc:
         (directory / "handoff-error.txt").write_text(str(exc), encoding="utf-8")
         if plan and closed:
             try:
-                subprocess.Popen([plan.executable], close_fds=True)
+                subprocess.Popen([plan.executable], **_relaunch_kwargs())
             except OSError:
                 pass
 

@@ -34,18 +34,21 @@ pub fn start() -> Result<bool, String> {
     }
 
     match pending.kind.as_str() {
-        // Windows NSIS / MSI installers overwrite files inside the install dir (including
-        // bundled brain/skyfall-brain.exe, bin/cua-driver.exe, and models/). Launch them
-        // detached via cmd after Skyfall and its frozen Brain exit so zero files stay locked.
+        // Windows NSIS: exit Skyfall + frozen Brain, run installer silently (/S) to overwrite
+        // skyfall-desktop.exe, brain/, bin/, and models/, then automatically relaunch Skyfall.
         "nsis" => {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
                 let payload_str = pending.payload.to_string_lossy();
+                let exe_str = executable.to_string_lossy();
                 let mut cmd = Command::new("cmd.exe");
                 cmd.args([
                     "/C",
-                    &format!("ping 127.0.0.1 -n 3 >nul & start \"\" \"{}\"", payload_str),
+                    &format!(
+                        "ping 127.0.0.1 -n 3 >nul & \"{}\" /S & start \"\" \"{}\"",
+                        payload_str, exe_str
+                    ),
                 ]);
                 cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
                 cmd.spawn().map_err(|e| e.to_string())?;
@@ -60,10 +63,14 @@ pub fn start() -> Result<bool, String> {
             {
                 use std::os::windows::process::CommandExt;
                 let payload_str = pending.payload.to_string_lossy();
+                let exe_str = executable.to_string_lossy();
                 let mut cmd = Command::new("cmd.exe");
                 cmd.args([
                     "/C",
-                    &format!("ping 127.0.0.1 -n 3 >nul & msiexec.exe /i \"{}\"", payload_str),
+                    &format!(
+                        "ping 127.0.0.1 -n 3 >nul & msiexec.exe /i \"{}\" /passive /norestart & start \"\" \"{}\"",
+                        payload_str, exe_str
+                    ),
                 ]);
                 cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
                 cmd.spawn().map_err(|e| e.to_string())?;
@@ -73,19 +80,45 @@ pub fn start() -> Result<bool, String> {
             #[cfg(not(windows))]
             return Err("MSI installers are only supported on Windows.".into());
         }
+        // macOS DMG: hand off to helper which mounts DMG, replaces Skyfall.app when writable,
+        // and relaunches the updated app (falling back to opening the DMG if elevation is needed).
         "dmg" => {
-            Command::new("/usr/bin/open")
-                .arg(&pending.payload)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            return Ok(false);
+            let mut command = Command::new(&pending.python);
+            if pending.frozen {
+                command
+                    .arg("apply-update")
+                    .arg(std::process::id().to_string())
+                    .arg(&executable);
+            } else {
+                command
+                    .arg("-m")
+                    .arg("skyfall_brain.update_handoff")
+                    .arg(std::process::id().to_string())
+                    .arg(&executable);
+            }
+            command.env("SKYFALL_UPDATE_DIR", dir);
+            command.spawn().map_err(|e| e.to_string())?;
+            return Ok(true);
         }
+        // Linux .deb: install via graphical pkexec apt-get if available and relaunch Skyfall,
+        // or open in the system software installer.
         "deb" => {
-            Command::new("xdg-open")
-                .arg(&pending.payload)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            return Ok(false);
+            let mut command = Command::new(&pending.python);
+            if pending.frozen {
+                command
+                    .arg("apply-update")
+                    .arg(std::process::id().to_string())
+                    .arg(&executable);
+            } else {
+                command
+                    .arg("-m")
+                    .arg("skyfall_brain.update_handoff")
+                    .arg(std::process::id().to_string())
+                    .arg(&executable);
+            }
+            command.env("SKYFALL_UPDATE_DIR", dir);
+            command.spawn().map_err(|e| e.to_string())?;
+            return Ok(true);
         }
         "source" | "appimage" => {
             let mut command = Command::new(&pending.python);

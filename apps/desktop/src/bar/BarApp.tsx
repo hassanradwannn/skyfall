@@ -67,6 +67,7 @@ export const BarApp: React.FC = () => {
   const connectedRef = useRef(false);
   const diagnosticsRef = useRef<DiagnosticsState | null>(null);
   const pendingPatchesRef = useRef<Record<string, unknown>[]>([]);
+  const prevUpdaterStateRef = useRef<string>("idle");
   const heardClearTimer = useRef<number | null>(null);
   const lastEscRef = useRef<number>(0);
 
@@ -135,7 +136,21 @@ export const BarApp: React.FC = () => {
       } else if (msg.type === "diagnostics.state") {
         setDiagnostics(d as unknown as DiagnosticsState);
       } else if (msg.type === "updater.state") {
-        setUpdater(d as unknown as UpdaterState);
+        const nextUpd = d as unknown as UpdaterState;
+        const prevSt = prevUpdaterStateRef.current;
+        prevUpdaterStateRef.current = nextUpd.state;
+        setUpdater(nextUpd);
+        // Auto-restart / handoff into the newly installed version right after an approved update finishes
+        if (
+          prevSt === "updating" &&
+          (nextUpd.state === "ready_to_restart" || nextUpd.state === "ready_to_install")
+        ) {
+          window.setTimeout(() => {
+            invoke("restart_skyfall").catch((error: unknown) => {
+              setUpdater((current) => current && { ...current, progress_text: String(error) });
+            });
+          }, 900);
+        }
       } else if (msg.type === "models.state") {
         const cat = d as unknown as LiveModelCatalog;
         if (cat.vendor) {
