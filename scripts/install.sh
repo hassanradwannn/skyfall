@@ -90,8 +90,11 @@ cat > "$HOME/.local/bin/skyfall" <<EOF
 #!/usr/bin/env bash
 export SKYFALL_BRAIN_DIR="$ROOT_DIR/brain"
 export PATH="\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH"
-if [ "\$(uname -s)" = "Linux" ] && [ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "/run/user/\$(id -u)/bus" ]; then
-  export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/\$(id -u)/bus"
+if [ "\$(uname -s)" = "Linux" ]; then
+  export CUA_DRIVER_RS_A11Y_ADVERTISE_MODE="is_enabled_only"
+  if [ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "/run/user/\$(id -u)/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/\$(id -u)/bus"
+  fi
 fi
 unset SSH_CONNECTION SSH_CLIENT SSH_TTY
 pkill -x "skyfall-desktop" 2>/dev/null || true

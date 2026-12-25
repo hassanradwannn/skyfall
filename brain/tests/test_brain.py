@@ -292,3 +292,23 @@ def test_voice_models_discovery_finds_bundled_files(tmp_path):
     status = voice_models_status(models_dir=tmp_path)
     assert status["stt_ready"] is True
     assert status["tts_ready"] is True
+
+
+def test_codex_and_antigravity_isolate_user_plugins_and_screen_reader(monkeypatch):
+    from skyfall_brain.providers import chatgpt
+    from skyfall_brain.providers.antigravity import AntigravityProvider
+
+    monkeypatch.setattr(chatgpt, "_detect_codex_exec_flags", lambda _exe: {"--ignore-user-config", "--ignore-rules"})
+    p = chatgpt.ChatGPTCodexProvider(model="gpt-5.4", effort="low")
+    argv = p._build_argv("/usr/local/bin/codex", ["desktop-1.jpg"])
+    assert "--ignore-user-config" in argv
+    assert "--ignore-rules" in argv
+    assert 'approval_policy="never"' in argv
+    assert 'model_reasoning_effort="low"' in argv
+
+    monkeypatch.setattr(chatgpt, "_detect_codex_exec_flags", lambda _exe: set())
+    argv_old = p._build_argv("/usr/local/bin/codex")
+    assert "mcp_servers={}" in argv_old
+
+    agy = AntigravityProvider("hydrogen", transport_factory=lambda _a: None)  # type: ignore[arg-type]
+    assert "--include-default-customizations=false" in agy._build_argv()

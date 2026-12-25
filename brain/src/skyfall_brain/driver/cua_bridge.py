@@ -110,7 +110,7 @@ class CuaDriverBridge:
             argv.extend(["--socket", self.socket_path])
         env = os.environ.copy()
         if sys.platform.startswith("linux"):
-            # Keep AT-SPI available without voting to enable a screen reader.
+            # Keep AT-SPI IsEnabled active for full CUA trees without enabling ScreenReaderEnabled/Orca.
             env["CUA_DRIVER_RS_A11Y_ADVERTISE_MODE"] = "is_enabled_only"
         if self.socket_path:
             env["CUA_DRIVER_EMBEDDED"] = "1"

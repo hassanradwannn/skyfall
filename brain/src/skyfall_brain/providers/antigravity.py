@@ -21,6 +21,7 @@ import atexit
 import json
 import os
 import shutil
+import sys
 import tempfile
 from collections import deque
 from pathlib import Path
@@ -125,6 +126,9 @@ class ProcessACPTransport(ACPTransport):
 
     async def start(self) -> None:
         env = os.environ.copy()
+        if sys.platform.startswith("linux"):
+            # Keep AT-SPI IsEnabled active for CUA without ever flipping ScreenReaderEnabled/Orca.
+            env["CUA_DRIVER_RS_A11Y_ADVERTISE_MODE"] = "is_enabled_only"
         if os.name != "nt":
             uid = os.getuid() if hasattr(os, "getuid") else 1000
             bus = f"/run/user/{uid}/bus"
@@ -400,11 +404,11 @@ class AntigravityProvider:
 
     def _build_argv(self) -> list[str]:
         if self._transport_factory is not None:
-            return ["agy", "acp", "--stdio"]
+            return ["agy", "acp", "--stdio", "--include-default-customizations=false"]
         exe = find_agy(self.agy_bin or "")
         if not exe:
             raise ProviderError(INSTALL_HINT)
-        return [exe, "acp", "--stdio"]
+        return [exe, "acp", "--stdio", "--include-default-customizations=false"]
 
     async def _apply_session_preferences(
         self,

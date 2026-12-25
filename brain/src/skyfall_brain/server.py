@@ -395,7 +395,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
 
 async def serve(config: Config) -> None:
     if sys.platform.startswith("linux"):
-        # Provider subprocesses can also launch CUA through their MCP setup.
+        # Keep AT-SPI IsEnabled active for CUA without ever flipping ScreenReaderEnabled/Orca.
         os.environ["CUA_DRIVER_RS_A11Y_ADVERTISE_MODE"] = "is_enabled_only"
     updater = SkyfallUpdater()
     print(
