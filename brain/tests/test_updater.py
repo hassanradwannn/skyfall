@@ -86,7 +86,7 @@ async def test_failed_source_check_does_not_report_up_to_date(source_install, mo
 async def test_source_update_stages_build_without_replacing_running_executable(source_install, tmp_path, monkeypatch):
     repo, _, _, publish = source_install
     latest = publish("Update the desktop", "latest\n")
-    (repo / "skyfall.txt").write_text("old\n", encoding="utf-8")
+    # Fixture leaves local changes in skyfall.txt; update should override them cleanly.
     monkeypatch.setenv("SKYFALL_UPDATE_DIR", str(tmp_path / "update-state"))
     monkeypatch.delenv("SKYFALL_UPDATE_BIN", raising=False)
     monkeypatch.delenv("APPIMAGE", raising=False)
@@ -113,6 +113,7 @@ async def test_source_update_stages_build_without_replacing_running_executable(s
     monkeypatch.setattr(manager, "_run_step_cmd", build)
     assert (await manager.apply()).state == "ready_to_restart"
     assert updater._git_output(repo, "rev-parse", "HEAD") == latest
+    assert (repo / "skyfall.txt").read_text(encoding="utf-8") == "latest\n"
     assert executable.read_bytes() == b"old desktop"
     plan = read_pending(str(executable))
     assert plan is not None and plan.kind == "source"
