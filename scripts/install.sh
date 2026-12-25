@@ -79,7 +79,7 @@ fi
 # 3. Desktop Frontend
 echo "==> Building Desktop Frontend..."
 cd "$ROOT_DIR/apps/desktop"
-npm install
+npm ci --no-audit --no-fund || npm install --no-save
 npm run build
 
 # 4. Desktop Binary (Rust / Tauri v2)
