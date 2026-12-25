@@ -292,6 +292,15 @@ export const BarApp: React.FC = () => {
       }
     });
 
+    const unlistenForceIdle = listen("skyfall://force-idle", () => {
+      setListening(false);
+      setVoiceStatus("");
+      setHeardText("");
+      setMicLevel(0);
+      setCursorState("idle");
+      setActivityLabel("");
+    });
+
     return () => {
       window.clearTimeout(syncTimer);
       window.clearTimeout(syncRetry);
@@ -304,6 +313,7 @@ export const BarApp: React.FC = () => {
       unlistenUpdates.then((f) => f());
       unlistenToggleListen.then((f) => f());
       unlistenVoiceIntent.then((f) => f());
+      unlistenForceIdle.then((f) => f());
     };
   }, []);
 

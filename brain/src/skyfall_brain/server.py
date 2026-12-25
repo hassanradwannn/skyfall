@@ -171,8 +171,13 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
         finally:
             installing_vendors.discard(v)
 
+    async def _deferred_stt_prewarm() -> None:
+        # Let the initial WS handshake & any immediate shortcut settle before loading ~150MB ONNX DLLs
+        await asyncio.sleep(0.5)
+        await stt.prewarm()
+
     asyncio.create_task(prewarm_provider(config.provider))
-    asyncio.create_task(stt.prewarm())
+    asyncio.create_task(_deferred_stt_prewarm())
 
     async def emit_updater(payload: dict[str, Any]) -> None:
         await emit("updater.state", payload)
@@ -191,7 +196,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
     diag_cache_ts: float = 0.0
     diag_task: asyncio.Task[None] | None = None
 
-    async def build_diagnostics() -> dict[str, Any]:
+    async def build_diagnostics(*, refresh_audio: bool = False) -> dict[str, Any]:
         nonlocal diag_cache, diag_cache_ts
         providers_map = await discover_all_providers(config)
         monitors = await asyncio.to_thread(list_monitors)
@@ -218,7 +223,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
             "agy_cli_path": find_agy(config.agy_bin) or "",
             "codex_cli_path": find_codex(config.codex_bin) or "",
             "mic_backend": detect_mic_backend() or "",
-            "mic_devices": await asyncio.to_thread(list_audio_inputs),
+            "mic_devices": await asyncio.to_thread(list_audio_inputs, refresh=refresh_audio),
             "voice_models": voice_models_status(),
             "providers": providers_map,
             "keys_present": {
@@ -230,20 +235,20 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
         diag_cache_ts = time.monotonic()
         return payload
 
-    def schedule_diagnostics(*, force: bool = False) -> None:
+    def schedule_diagnostics(*, force: bool = False, refresh_audio: bool = False) -> None:
         """Emit diagnostics asynchronously so slow CLI probes (~900ms on Windows) NEVER block
         the WebSocket message loop (delaying shortcuts/voice start or tripping keepalive pings)."""
         nonlocal diag_task
         now = time.monotonic()
-        if not force and diag_cache is not None and (now - diag_cache_ts) < 4.0:
+        if not force and not refresh_audio and diag_cache is not None and (now - diag_cache_ts) < 4.0:
             asyncio.create_task(emit("diagnostics.state", diag_cache))
             return
-        if diag_task is not None and not diag_task.done():
+        if diag_task is not None and not diag_task.done() and not refresh_audio:
             return
 
         async def _run_diag() -> None:
             try:
-                await emit("diagnostics.state", await build_diagnostics())
+                await emit("diagnostics.state", await build_diagnostics(refresh_audio=refresh_audio))
             except Exception:
                 pass
 
@@ -366,8 +371,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                             max_seconds=15.0,
                             silence_seconds=1.35,
                             no_speech_timeout=3.0 if is_followup else 8.0,
-                            speech_threshold=0.008,
-                            min_speech_ms=100.0,
+                            speech_threshold=0.0055,
+                            min_speech_ms=80.0,
                             require_speech=True,
                         )
                     except Exception as exc:
@@ -593,7 +598,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 await emit("settings.state", redact_settings_for_ui(updated))
                 schedule_diagnostics(force=bool({"provider", "api_keys", "stt", "tts", "mic_device"} & data.keys()))
             elif mtype == "diagnostics.get":
-                schedule_diagnostics(force=True)
+                schedule_diagnostics(force=True, refresh_audio=True)
             elif mtype == "session.sync":
                 cur_ui = load_ui_settings(config)
                 await emit(

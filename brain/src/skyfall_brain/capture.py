@@ -228,10 +228,10 @@ def _grab_pil_sync(monitor: MonitorInfo | None = None) -> Image.Image | None:
 
 
 def capture_frame_now(
-    max_edge: int = 1280,
+    max_edge: int = 1920,
     monitor: MonitorInfo | None = None,
     *,
-    quality: int = 66,
+    quality: int = 72,
 ) -> Frame | None:
     """Synchronous one-shot screen capture of a monitor (1280px default for fast VLM loops,
     1920px when high-res precision escalation is requested)."""
@@ -254,8 +254,8 @@ def wait_for_screen_change_sync(
     baseline_thumb: Image.Image | None,
     monitor: MonitorInfo | None,
     *,
-    max_edge: int = 1280,
-    quality: int = 66,
+    max_edge: int = 1920,
+    quality: int = 72,
     min_wait_s: float = 0.08,
     max_wait_s: float = 0.30,
     poll_s: float = 0.05,

@@ -968,7 +968,7 @@ class CuaDriverBridge:
                     "y": max(0, sy - int(b.get("y") or 0)),
                     "delivery_mode": delivery_mode,
                 })
-                # ALWAYS pass `coordinate_space` on ALL OSes whenever supported! cua-driver 0.86.0+
+                # ALWAYS pass `coordinate_space` on ALL OSes whenever priming succeeded! cua-driver 0.86.0+
                 # downscales large window captures (e.g. 1920x1032 -> 1456x782, frame_scale=0.759),
                 # which otherwise causes +31.7% click drift on non-primary monitors & background clicks.
                 if (
@@ -978,7 +978,8 @@ class CuaDriverBridge:
                 ):
                     if (wpid, wwid) not in self._primed_windows:
                         await self._prime_window_context(wpid, wwid)
-                    args["coordinate_space"] = {"width": bw, "height": bh}
+                    if (wpid, wwid) in self._primed_windows:
+                        args["coordinate_space"] = {"width": bw, "height": bh}
             elif not on_primary and sys.platform == "win32":
                 # Secondary monitor bare desktop / taskbar on Windows: Win32 SetCursorPos supports full virtual desktop
                 return await asyncio.to_thread(_win32_fallback_execute, cmd)
@@ -1021,7 +1022,8 @@ class CuaDriverBridge:
                 if "coordinate_space" in self._tool_props.get("click", set()):
                     if not self._desktop_primed:
                         await self._prime_desktop_context()
-                    args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
+                    if self._desktop_primed:
+                        args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
         elif cmd.op == "scroll":
             tool_name = "scroll"
             raw_x = cmd.args.get("x")
@@ -1067,7 +1069,8 @@ class CuaDriverBridge:
                 ):
                     if (wpid, wwid) not in self._primed_windows:
                         await self._prime_window_context(wpid, wwid)
-                    args["coordinate_space"] = {"width": bw, "height": bh}
+                    if (wpid, wwid) in self._primed_windows:
+                        args["coordinate_space"] = {"width": bw, "height": bh}
             elif not on_primary and sys.platform == "win32":
                 return await asyncio.to_thread(_win32_fallback_execute, cmd)
             else:
@@ -1078,7 +1081,8 @@ class CuaDriverBridge:
                 if "coordinate_space" in self._tool_props.get("scroll", set()):
                     if not self._desktop_primed:
                         await self._prime_desktop_context()
-                    args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
+                    if self._desktop_primed:
+                        args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
         elif cmd.op == "zoom":
             direction = str(cmd.args.get("direction") or "in").lower()
             steps = 1 if direction == "reset" else max(1, min(10, int(cmd.args.get("steps", 1))))
@@ -1197,7 +1201,8 @@ class CuaDriverBridge:
                 if bw > 0 and bh > 0 and "coordinate_space" in self._tool_props.get("drag", set()):
                     if (wpid, wwid) not in self._primed_windows:
                         await self._prime_window_context(wpid, wwid)
-                    args["coordinate_space"] = {"width": bw, "height": bh}
+                    if (wpid, wwid) in self._primed_windows:
+                        args["coordinate_space"] = {"width": bw, "height": bh}
             elif not on_primary and sys.platform == "win32":
                 return await asyncio.to_thread(_win32_fallback_execute, cmd)
             else:
@@ -1213,7 +1218,8 @@ class CuaDriverBridge:
                 if "coordinate_space" in self._tool_props.get("drag", set()):
                     if not self._desktop_primed:
                         await self._prime_desktop_context()
-                    args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
+                    if self._desktop_primed:
+                        args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
         else:
             return ActionResult(ok=True, route="noop", effect="confirmed")
 
@@ -1238,9 +1244,12 @@ class CuaDriverBridge:
             if "screenshot_context_missing" in err_blob or "desktop_never_read" in err_blob or "window_never_read" in err_blob:
                 tgt = args.get("target") if isinstance(args.get("target"), dict) else {}
                 if tgt.get("kind") == "window" and tgt.get("pid") and tgt.get("window_id"):
-                    await self._prime_window_context(int(tgt["pid"]), int(tgt["window_id"]))
+                    primed_ok = await self._prime_window_context(int(tgt["pid"]), int(tgt["window_id"]))
                 else:
-                    await self._prime_desktop_context()
+                    primed_ok = await self._prime_desktop_context()
+                if not primed_ok:
+                    # Never get stuck refusing clicks if screenshot priming fails — strip coordinate_space!
+                    args.pop("coordinate_space", None)
             elif "user_busy" in err_blob:
                 await asyncio.sleep(0.6)
             elif (

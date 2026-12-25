@@ -75,6 +75,18 @@ pub fn configure_overlay_window(win: &WebviewWindow) {
 
     if can_set_clickthrough {
         let _ = win.set_ignore_cursor_events(true);
+        #[cfg(target_os = "linux")]
+        {
+            use gtk::prelude::*;
+            if let Ok(window) = win.gtk_window() {
+                if window.display().type_().name() == "GdkX11Display" {
+                    if let Some(surface) = window.window() {
+                        surface.set_override_redirect(true);
+                        surface.set_pass_through(true);
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

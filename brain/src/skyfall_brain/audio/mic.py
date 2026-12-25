@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 import concurrent.futures
+import importlib.util
 import math
 import os
 import shutil
@@ -349,16 +350,19 @@ def _pick_sounddevice_input_sync(sd: object) -> tuple[int | None, int]:
 
 
 def detect_mic_backend() -> str | None:
-    """Return the name of the first usable local microphone capture backend."""
+    """Return the name of the first usable local microphone capture backend.
+
+    CRITICAL on Windows: uses `find_spec` instead of `import sounddevice` so PortAudio
+    (`Pa_Initialize` / Windows WASAPI COM) is NEVER initialized on the main thread!
+    """
     if sys.platform.startswith("linux"):
         if shutil.which("parecord"):
             return "parecord"
         if shutil.which("arecord"):
             return "arecord"
     try:
-        import sounddevice  # type: ignore[import-not-found]  # noqa: F401
-
-        return "sounddevice"
+        if "sounddevice" in sys.modules or importlib.util.find_spec("sounddevice") is not None:
+            return "sounddevice"
     except Exception:
         pass
     if shutil.which("parecord"):
@@ -437,7 +441,7 @@ def _list_sounddevice_inputs_sync(sd: object, max_devices: int = 3) -> list[tupl
     return [(idx, sr) for _k, (_hr, idx, sr) in ordered[:max_devices]]
 
 
-def list_audio_inputs() -> list[dict[str, str]]:
+def list_audio_inputs(*, refresh: bool = False) -> list[dict[str, str]]:
     """Enumerate available input microphones across Windows, Linux (PulseAudio/ALSA), and macOS.
 
     Returns stable IDs (`auto`, `pa:<source>`, `alsa:<dev>`, `sd:<device_name>`) so the user
@@ -522,11 +526,13 @@ def list_audio_inputs() -> list[dict[str, str]]:
             pass
 
     try:
-        import sounddevice as sd  # type: ignore[import-not-found]
+        def _enum_sd() -> tuple[str | None, list[dict[str, str]]]:
+            import sounddevice as sd  # type: ignore[import-not-found]
 
-        def _enum_sd() -> list[dict[str, str]]:
             rows: list[dict[str, str]] = []
-            _refresh_portaudio_sync(sd)
+            auto_detail: str | None = None
+            if refresh:
+                _refresh_portaudio_sync(sd)
             devices = sd.query_devices()
             try:
                 hostapis = sd.query_hostapis()
@@ -537,7 +543,7 @@ def list_audio_inputs() -> list[dict[str, str]]:
             if 0 <= os_def_idx < len(devices):
                 def_name = str(devices[os_def_idx].get("name") or "").strip()
                 if def_name:
-                    out[0]["detail"] = f"Follows system default · {def_name}"
+                    auto_detail = f"Follows system default · {def_name}"
             picked = _list_sounddevice_inputs_sync(sd, max_devices=12)
             seen_ids: set[str] = set()
             for idx, sr in picked:
@@ -557,9 +563,12 @@ def list_audio_inputs() -> list[dict[str, str]]:
                     parts.append("System default")
                 detail = " · ".join(parts)
                 rows.append({"id": dev_id, "label": name, "detail": detail})
-            return rows
+            return auto_detail, rows
 
-        out.extend(_run_pa_sync(_enum_sd))
+        auto_det, sd_rows = _run_pa_sync(_enum_sd)
+        if auto_det:
+            out[0]["detail"] = auto_det
+        out.extend(sd_rows)
     except Exception:
         pass
 
@@ -728,7 +737,7 @@ class MicRecorder:
         heard_speech = False
         speech_started = False
         speech_ms = 0.0
-        noise_floor = min(0.006, speech_threshold * 0.6)
+        noise_floor = min(0.001, speech_threshold * 0.25)
         last_voice_at = started_at
 
         while not self._stop_event.is_set():
@@ -750,7 +759,7 @@ class MicRecorder:
                 await on_level(rms)
 
             # Never absorb voice-level frames (>= 0.010) into noise_floor; cap noise_floor <= 0.015.
-            adaptive_thresh = max(speech_threshold, min(0.06, noise_floor * 2.0 + 0.004))
+            adaptive_thresh = max(speech_threshold, min(0.05, noise_floor * 2.5 + 0.003))
             if rms >= adaptive_thresh:
                 if not speech_started:
                     speech_started = True
@@ -796,21 +805,30 @@ class MicRecorder:
         require_speech: bool,
     ) -> bytes:
         global _ACTIVE_SD_STREAMS
-        import sounddevice as sd  # type: ignore[import-not-found]
 
-        # Build prioritized single-device candidate list (never race noisy secondary monitor/webcam
-        # mics simultaneously against a clean OS default headset mic!):
+        # Build prioritized single-device candidate list strictly on the dedicated PortAudio thread
+        # (so `import sounddevice` / `Pa_Initialize()` / Windows WASAPI COM run on the exact same
+        # thread as `RawInputStream.start()` and `close()`, eliminating PaErrorCode -9999!).
         # 1. Explicit user-selected microphone (`sd:<name>`) takes absolute priority.
         # 2. Otherwise OS default input (WASAPI on Windows / Core Audio on macOS) — matches
         #    Ubuntu's `parecord @DEFAULT_SOURCE@` behavior and opens 1 stream in ~15ms!
-        # 3. Secondary devices are ONLY tried if the primary device fails to open or delivers 0 bytes.
+        # 3. Right behind the primary device, add SAME-physical-mic alternate host APIs (MME / DS)
+        #    so if WASAPI ever fails (exclusive mode / driver quirk), we stay on the user's headset
+        #    instead of jumping to a secondary monitor/webcam mic!
+        # 4. Other physical devices are ONLY tried if all host APIs for the primary device fail.
         def _resolve_candidates_sync(refresh: bool = False) -> tuple[list[tuple[int | None, int]], list[dict]]:
+            import sounddevice as sd  # type: ignore[import-not-found]
+
             if refresh:
                 _refresh_portaudio_sync(sd)
             try:
                 all_devs = list(sd.query_devices())
             except Exception:
                 all_devs = []
+            try:
+                hostapis = list(sd.query_hostapis())
+            except Exception:
+                hostapis = []
             cands: list[tuple[int | None, int]] = []
             seen_idx: set[int | None] = set()
 
@@ -819,12 +837,38 @@ class MicRecorder:
                     seen_idx.add(item[0])
                     cands.append(item)
 
+            def _add_same_physical_fallbacks(primary_idx: int | None) -> None:
+                if not isinstance(primary_idx, int) or not (0 <= primary_idx < len(all_devs)):
+                    return
+                p_key = " ".join(str(all_devs[primary_idx].get("name") or "").lower().split())[:24]
+                if not p_key:
+                    return
+                same_alts: list[tuple[int, int, int]] = []
+                for idx, d in enumerate(all_devs):
+                    if idx in seen_idx or int(d.get("max_input_channels") or 0) <= 0:
+                        continue
+                    hi = int(d.get("hostapi") or 0)
+                    hname = str(hostapis[hi].get("name") or "").lower() if 0 <= hi < len(hostapis) else ""
+                    if "wdm-ks" in hname:
+                        continue
+                    nm = " ".join(str(d.get("name") or "").lower().split())
+                    if nm.startswith(p_key) or p_key.startswith(nm[:24]):
+                        sr = int(round(float(d.get("default_samplerate") or SAMPLE_RATE)))
+                        rank = 0 if "mme" in hname else (1 if "directsound" in hname else 2)
+                        same_alts.append((rank, idx, sr if sr >= 8000 else SAMPLE_RATE))
+                same_alts.sort(key=lambda t: t[0])
+                for _r, idx, sr in same_alts:
+                    _add((idx, sr))
+
             explicit_pref = self.preferred_device if self.preferred_device not in ("", "auto") else ""
+            primary_choice: tuple[int | None, int] | None = None
             if explicit_pref:
-                _add(_resolve_preferred_sd_device_sync(sd, explicit_pref))
+                primary_choice = _resolve_preferred_sd_device_sync(sd, explicit_pref)
             else:
-                # Always respect current OS default mic first (e.g. user's headset!)
-                _add(_os_default_sd_input_sync(sd))
+                primary_choice = _os_default_sd_input_sync(sd)
+            if primary_choice is not None:
+                _add(primary_choice)
+                _add_same_physical_fallbacks(primary_choice[0])
             for idx, sr in _list_sounddevice_inputs_sync(sd, 6):
                 _add((idx, sr))
             if not cands:
@@ -846,6 +890,8 @@ class MicRecorder:
             sr: int,
             raw_chunks: deque[bytes],
         ) -> tuple[object, int] | None:
+            import sounddevice as sd  # type: ignore[import-not-found]
+
             # Keep the PortAudio C callback 100% minimal (zero numpy/asyncio work in audio thread!)
             def _cb(indata: bytes, _frames: int, _t: object, _status: object) -> None:
                 raw_chunks.append(bytes(indata))
@@ -914,7 +960,7 @@ class MicRecorder:
             heard_speech = False
             speech_started = False
             speech_ms = 0.0
-            noise_floor = min(0.006, speech_threshold * 0.6)
+            noise_floor = min(0.001, speech_threshold * 0.25)
             last_voice_at = started_at
             total_raw_bytes = 0
             switched_fallback = False
@@ -978,7 +1024,7 @@ class MicRecorder:
                     await on_level(rms)
 
                 # Never absorb speech-level frames (>= 0.010) into noise_floor; cap noise_floor <= 0.015.
-                adaptive_thresh = max(speech_threshold, min(0.06, noise_floor * 2.0 + 0.004))
+                adaptive_thresh = max(speech_threshold, min(0.05, noise_floor * 2.5 + 0.003))
                 if rms >= adaptive_thresh:
                     if not speech_started:
                         speech_started = True

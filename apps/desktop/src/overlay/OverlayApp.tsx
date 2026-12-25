@@ -286,6 +286,14 @@ export const OverlayApp: React.FC = () => {
           setSomPoints(pts);
           break;
         }
+        case "voice.listening": {
+          if (!Boolean(d.active) && cursorStateRef.current === "listening") {
+            setCursorState("idle");
+            setStatusLabel("");
+            setMicLevel(0);
+          }
+          break;
+        }
         case "voice.level": {
           setMicLevel(Math.max(0, Math.min(1, Number(d.level || 0))));
           break;
@@ -310,7 +318,25 @@ export const OverlayApp: React.FC = () => {
         setCursorState("idle");
         setStatusLabel("");
         setMicLevel(0);
+        setParked(false);
       }
+    });
+
+    // Immediate hard reset on double-Esc or bar hide (clears stuck cursor/bubbles in <16ms!)
+    const unlistenForceIdle = listen("skyfall://force-idle", () => {
+      flightRef.current = null;
+      stopFlightLoop();
+      setArrived(null);
+      setAngleDeg(0);
+      setParked(false);
+      setCursorState("idle");
+      setStatusLabel("");
+      setMicLevel(0);
+      setBubbleTargetText("");
+      setBubbleVisibleLen(0);
+      setTranscriptText("");
+      setInks([]);
+      setSomPoints([]);
     });
 
     return () => {
@@ -322,6 +348,7 @@ export const OverlayApp: React.FC = () => {
       }
       unlistenMicPromise.then((fn) => fn());
       unlistenVoiceIntent.then((fn) => fn());
+      unlistenForceIdle.then((fn) => fn());
     };
   }, []);
 
@@ -401,26 +428,28 @@ export const OverlayApp: React.FC = () => {
         <div key={r.id} className="sf-click-ripple" style={{ left: localX(r.x), top: localY(r.y) }} />
       ))}
 
-      {/* Stalkless Cursor + Compact Frosted Status Pill */}
-      <div
-        className="sf-cursor-anchor"
-        style={{ transform: `translate3d(${cursorX}px, ${cursorY}px, 0)` }}
-      >
-        <CloudCursor state={cursorState} angleDeg={angleDeg} clicking={clicking} micLevel={micLevel} />
+      {/* Stalkless Cursor + Compact Frosted Status Pill (NEVER rendered when idle!) */}
+      {(cursorState !== "idle" || parked) && (
+        <div
+          className="sf-cursor-anchor"
+          style={{ transform: `translate3d(${cursorX}px, ${cursorY}px, 0)` }}
+        >
+          <CloudCursor state={cursorState} angleDeg={angleDeg} clicking={clicking} micLevel={micLevel} />
 
-        {cursorState !== "idle" && statusLabel && (
-          <div className="sf-status-pill">
-            {cursorState === "listening" ? (
-              <span className="sf-listen-dot" />
-            ) : (
-              <span className="sf-stop-indicator">
-                <span className="sf-stop-square" />
-              </span>
-            )}
-            <span className="sf-status-text">{statusLabel}</span>
-          </div>
-        )}
-      </div>
+          {cursorState !== "idle" && statusLabel && (
+            <div className="sf-status-pill">
+              {cursorState === "listening" ? (
+                <span className="sf-listen-dot" />
+              ) : (
+                <span className="sf-stop-indicator">
+                  <span className="sf-stop-square" />
+                </span>
+              )}
+              <span className="sf-status-text">{statusLabel}</span>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Live user voice transcript pill */}
       {transcriptText && (

@@ -651,6 +651,7 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                                             if let Ok(mut guard) = app.state::<BrainState>().voice_listening.lock() {
                                                 *guard = false;
                                             }
+                                            let _ = app.emit("skyfall://force-idle", ());
                                             if let Some(win) = app.get_webview_window("main") {
                                                 let _ = win.hide();
                                             }
@@ -677,6 +678,55 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                 }
             }
             tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_double_esc_watcher(app: AppHandle) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+    }
+    std::thread::spawn(move || {
+        const VK_ESCAPE: i32 = 0x1B;
+        // Flush any stale historical press bit on startup
+        unsafe {
+            let _ = GetAsyncKeyState(VK_ESCAPE);
+        }
+        let mut was_down = false;
+        let mut last_press: Option<std::time::Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let state = unsafe { GetAsyncKeyState(VK_ESCAPE) } as u16;
+            let down = (state & 0x8000) != 0;
+            let tapped_since = (state & 0x0001) != 0;
+            let edge = (down && !was_down) || (!was_down && !down && tapped_since);
+            if edge {
+                let now = std::time::Instant::now();
+                if let Some(prev) = last_press {
+                    if now.duration_since(prev) <= Duration::from_millis(700) {
+                        last_press = None;
+                        if let Ok(mut guard) = app.state::<BrainState>().voice_listening.lock() {
+                            *guard = false;
+                        }
+                        let _ = app.emit("skyfall://force-idle", ());
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.hide();
+                        }
+                        let _ = dispatch_brain_json(
+                            &app,
+                            "input.cancel",
+                            json!({ "reason": "rust_double_escape" }),
+                        );
+                    } else {
+                        last_press = Some(now);
+                    }
+                } else {
+                    last_press = Some(now);
+                }
+            }
+            was_down = down;
         }
     });
 }
@@ -770,6 +820,8 @@ pub fn run() {
             };
             let _ = register_shortcuts_from_config(app.handle(), &default_sc);
             spawn_ws_bridge(app.handle().clone(), port);
+            #[cfg(target_os = "windows")]
+            spawn_windows_double_esc_watcher(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -1219,7 +1219,7 @@ def test_v0224_cached_grid_short_cap_settle_and_1280_escalation(monkeypatch):
 
         sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=_ErrThenOkDriver(), frames=FrameRingBuffer())
         await sky.handle_utterance("click the tiny button")
-        assert seen_edges == [1280, 1920, 1280]
+        assert seen_edges == [loop_mod.DEFAULT_CAPTURE_EDGE, loop_mod.HIGH_RES_CAPTURE_EDGE, loop_mod.DEFAULT_CAPTURE_EDGE]
 
     asyncio.run(_run_scale())
 
@@ -1479,8 +1479,8 @@ def test_v0225_speculative_done_does_not_abort_after_step_error(monkeypatch):
         drv = _FailFirstClickDriver()
         sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=drv, frames=FrameRingBuffer())
         await sky.handle_utterance("search hello")
-        # Must NOT have aborted after Step 1's failed click! Must re-observe at 1920px and finish on Step 2.
-        assert seen_edges == [1280, 1920]
+        # Must NOT have aborted after Step 1's failed click! Must re-observe at high-res and finish on Step 2.
+        assert seen_edges == [loop_mod.DEFAULT_CAPTURE_EDGE, loop_mod.HIGH_RES_CAPTURE_EDGE]
         assert drv.ops.count("click") == 2
 
     asyncio.run(_run())
@@ -1650,12 +1650,131 @@ def test_v0226_auto_mic_uses_os_default_headset_not_noisy_secondary(monkeypatch)
         assert len(pcm) > 0
         assert [d for d, _sr, _ch in opened_devices] == [1]
 
-        # 4. Only if the OS default device fails to open does it fail over to secondary dev=2
+        # 4. If WASAPI headset (dev=1) fails, falls back to SAME physical headset via MME (dev=0)
+        #    before ever touching the secondary Dell monitor (dev=2)!
         opened_devices.clear()
         fail_dev_ids.add(1)
         rec2 = mic_mod.MicRecorder(preferred_device="auto")
         pcm2 = await rec2.record(max_seconds=0.30, silence_seconds=0.10, no_speech_timeout=1.0, speech_threshold=0.008, min_speech_ms=80.0, require_speech=True)
         assert len(pcm2) > 0
+        assert [d for d, _sr, _ch in opened_devices] == [0]
+
+        # 5. Only if ALL host APIs for the headset fail does it fail over to secondary dev=2
+        opened_devices.clear()
+        fail_dev_ids.add(0)
+        rec3 = mic_mod.MicRecorder(preferred_device="auto")
+        pcm3 = await rec3.record(max_seconds=0.30, silence_seconds=0.10, no_speech_timeout=1.0, speech_threshold=0.008, min_speech_ms=80.0, require_speech=True)
+        assert len(pcm3) > 0
         assert [d for d, _sr, _ch in opened_devices] == [2]
 
     asyncio.run(_run())
+
+
+def test_v0227_cursor_context_skip_redundant_glide_and_unprimed_coord_space(monkeypatch):
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.driver import cua_bridge as cb
+    from skyfall_brain.esc_watcher import DoubleEscapeWatcher
+    from skyfall_brain.providers.base import StreamTiming
+
+    # 1. Model receives `Cursor currently at: (gx, gy)` context and skips redundant cursor.move
+    #    glides when already resting within <=14px of the next target button!
+    seen_prompts: list[str] = []
+    emitted_moves: list[tuple[int, int]] = []
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *a, **kw: None)
+    monkeypatch.setattr(loop_mod, "STEP_SETTLE_SEC", 0.0)
+    monkeypatch.setattr(loop_mod, "_get_os_cursor_pos", lambda: (960, 540))
+
+    class _TwoClickSameSpotProvider:
+        name = "fake:cursor-ctx"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            seen_prompts.append(messages[-1].content)
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            # Two clicks on essentially the same button (500,500) -> (502,501)
+            yield "click 500 500 left\nclick 502 501 left\ndone\n"
+            self.timing.mark_done()
+
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: _TwoClickSameSpotProvider())
+
+    async def _run_cursor_ctx():
+        async def emit(ev, data):
+            if ev == "cursor.move":
+                emitted_moves.append((int(data["x"]), int(data["y"])))
+
+        drv = _BackgroundNeedsForegroundDriver()
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=drv, frames=FrameRingBuffer())
+        await sky.handle_utterance("click the button twice")
+        assert any("Cursor currently at:" in p for p in seen_prompts)
+        # First click moves cursor onto the button; second click (4px away) skips redundant glide!
+        assert len(emitted_moves) == 1
+
+    asyncio.run(_run_cursor_ctx())
+
+    # 2. If desktop screenshot priming fails, cua_bridge never attaches coordinate_space (preventing
+    #    cua-driver 0.86.0 `screenshot_context_missing` refusals on Linux/headless/locked sessions!)
+    class _UnprimableBridge(CuaDriverBridge):
+        def __init__(self) -> None:
+            super().__init__(dry_fallback=True)
+            self.connected = True
+            self.screen_width = 1920
+            self.screen_height = 1080
+            self._tools = {"click", "get_desktop_state"}
+            self._tool_props = {"click": {"x", "y", "button", "coordinate_space", "target", "delivery_mode"}}
+            self.click_payloads: list[dict[str, Any]] = []
+
+        async def call_tool(self, name: str, arguments: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+            if name == "get_desktop_state":
+                return {"isError": True, "structuredContent": {"code": "tool_invocation_failed"}}
+            if name == "click":
+                self.click_payloads.append(dict(arguments))
+                if "coordinate_space" in arguments:
+                    return {"isError": True, "structuredContent": {"code": "screenshot_context_missing"}}
+                return {"structuredContent": {"route": "global_input", "effect": "confirmed"}}
+            return {}
+
+    async def _run_unprimable():
+        b = _UnprimableBridge()
+        res = await b.execute(parse_line("click 400 400 left"), delivery_mode="foreground")  # type: ignore[arg-type]
+        assert res.ok is True
+        assert len(b.click_payloads) == 1
+        assert "coordinate_space" not in b.click_payloads[0]
+
+    asyncio.run(_run_unprimable())
+
+    # 3. DoubleEscapeWatcher catches ultra-fast Escape taps via Win32 LSB (0x0001) even between polls
+    fired: list[bool] = []
+
+    class _FastTapPoller:
+        available = True
+
+        def __init__(self) -> None:
+            self.seq = [(False, False), (False, True), (False, False), (False, True), (False, False)]
+
+        def poll_escape(self):
+            return self.seq.pop(0) if self.seq else (False, False)
+
+        def close(self) -> None:
+            pass
+
+    async def _run_esc():
+        async def _on_esc():
+            fired.append(True)
+
+        w = DoubleEscapeWatcher(_on_esc, window_s=0.70, poll_s=0.005)
+        w._poller = _FastTapPoller()  # type: ignore[assignment]
+        t = asyncio.create_task(w._run())
+        await asyncio.sleep(0.06)
+        t.cancel()
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+        assert fired == [True]
+
+    asyncio.run(_run_esc())

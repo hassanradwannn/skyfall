@@ -31,6 +31,8 @@ class _EscapeKeyPoller:
         if sys.platform == "win32":
             try:
                 self._user32 = ctypes.windll.user32
+                # Flush any stale historical LSB (0x0001) on Escape at startup
+                self._user32.GetAsyncKeyState(0x1B)
                 self._mode = "win32"
             except Exception:
                 pass
@@ -69,21 +71,29 @@ class _EscapeKeyPoller:
     def available(self) -> bool:
         return self._mode != "none"
 
-    def is_escape_down(self) -> bool:
+    def poll_escape(self) -> tuple[bool, bool]:
+        """Return `(is_down_now, was_pressed_since_last_poll)`."""
         try:
             if self._mode == "win32" and self._user32 is not None:
-                return bool(self._user32.GetAsyncKeyState(0x1B) & 0x8000)
+                st = int(self._user32.GetAsyncKeyState(0x1B))
+                return bool(st & 0x8000), bool(st & 0x0001)
             if self._mode == "x11" and self._x11 is not None and self._display:
                 keys = (ctypes.c_char * 32)()
                 self._x11.XQueryKeymap(self._display, keys)
                 byte_val = keys[self._esc_keycode // 8][0]
-                return bool(byte_val & (1 << (self._esc_keycode % 8)))
+                down = bool(byte_val & (1 << (self._esc_keycode % 8)))
+                return down, False
             if self._mode == "macos" and self._cg is not None:
                 # kCGEventSourceStateCombinedSessionState = 0, kVK_Escape = 53
-                return bool(self._cg.CGEventSourceKeyState(0, 53))
+                down = bool(self._cg.CGEventSourceKeyState(0, 53))
+                return down, False
         except Exception:
-            return False
-        return False
+            return False, False
+        return False, False
+
+    def is_escape_down(self) -> bool:
+        down, _ = self.poll_escape()
+        return down
 
     def close(self) -> None:
         if self._mode == "x11" and self._x11 is not None and self._display:
@@ -102,8 +112,8 @@ class DoubleEscapeWatcher:
         self,
         on_double_escape: Callable[[], Awaitable[None]],
         *,
-        window_s: float = 0.55,
-        poll_s: float = 0.025,
+        window_s: float = 0.70,
+        poll_s: float = 0.020,
     ) -> None:
         self._cb = on_double_escape
         self._window_s = window_s
@@ -134,8 +144,9 @@ class DoubleEscapeWatcher:
         was_down = False
         last_press_at = 0.0
         while True:
-            down = self._poller.is_escape_down()
-            if down and not was_down:
+            down, tapped_since_last = self._poller.poll_escape()
+            pressed_edge = (down and not was_down) or (not was_down and not down and tapped_since_last)
+            if pressed_edge:
                 now = time.monotonic()
                 if last_press_at > 0 and (now - last_press_at) <= self._window_s:
                     last_press_at = 0.0

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "skyfall-brain"
-version = "0.2.26"
+version = "0.2.27"
 description = "Cross-platform Skydive-class desktop agent brain with universal vendor:model + Antigravity providers, streaming DSL execution, and cua-driver integration."
 license = { text = "MIT" }
 requires-python = ">=3.11"
