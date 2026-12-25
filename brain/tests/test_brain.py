@@ -1063,6 +1063,17 @@ def test_discovery_checks_google_antigravity_namespace(monkeypatch):
     assert statuses["antigravity-sdk"].ready is True
     assert "Ready" in statuses["antigravity-sdk"].detail
 
+    # Must NOT raise ModuleNotFoundError when parent `google` package is absent
+    def _missing_parent(name: str, package=None):
+        if name == "google.antigravity":
+            raise ModuleNotFoundError("No module named 'google'")
+        return None
+
+    monkeypatch.setattr(importlib.util, "find_spec", _missing_parent)
+    statuses_absent = discovery._discover_sync_providers(cfg)
+    assert statuses_absent["antigravity-sdk"].ready is False
+    assert "not installed" in statuses_absent["antigravity-sdk"].detail.lower()
+
 
 def test_context_trimming_always_pins_original_request_and_steers(monkeypatch):
     from skyfall_brain import loop as loop_mod

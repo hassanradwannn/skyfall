@@ -81,6 +81,13 @@ async def _probe_openai_local(vendor: str, base_url: str, label: str) -> Provide
     return ProviderStatus(vendor, False, f"{label} not running", root)
 
 
+def _has_module(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
 def _discover_sync_providers(config: Any) -> dict[str, ProviderStatus]:
     out: dict[str, ProviderStatus] = {}
 
@@ -94,10 +101,7 @@ def _discover_sync_providers(config: Any) -> dict[str, ProviderStatus]:
     )
 
     # 2. Antigravity Python SDK (`google-antigravity` installs under `google.antigravity`)
-    sdk_installed = (
-        importlib.util.find_spec("google.antigravity") is not None
-        or importlib.util.find_spec("google_antigravity") is not None
-    )
+    sdk_installed = _has_module("google.antigravity") or _has_module("google_antigravity")
     gemini_key = bool(config.api_key("gemini"))
     if sdk_installed and gemini_key:
         out["antigravity-sdk"] = ProviderStatus("antigravity-sdk", True, "Ready (SDK + key)")
