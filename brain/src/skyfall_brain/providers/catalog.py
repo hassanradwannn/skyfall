@@ -204,6 +204,12 @@ def parse_agy_models_output(raw: str) -> list[ModelEntry]:
 
 
 async def list_models_for_vendor(vendor: str, config: Config) -> ModelListResult:
+    res = await _list_models_raw(vendor, config)
+    res.models = collapse_effort_variants(res.models)
+    return res
+
+
+async def _list_models_raw(vendor: str, config: Config) -> ModelListResult:
     v = vendor.strip().lower()
     if v == "fake":
         return ModelListResult("fake", [ModelEntry("demo", "Offline Scripted Demo")], "live", "Built-in demo")

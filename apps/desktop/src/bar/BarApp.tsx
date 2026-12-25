@@ -66,6 +66,7 @@ export const BarApp: React.FC = () => {
   const listeningRef = useRef(false);
   const connectedRef = useRef(false);
   const diagnosticsRef = useRef<DiagnosticsState | null>(null);
+  const pendingPatchesRef = useRef<Record<string, unknown>[]>([]);
   const heardClearTimer = useRef<number | null>(null);
   const lastEscRef = useRef<number>(0);
 
@@ -194,6 +195,10 @@ export const BarApp: React.FC = () => {
       const ok = Boolean(ev.payload);
       setConnected(ok);
       if (ok) {
+        const queued = pendingPatchesRef.current.splice(0);
+        for (const patch of queued) {
+          invoke("send_brain_event", { eventType: "settings.update", data: patch }).catch(() => {});
+        }
         invoke("send_brain_event", { eventType: "session.sync", data: {} }).catch(() => {});
       }
     });
@@ -257,10 +262,15 @@ export const BarApp: React.FC = () => {
     if (patch.onboarded === true) {
       window.localStorage.setItem("skyfall_onboarded", "1");
     }
-    await invoke("send_brain_event", {
-      eventType: "settings.update",
-      data: patch,
-    }).catch(() => {});
+    try {
+      await invoke("send_brain_event", {
+        eventType: "settings.update",
+        data: patch,
+      });
+    } catch {
+      // Queue until Brain WebSocket connects so early onboarding choices are never lost
+      pendingPatchesRef.current.push(patch);
+    }
   };
 
   const sendCommand = async (textOverride?: string) => {
@@ -386,6 +396,8 @@ export const BarApp: React.FC = () => {
     return (
       <OnboardingFlow
         settings={settings}
+        diagnostics={diagnostics}
+        connected={connected}
         modelCatalogs={modelCatalogs}
         onFetchModels={fetchModels}
         onSavePatch={savePatch}

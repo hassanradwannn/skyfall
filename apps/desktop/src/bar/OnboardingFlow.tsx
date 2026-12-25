@@ -9,6 +9,7 @@ import {
   PROVIDER_FAMILIES,
   splitProviderSpec,
   type CursorPace,
+  type DiagnosticsState,
   type EffortLevel,
   type ExecutionMode,
   type LiveModelCatalog,
@@ -17,6 +18,8 @@ import {
 
 interface OnboardingFlowProps {
   settings: SkyfallSettings;
+  diagnostics: DiagnosticsState | null;
+  connected: boolean;
   modelCatalogs: Record<string, LiveModelCatalog>;
   onFetchModels: (vendor: string) => void;
   onSavePatch: (patch: Record<string, unknown>) => Promise<void>;
@@ -24,10 +27,10 @@ interface OnboardingFlowProps {
   onFinish: () => void;
 }
 
-const ONBOARD_VENDORS = ["antigravity", "chatgpt", "gemini", "openai", "ollama", "fake"];
-
 export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   settings,
+  diagnostics,
+  connected,
   modelCatalogs,
   onFetchModels,
   onSavePatch,
@@ -40,10 +43,24 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   const [model, setModel] = useState(initial.model || "hydrogen");
   const [effort, setEffort] = useState<EffortLevel>(settings.effort || "low");
   const [apiKeyInput, setApiKeyInput] = useState("");
-  const [mode, setMode] = useState<ExecutionMode>(settings.mode || "background");
+  const [mode, setMode] = useState<ExecutionMode>(settings.mode || "drive");
   const [pace, setPace] = useState<CursorPace>(settings.cursor_pace || "balanced");
   const [speakReplies, setSpeakReplies] = useState(settings.speak_replies);
   const [tested, setTested] = useState(false);
+  const [userPickedVendor, setUserPickedVendor] = useState(false);
+
+  // Auto-select the first ready provider on clean installs (e.g. Antigravity -> ChatGPT -> Ollama)
+  useEffect(() => {
+    if (userPickedVendor || !diagnostics?.providers) return;
+    if (diagnostics.providers[vendor]?.ready) return;
+    const preferredOrder = ["antigravity", "chatgpt", "ollama", "lmstudio", "gemini", "openai", "anthropic", "openrouter"];
+    const firstReady = preferredOrder.find((v) => diagnostics.providers?.[v]?.ready);
+    if (firstReady) {
+      setVendor(firstReady);
+      const fam = PROVIDER_FAMILIES.find((f) => f.vendor === firstReady);
+      if (fam?.models.length) setModel(fam.models[0].id);
+    }
+  }, [diagnostics, userPickedVendor]);
 
   const family = PROVIDER_FAMILIES.find((f) => f.vendor === vendor) || PROVIDER_FAMILIES[0];
   const liveCatalog = modelCatalogs[vendor];
@@ -62,6 +79,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   }, [liveCatalog]);
 
   const selectVendor = (v: string) => {
+    setUserPickedVendor(true);
     setVendor(v);
     const fam = PROVIDER_FAMILIES.find((f) => f.vendor === v);
     if (fam && fam.models.length > 0) {
@@ -139,26 +157,25 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             <h2>Choose your AI provider</h2>
             <p className="sf-muted">Pick a provider, model, and reasoning effort. You can change this anytime.</p>
 
-            <div className="sf-list">
-              {PROVIDER_FAMILIES.filter((f) => ONBOARD_VENDORS.includes(f.vendor)).map((f) => (
-                <button
-                  key={f.vendor}
-                  type="button"
-                  className={`sf-row-btn ${vendor === f.vendor ? "selected" : ""}`}
-                  onClick={() => selectVendor(f.vendor)}
-                >
-                  <div>
-                    <div className="sf-row-title">{f.name}</div>
-                    <div className="sf-row-sub">{f.subtitle}</div>
-                  </div>
-                  {vendor === f.vendor && (
-                    <span className="sf-active-tag">
-                      <span className="sf-zenith-dot" />
-                      Selected
-                    </span>
-                  )}
-                </button>
-              ))}
+            <div className="sf-field">
+              <label>Provider</label>
+              <CustomSelect
+                value={vendor}
+                placeholder="Select a provider…"
+                searchPlaceholder="Filter providers…"
+                options={PROVIDER_FAMILIES.map((f) => {
+                  const status = diagnostics?.providers?.[f.vendor];
+                  return {
+                    id: f.vendor,
+                    label: f.name,
+                    subtitle: f.subtitle,
+                    badge: status?.detail,
+                    badgeReady: status?.ready,
+                  };
+                })}
+                onChange={selectVendor}
+              />
+              <div className="sf-hint">{family.subtitle}</div>
             </div>
 
             <div className="sf-grid-2" style={{ marginTop: 12 }}>
@@ -179,6 +196,7 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                   value={model}
                   options={modelOptions}
                   loading={!liveCatalog && step === 1}
+                  searchPlaceholder="Filter models…"
                   onChange={setModel}
                 />
                 {liveCatalog?.note && <div className="sf-hint">{liveCatalog.note}</div>}
@@ -204,13 +222,25 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               )}
             </div>
 
+            {vendor === "antigravity" && diagnostics && !diagnostics.agy_cli_path && (
+              <div className="sf-install-callout" style={{ marginTop: 10 }}>
+                <strong>Antigravity CLI (agy) not found on this machine.</strong>
+                <span>Install it in terminal or pick another provider above:</span>
+                <code>
+                  {diagnostics.platform === "windows"
+                    ? "irm https://antigravity.google/cli/install.ps1 | iex"
+                    : "curl -fsSL https://antigravity.google/cli/install.sh | bash"}
+                </code>
+              </div>
+            )}
+
             {family.needsKey && (
               <div className="sf-field" style={{ marginTop: 8 }}>
                 <label>API key ({family.keyEnv})</label>
                 <input
                   type="password"
                   className="sf-input"
-                  placeholder="Stored locally in ~/.config/skyfall/settings.json"
+                  placeholder="Stored locally on this machine"
                   value={apiKeyInput}
                   onChange={(e) => setApiKeyInput(e.target.value)}
                 />
@@ -332,6 +362,11 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             Skip
           </button>
         )}
+
+        <div className="sf-sidebar-foot" style={{ border: "none", padding: 0 }}>
+          <span className={`sf-conn-dot ${connected ? "online" : ""}`} />
+          <span>{connected ? "Engine ready" : "Starting engine…"}</span>
+        </div>
 
         {step < 3 ? (
           <button type="button" className="sf-btn-primary" onClick={() => setStep(step + 1)}>
