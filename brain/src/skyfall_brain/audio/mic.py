@@ -56,6 +56,15 @@ def _downmix_to_mono_pcm16(raw: bytes, channels: int) -> bytes:
         return np.clip(mono, -32768.0, 32767.0).astype(np.int16).tobytes()
     except Exception:
         samples = struct.unpack_from(f"<{n_frames * channels}h", raw, 0)
+        if channels == 2:
+            left = samples[0::2]
+            right = samples[1::2]
+            l_pk = max((abs(v) for v in left), default=0)
+            r_pk = max((abs(v) for v in right), default=0)
+            if l_pk > r_pk * 4:
+                return struct.pack(f"<{len(left)}h", *left)
+            if r_pk > l_pk * 4:
+                return struct.pack(f"<{len(right)}h", *right)
         out = [sum(samples[i * channels : (i + 1) * channels]) // channels for i in range(n_frames)]
         return struct.pack(f"<{len(out)}h", *out)
 

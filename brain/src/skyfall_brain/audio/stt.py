@@ -26,17 +26,27 @@ def _normalize_quiet_pcm16(pcm16: bytes) -> bytes:
     without amplifying dead silence (`peak < 0.015`) or clipping loud speech."""
     if not pcm16 or len(pcm16) < 4:
         return pcm16
+    even_len = (len(pcm16) // 2) * 2
     try:
         import numpy as np  # type: ignore[import-not-found]
 
-        arr = np.frombuffer(pcm16[: (len(pcm16) // 2) * 2], dtype=np.int16).astype(np.float32) / 32768.0
+        arr = np.frombuffer(pcm16[:even_len], dtype=np.int16).astype(np.float32) / 32768.0
         peak = float(np.max(np.abs(arr))) if arr.size else 0.0
         if 0.015 <= peak < 0.35:
             gain = min(8.0, 0.65 / peak)
             arr = np.clip(arr * gain, -1.0, 1.0)
             return (arr * 32767.0).astype(np.int16).tobytes()
+        return pcm16
     except Exception:
-        pass
+        import struct
+
+        n = even_len // 2
+        samples = struct.unpack_from(f"<{n}h", pcm16, 0)
+        peak = max((abs(v) for v in samples), default=0) / 32768.0
+        if 0.015 <= peak < 0.35:
+            gain = min(8.0, 0.65 / peak)
+            scaled = [max(-32768, min(32767, int(round(v * gain)))) for v in samples]
+            return struct.pack(f"<{n}h", *scaled)
     return pcm16
 
 
