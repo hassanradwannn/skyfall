@@ -568,3 +568,55 @@ def test_linux_updater_command_env_never_triggers_orca(monkeypatch):
     monkeypatch.setattr(updater.sys, "platform", "linux")
     env = updater._command_env()
     assert env.get("CUA_DRIVER_RS_A11Y_ADVERTISE_MODE") == "is_enabled_only"
+
+
+def test_cua_bridge_supports_both_073_and_086_surfaces(monkeypatch):
+    from types import SimpleNamespace
+    from skyfall_brain.driver import cua_bridge
+
+    # 0.73.x surface has `hotkey`
+    b73 = CuaDriverBridge(dry_fallback=True)
+    b73._tools = {"click", "hotkey", "press_key", "scroll", "get_screen_size", "set_agent_cursor_enabled"}
+    tool, args = b73._hotkey_call(["ctrl", "="], {"session": "s1"})
+    assert tool == "hotkey" and args == {"session": "s1", "keys": ["ctrl", "="]}
+
+    # 0.86.0+ surface merges `hotkey` into `press_key` with `modifiers`
+    b86 = CuaDriverBridge(dry_fallback=True)
+    b86._tools = {"click", "press_key", "scroll", "set_agent_cursor"}
+    tool, args = b86._hotkey_call(["ctrl", "shift", "p"], {"session": "s1"})
+    assert tool == "press_key" and args == {"session": "s1", "key": "p", "modifiers": ["ctrl", "shift"]}
+    tool_s, args_s = b86._hotkey_call(["enter"], {"session": "s1"})
+    assert tool_s == "press_key" and args_s == {"session": "s1", "key": "enter"}
+
+    # Nested 0.86.0+ refusal error parsing & flat 0.73.x error parsing
+    code_new, msg_new = cua_bridge._extract_error_info({
+        "isError": True,
+        "structuredContent": {
+            "status": "refused",
+            "refusal": {"code": "background_unavailable", "message": "Window blocks background input"},
+        },
+    })
+    assert code_new == "background_unavailable" and "blocks background" in msg_new
+
+    code_old, msg_old = cua_bridge._extract_error_info({
+        "isError": True,
+        "structuredContent": {"code": "background_unavailable", "suggestion": "Retry in foreground"},
+    })
+    assert code_old == "background_unavailable" and "foreground" in msg_old
+
+    # Dynamic --legacy-mcp detection
+    cua_bridge._CUA_MCP_FLAGS_CACHE.clear()
+    monkeypatch.setattr(
+        cua_bridge.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(stdout="  --legacy-mcp  List the full registry", stderr=""),
+    )
+    assert cua_bridge._detect_cua_mcp_flags("/fake/cua-driver-086") == ["--legacy-mcp", "--no-overlay"]
+
+    cua_bridge._CUA_MCP_FLAGS_CACHE.clear()
+    monkeypatch.setattr(
+        cua_bridge.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(stdout="  --no-overlay  Disable overlay", stderr=""),
+    )
+    assert cua_bridge._detect_cua_mcp_flags("/fake/cua-driver-073") == ["--no-overlay"]

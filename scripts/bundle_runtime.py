@@ -154,6 +154,9 @@ def bundle_cua_driver(bin_out: Path) -> Path | None:
     shutil.copy2(found, dest)
     if os.name != "nt":
         dest.chmod(0o755)
+        wl = found.parent / "wayland-helper"
+        if wl.is_dir():
+            _copy_tree(wl, bin_out / "wayland-helper")
     print(f"--> Bundled cua-driver: {dest} ({dest.stat().st_size / 1_048_576:.1f} MB)", flush=True)
     return dest
 
@@ -164,6 +167,8 @@ def verify_bundle(brain_exe: Path | None, models_dir: Path, cua_bin: Path | None
     print("==> Verifying frozen skyfall-brain bundle...", flush=True)
     env = os.environ.copy()
     env["SKYFALL_MODELS_DIR"] = str(models_dir)
+    if sys.platform.startswith("linux"):
+        env["CUA_DRIVER_RS_A11Y_ADVERTISE_MODE"] = "is_enabled_only"
     if cua_bin and cua_bin.is_file():
         env["SKYFALL_CUA_DRIVER_BIN"] = str(cua_bin)
     proc = subprocess.run(

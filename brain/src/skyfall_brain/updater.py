@@ -448,6 +448,7 @@ class SkyfallUpdater:
             *argv,
             cwd=str(cwd),
             env=_command_env(),
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             **extra,

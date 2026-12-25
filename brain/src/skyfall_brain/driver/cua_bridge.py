@@ -42,6 +42,74 @@ _SHELL_APP_NAMES = {
 }
 
 
+_CUA_MCP_FLAGS_CACHE: dict[str, list[str]] = {}
+
+
+def _detect_cua_mcp_flags(exe: str) -> list[str]:
+    """Detect whether this `cua-driver` version needs `--legacy-mcp` (0.86.0+)
+    to expose the full individual-tool MCP registry alongside `--no-overlay`."""
+    cached = _CUA_MCP_FLAGS_CACHE.get(exe)
+    if cached is not None:
+        return list(cached)
+    flags = ["--no-overlay"]
+    try:
+        env = os.environ.copy()
+        if sys.platform.startswith("linux"):
+            env["CUA_DRIVER_RS_A11Y_ADVERTISE_MODE"] = "is_enabled_only"
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 4.0,
+            "check": False,
+            "env": env,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = 0x08000000
+        res = subprocess.run([exe, "mcp", "--help"], **kwargs)
+        help_txt = (res.stdout or "") + "\n" + (res.stderr or "")
+        if "--legacy-mcp" in help_txt:
+            flags = ["--legacy-mcp", "--no-overlay"]
+    except Exception:
+        pass
+    _CUA_MCP_FLAGS_CACHE[exe] = list(flags)
+    return list(flags)
+
+
+def _primary_monitor_size() -> tuple[int, int] | None:
+    try:
+        import mss  # type: ignore[import-not-found]
+
+        sct_cls = getattr(mss, "MSS", mss.mss)
+        with sct_cls() as sct:
+            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            w, h = int(mon.get("width") or 0), int(mon.get("height") or 0)
+            if w > 0 and h > 0:
+                return w, h
+    except Exception:
+        pass
+    return None
+
+
+def _extract_error_info(raw: dict[str, Any]) -> tuple[str, str]:
+    """Extract `(code, message)` across cua-driver 0.73.x flat errors and 0.86.0+ nested refusals."""
+    sc = raw.get("structuredContent") or {}
+    refusal = sc.get("refusal") if isinstance(sc.get("refusal"), dict) else {}
+    code = str(sc.get("code") or refusal.get("code") or "")
+    msg = str(
+        sc.get("suggestion")
+        or sc.get("message")
+        or refusal.get("message")
+        or refusal.get("detail")
+        or sc.get("detail")
+        or ""
+    )
+    if not msg:
+        content = raw.get("content")
+        if isinstance(content, list) and content and isinstance(content[0], dict):
+            msg = str(content[0].get("text") or "")
+    return code, msg
+
+
 def _cua_version_tuple(exe: str) -> tuple[int, ...]:
     try:
         kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 3.0, "check": False}
@@ -131,6 +199,7 @@ class CuaDriverBridge:
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._reader: asyncio.Task[None] | None = None
         self.connected = False
+        self._tools: set[str] = set()
         self.elements: dict[int, ElementInfo] = {}
         self.windows: list[dict[str, Any]] = []
         self.screen_width: int = 1920
@@ -138,12 +207,24 @@ class CuaDriverBridge:
         self.active_pid: int | None = None
         self.active_window_id: int | None = None
 
+    def _hotkey_call(self, keys: list[str], base_args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        """Map a key or modifier chord onto `hotkey` (0.73.x) or `press_key` + `modifiers` (0.86.0+)."""
+        clean = [k.strip() for k in keys if k and k.strip()]
+        if not clean:
+            return "press_key", {**base_args, "key": "return"}
+        if len(clean) == 1:
+            return "press_key", {**base_args, "key": clean[0]}
+        if "hotkey" in self._tools:
+            return "hotkey", {**base_args, "keys": clean}
+        return "press_key", {**base_args, "key": clean[-1], "modifiers": clean[:-1]}
+
     async def start(self) -> bool:
         if self.dry_fallback or not self.binary:
             return False
-        # Suppress the native renderer at runtime startup. Hiding a session's
-        # cursor through MCP is temporary on drivers that show it on input.
-        argv = [self.binary, "mcp", "--no-overlay"]
+        # Suppress the native renderer at runtime startup (`--no-overlay`), and include
+        # `--legacy-mcp` on cua-driver 0.86.0+ so the full individual-tool registry is exposed.
+        mcp_flags = await asyncio.to_thread(_detect_cua_mcp_flags, self.binary)
+        argv = [self.binary, "mcp", *mcp_flags]
         if self.socket_path:
             argv.extend(["--socket", self.socket_path])
         env = os.environ.copy()
@@ -172,42 +253,68 @@ class CuaDriverBridge:
                 {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "skyfall", "version": "0.2.0"},
+                    "clientInfo": {"name": "skyfall", "version": "0.2.21"},
                 },
                 timeout=15.0,
             )
             await self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             self.connected = True
+            # Discover advertised tool surface so both cua-driver 0.73.x and 0.86.0+ work seamlessly
             try:
-                await self.call_tool(
-                    "start_session",
-                    {
-                        "session": self.session_label,
-                        "cursor_badge": {"show_session_label": False},
-                        "cursor_motion": {"timing": "native", "glide_duration_ms": 1},
-                    },
-                    timeout=5.0,
-                )
+                listed = await self._rpc("tools/list", {}, timeout=5.0)
+                raw_tools = listed.get("tools") if isinstance(listed, dict) else []
+                self._tools = {
+                    str(t["name"])
+                    for t in (raw_tools or [])
+                    if isinstance(t, dict) and t.get("name")
+                }
             except Exception:
-                pass
-            # A host-owned daemon controls its own renderer. Only touch the
-            # cursor for Skyfall's session in case that daemon is shared.
-            try:
-                await self.call_tool(
-                    "set_agent_cursor_enabled",
-                    {"enabled": False, "session": self.session_label},
-                    timeout=3.0,
-                )
-            except Exception:
-                pass
-            # Read screen bounds & initial window list asynchronously
-            try:
-                sc = (await self.call_tool("get_screen_size", {"session": self.session_label}, timeout=3.0)).get("structuredContent") or {}
-                if sc.get("width") and sc.get("height"):
-                    self.screen_width = int(sc["width"])
-                    self.screen_height = int(sc["height"])
-            except Exception:
-                pass
+                self._tools = set()
+            if not self._tools or "start_session" in self._tools:
+                try:
+                    await self.call_tool(
+                        "start_session",
+                        {
+                            "session": self.session_label,
+                            "cursor_badge": {"show_session_label": False},
+                            "cursor_motion": {"timing": "native", "glide_duration_ms": 1},
+                        },
+                        timeout=5.0,
+                    )
+                except Exception:
+                    pass
+            # Ensure CUA's native cursor stays completely hidden across both 0.73.x and 0.86.0+
+            cursor_tool = (
+                "set_agent_cursor_enabled"
+                if "set_agent_cursor_enabled" in self._tools
+                else ("set_agent_cursor" if "set_agent_cursor" in self._tools else "")
+            )
+            if cursor_tool:
+                try:
+                    await self.call_tool(
+                        cursor_tool,
+                        {"enabled": False, "session": self.session_label},
+                        timeout=3.0,
+                    )
+                except Exception:
+                    pass
+            # Read exact primary display bounds (`get_screen_size` on 0.73.x, `mss` on 0.86.0+)
+            got_bounds = False
+            if "get_screen_size" in self._tools:
+                try:
+                    sc = (
+                        await self.call_tool("get_screen_size", {"session": self.session_label}, timeout=3.0)
+                    ).get("structuredContent") or {}
+                    if sc.get("width") and sc.get("height"):
+                        self.screen_width = int(sc["width"])
+                        self.screen_height = int(sc["height"])
+                        got_bounds = True
+                except Exception:
+                    pass
+            if not got_bounds:
+                mon = await asyncio.to_thread(_primary_monitor_size)
+                if mon is not None:
+                    self.screen_width, self.screen_height = mon
             return True
         except Exception:
             await self.close()
@@ -592,45 +699,46 @@ class CuaDriverBridge:
             steps = 1 if direction == "reset" else max(1, min(10, int(cmd.args.get("steps", 1))))
             primary = "cmd" if sys.platform == "darwin" else "ctrl"
             key = {"in": "=", "out": "-", "reset": "0"}.get(direction, "=")
-            z_args: dict[str, Any] = {
-                "session": self.session_label,
-                "keys": [primary, key],
-            }
+            z_base: dict[str, Any] = {"session": self.session_label}
             raw_x = cmd.args.get("x")
             raw_y = cmd.args.get("y")
             has_xy = isinstance(raw_x, int) and isinstance(raw_y, int) and raw_x >= 0 and raw_y >= 0
             hit_win = self._window_at(raw_x, raw_y) if has_xy else None
             if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
-                z_args["target"] = {
+                z_base["target"] = {
                     "kind": "window",
                     "pid": int(hit_win["pid"]),
                     "window_id": int(hit_win["window_id"]),
                 }
-                z_args["delivery_mode"] = delivery_mode
+                z_base["delivery_mode"] = delivery_mode
             elif delivery_mode == "background" and self.active_pid and self.active_window_id:
-                z_args["target"] = {
+                z_base["target"] = {
                     "kind": "window",
                     "pid": int(self.active_pid),
                     "window_id": int(self.active_window_id),
                 }
-                z_args["delivery_mode"] = delivery_mode
+                z_base["delivery_mode"] = delivery_mode
             else:
-                z_args["target"] = {"kind": "desktop", "display_id": "primary"}
-                z_args["delivery_mode"] = "foreground"
+                z_base["target"] = {"kind": "desktop", "display_id": "primary"}
+                z_base["delivery_mode"] = "foreground"
 
+            z_tool, z_args = self._hotkey_call([primary, key], z_base)
             last_sc: dict[str, Any] = {}
             for i in range(steps):
-                raw_z = await self.call_tool("hotkey", z_args)
+                try:
+                    raw_z = await self.call_tool(z_tool, z_args)
+                except Exception as exc:
+                    return ActionResult(ok=False, route="error", effect="error", message=str(exc))
                 last_sc = raw_z.get("structuredContent") or {}
                 if raw_z.get("isError"):
-                    code = str(last_sc.get("code") or "")
+                    code, err_msg = _extract_error_info(raw_z)
                     if code == "background_unavailable" or "background_unavailable" in json.dumps(raw_z):
                         return ActionResult(
                             ok=False,
                             route="background",
                             effect="background_unavailable",
                             needs_foreground=True,
-                            message=str(last_sc.get("suggestion") or "Target requires foreground access to zoom."),
+                            message=err_msg or "Target requires foreground access to zoom.",
                             target_x=raw_x if has_xy else None,
                             target_y=raw_y if has_xy else None,
                             detail=last_sc,
@@ -639,7 +747,7 @@ class CuaDriverBridge:
                         ok=False,
                         route=str(last_sc.get("route") or "error"),
                         effect="error",
-                        message=str(last_sc.get("message") or raw_z),
+                        message=err_msg or str(raw_z),
                         detail=last_sc,
                     )
                 if i + 1 < steps:
@@ -667,11 +775,6 @@ class CuaDriverBridge:
                 args["delivery_mode"] = "foreground"
         elif cmd.op == "press":
             keys = [k.strip() for k in str(cmd.args["keys"]).split("+") if k.strip()]
-            tool_name = "hotkey" if len(keys) > 1 else "press_key"
-            if len(keys) > 1:
-                args["keys"] = keys
-            else:
-                args["key"] = keys[0]
             if delivery_mode == "background" and self.active_pid and self.active_window_id:
                 args["target"] = {
                     "kind": "window",
@@ -682,6 +785,7 @@ class CuaDriverBridge:
             else:
                 args["target"] = {"kind": "desktop", "display_id": "primary"}
                 args["delivery_mode"] = "foreground"
+            tool_name, args = self._hotkey_call(keys, args)
         elif cmd.op == "drag":
             tool_name = "drag"
             args.update({
@@ -695,17 +799,20 @@ class CuaDriverBridge:
         else:
             return ActionResult(ok=True, route="noop", effect="confirmed")
 
-        raw = await self.call_tool(tool_name, args)
+        try:
+            raw = await self.call_tool(tool_name, args)
+        except Exception as exc:
+            return ActionResult(ok=False, route="error", effect="error", message=str(exc))
         sc = raw.get("structuredContent") or {}
         if raw.get("isError"):
-            code = str(sc.get("code") or "")
+            code, err_msg = _extract_error_info(raw)
             if code == "background_unavailable" or "background_unavailable" in json.dumps(raw):
                 return ActionResult(
                     ok=False,
                     route="background",
                     effect="background_unavailable",
                     needs_foreground=True,
-                    message=str(sc.get("suggestion") or "Target requires foreground access."),
+                    message=err_msg or "Target requires foreground access.",
                     target_x=cmd.args.get("x"),
                     target_y=cmd.args.get("y"),
                     detail=sc,
@@ -714,7 +821,7 @@ class CuaDriverBridge:
                 ok=False,
                 route=str(sc.get("route") or "error"),
                 effect="error",
-                message=str(sc.get("message") or raw),
+                message=err_msg or str(raw),
                 detail=sc,
             )
 
