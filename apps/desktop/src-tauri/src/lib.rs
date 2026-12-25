@@ -280,7 +280,7 @@ fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Shor
         let should_fire = {
             let state = h.state::<BrainState>();
             let now = std::time::Instant::now();
-            if let Ok(mut guard) = state.last_listen_toggle.lock() {
+            let ok = if let Ok(mut guard) = state.last_listen_toggle.lock() {
                 if let Some(prev) = *guard {
                     if now.duration_since(prev) < Duration::from_millis(400) {
                         false
@@ -294,7 +294,8 @@ fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Shor
                 }
             } else {
                 true
-            }
+            };
+            ok
         };
         if !should_fire {
             return;
