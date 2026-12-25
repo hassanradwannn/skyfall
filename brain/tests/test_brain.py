@@ -618,7 +618,8 @@ def test_cua_bridge_supports_both_073_and_086_surfaces(monkeypatch):
         "run",
         lambda *_a, **_kw: SimpleNamespace(stdout="  --legacy-mcp  List the full registry", stderr=""),
     )
-    assert cua_bridge._detect_cua_mcp_flags("/fake/cua-driver-086") == ["--legacy-mcp", "--no-overlay"]
+    expected_086 = ["--legacy-mcp"] if cua_bridge.sys.platform == "darwin" else ["--legacy-mcp", "--no-overlay"]
+    assert cua_bridge._detect_cua_mcp_flags("/fake/cua-driver-086") == expected_086
 
     cua_bridge._CUA_MCP_FLAGS_CACHE.clear()
     monkeypatch.setattr(
