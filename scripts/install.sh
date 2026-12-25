@@ -11,6 +11,12 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OS_NAME="$(uname -s)"
+if [ "$OS_NAME" = "Linux" ]; then
+  # Keep AT-SPI IsEnabled active for CUA without ever flipping ScreenReaderEnabled (Orca).
+  export CUA_DRIVER_RS_A11Y_ADVERTISE_MODE="is_enabled_only"
+  mkdir -p "$HOME/.config/environment.d"
+  printf 'CUA_DRIVER_RS_A11Y_ADVERTISE_MODE=is_enabled_only\n' > "$HOME/.config/environment.d/90-skyfall-cua-no-orca.conf"
+fi
 echo "==> Installing Skyfall from $ROOT_DIR ($OS_NAME)"
 
 ensure_path_rc() {

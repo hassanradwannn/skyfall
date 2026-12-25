@@ -45,6 +45,9 @@ def _command_env() -> dict[str, str]:
         env["PATH"] = os.pathsep.join(
             (str(home / ".local" / "bin"), str(home / ".cargo" / "bin"), env.get("PATH", ""))
         )
+    if sys.platform.startswith("linux"):
+        # Never allow `cua-driver update --apply` / `serve` restarts to flip ScreenReaderEnabled (Orca).
+        env["CUA_DRIVER_RS_A11Y_ADVERTISE_MODE"] = "is_enabled_only"
     return env
 
 
@@ -405,14 +408,25 @@ class SkyfallUpdater:
                     )
                 else:
                     await self._run_step_cmd(
-                        ["bash", "-lc", "curl -fsSL https://cua.ai/driver/install.sh | bash"],
+                        [
+                            "bash",
+                            "-lc",
+                            "export CUA_DRIVER_RS_A11Y_ADVERTISE_MODE=is_enabled_only; "
+                            "curl -fsSL https://cua.ai/driver/install.sh | bash",
+                        ],
                         Path.home(),
                         timeout=120.0,
                     )
                 return
 
             # Check if a newer cua-driver release exists before touching it
-            kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 12.0, "check": False}
+            kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "timeout": 12.0,
+                "check": False,
+                "env": _command_env(),
+            }
             if os.name == "nt":
                 kwargs["creationflags"] = 0x08000000
             res = await asyncio.to_thread(subprocess.run, [exe, "check-update", "--json"], **kwargs)

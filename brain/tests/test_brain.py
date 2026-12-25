@@ -221,12 +221,13 @@ def test_parse_agy_models_and_catalog_fake():
     assert res.models[0].id == "demo"
 
 
-def test_demo_override_preserves_provider_and_mic_rms():
+def test_demo_override_preserves_provider_and_mic_rms(monkeypatch, tmp_path):
+    from skyfall_brain import settings_store
     from skyfall_brain.audio.mic import _pcm_rms
-    from skyfall_brain.settings_store import load_ui_settings
 
-    # Verify default listen shortcut is present
-    ui = load_ui_settings(Config())
+    # Verify default listen shortcut is present regardless of local user overrides
+    monkeypatch.setattr(settings_store, "settings_json_path", lambda: tmp_path / "settings.json")
+    ui = settings_store.load_ui_settings(Config())
     assert ui["shortcuts"]["toggle_listen"] == "Control+Shift+L"
 
     # Verify PCM RMS helper on silence vs loud tone
@@ -559,3 +560,11 @@ def test_release_asset_picks_correct_os_capsule():
 
     kind_mac_x64, asset_mac_x64 = _release_asset(assets, "darwin", "x86_64", False)
     assert kind_mac_x64 == "capsule_macos" and asset_mac_x64["name"] == "Skyfall_0.2.20_macos-universal-capsule.tar.gz"
+
+
+def test_linux_updater_command_env_never_triggers_orca(monkeypatch):
+    from skyfall_brain import updater
+
+    monkeypatch.setattr(updater.sys, "platform", "linux")
+    env = updater._command_env()
+    assert env.get("CUA_DRIVER_RS_A11Y_ADVERTISE_MODE") == "is_enabled_only"
