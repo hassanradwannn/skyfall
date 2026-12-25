@@ -29,6 +29,16 @@ class SpeechSynthesizer:
         except Exception:
             pass
 
+    async def wait_until_done(self) -> None:
+        task = self._active_task
+        if task and not task.done():
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
     async def speak(self, text: str) -> None:
         if self.backend == "none" or not text.strip():
             return

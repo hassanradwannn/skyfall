@@ -4,13 +4,17 @@ import { Check, ChevronDown, Search } from "lucide-react";
 export interface SelectOption {
   id: string;
   label: string;
+  subtitle?: string;
   meta?: string;
+  badge?: string;
+  badgeReady?: boolean;
 }
 
 interface CustomSelectProps {
   value: string;
   options: SelectOption[];
   placeholder?: string;
+  searchPlaceholder?: string;
   loading?: boolean;
   searchable?: boolean;
   onChange: (value: string) => void;
@@ -18,12 +22,13 @@ interface CustomSelectProps {
 
 /**
  * High-contrast matte dark dropdown menu immune to Linux WebKit2GTK white <select> styling.
- * Supports keyboard Esc, outside-click dismiss, and live filtering for large catalogs (e.g. OpenRouter).
+ * Supports keyboard Esc, outside-click dismiss, status badges, and live filtering.
  */
 export const CustomSelect: React.FC<CustomSelectProps> = ({
   value,
   options,
-  placeholder = "Select a model…",
+  placeholder = "Select an option…",
+  searchPlaceholder = "Filter…",
   loading = false,
   searchable = true,
   onChange,
@@ -44,7 +49,8 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
     ? options.filter(
         (o) =>
           o.label.toLowerCase().includes(query.toLowerCase()) ||
-          o.id.toLowerCase().includes(query.toLowerCase()),
+          o.id.toLowerCase().includes(query.toLowerCase()) ||
+          (o.subtitle && o.subtitle.toLowerCase().includes(query.toLowerCase())),
       )
     : options;
 
@@ -82,7 +88,15 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
         aria-expanded={open}
       >
         <span className="sf-cselect-value">{displayText}</span>
-        <ChevronDown size={15} className="sf-cselect-chev" />
+        <span className="sf-cselect-opt-right">
+          {!loading && selected?.badge && (
+            <span className={`sf-prov-badge ${selected.badgeReady ? "ready" : ""}`}>
+              <span className={`sf-prov-dot ${selected.badgeReady ? "ready" : ""}`} />
+              {selected.badge}
+            </span>
+          )}
+          <ChevronDown size={15} className="sf-cselect-chev" />
+        </span>
       </button>
 
       {open && (
@@ -94,14 +108,14 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                 ref={searchRef}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Filter models…"
+                placeholder={searchPlaceholder}
               />
             </div>
           )}
 
           <div className="sf-cselect-items">
             {filtered.length === 0 ? (
-              <div className="sf-cselect-empty">No matching models</div>
+              <div className="sf-cselect-empty">No matches</div>
             ) : (
               filtered.map((opt) => {
                 const isSel = opt.id === value;
@@ -119,11 +133,21 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                   >
                     <div className="sf-cselect-opt-main">
                       <span className="sf-cselect-opt-lbl">{opt.label}</span>
-                      {opt.label !== opt.id && (
-                        <span className="sf-cselect-opt-id">{opt.id}</span>
+                      {opt.subtitle ? (
+                        <span className="sf-cselect-opt-id">{opt.subtitle}</span>
+                      ) : (
+                        opt.label !== opt.id && (
+                          <span className="sf-cselect-opt-id">{opt.id}</span>
+                        )
                       )}
                     </div>
                     <div className="sf-cselect-opt-right">
+                      {opt.badge && (
+                        <span className={`sf-prov-badge ${opt.badgeReady ? "ready" : ""}`}>
+                          <span className={`sf-prov-dot ${opt.badgeReady ? "ready" : ""}`} />
+                          {opt.badge}
+                        </span>
+                      )}
                       {opt.meta && <span className="sf-cselect-meta">{opt.meta}</span>}
                       {isSel && <Check size={14} className="sf-cselect-check" />}
                     </div>

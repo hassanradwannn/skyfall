@@ -49,13 +49,28 @@ def find_cua_driver(explicit: str = "") -> str | None:
             return str(p)
         return None
 
+    if env_bin := os.environ.get("SKYFALL_CUA_DRIVER_BIN", "").strip():
+        p = Path(os.path.expanduser(env_bin))
+        if p.is_file():
+            return str(p)
+
     home = Path.home()
     candidates: list[Path] = []
+    bin_name = "cua-driver.exe" if os.name == "nt" else "cua-driver"
+    # Bundled installer layout (`<resources>/brain/skyfall-brain` -> `<resources>/bin/cua-driver`)
+    if getattr(sys, "frozen", False):
+        exe_parent = Path(sys.executable).resolve().parent
+        candidates.extend([
+            exe_parent.parent / "bin" / bin_name,
+            exe_parent / bin_name,
+        ])
+
     if os.name == "nt":
         local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
         candidates.extend([
-            local_app / "cua-driver" / "cua-driver.exe",
+            local_app / "Programs" / "Cua" / "cua-driver" / "bin" / "cua-driver.exe",
             home / ".cua-driver" / "packages" / "current" / "cua-driver.exe",
+            local_app / "cua-driver" / "cua-driver.exe",
             home / ".local" / "bin" / "cua-driver.exe",
         ])
     else:

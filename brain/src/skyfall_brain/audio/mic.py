@@ -70,9 +70,11 @@ class MicRecorder:
         self,
         *,
         on_level: LevelCallback | None = None,
-        max_seconds: float = 12.0,
+        max_seconds: float = 15.0,
         silence_seconds: float = 1.25,
-        speech_threshold: float = 0.035,
+        no_speech_timeout: float = 8.0,
+        speech_threshold: float = 0.022,
+        require_speech: bool = True,
     ) -> bytes:
         backend = detect_mic_backend()
         if backend is None:
@@ -89,13 +91,17 @@ class MicRecorder:
                     on_level=on_level,
                     max_seconds=max_seconds,
                     silence_seconds=silence_seconds,
+                    no_speech_timeout=no_speech_timeout,
                     speech_threshold=speech_threshold,
+                    require_speech=require_speech,
                 )
             return await self._record_sounddevice(
                 on_level=on_level,
                 max_seconds=max_seconds,
                 silence_seconds=silence_seconds,
+                no_speech_timeout=no_speech_timeout,
                 speech_threshold=speech_threshold,
+                require_speech=require_speech,
             )
         finally:
             self.active = False
@@ -122,7 +128,9 @@ class MicRecorder:
         on_level: LevelCallback | None,
         max_seconds: float,
         silence_seconds: float,
+        no_speech_timeout: float,
         speech_threshold: float,
+        require_speech: bool,
     ) -> bytes:
         if backend == "parecord":
             argv = [
@@ -164,6 +172,8 @@ class MicRecorder:
             now = time.monotonic()
             if now - started_at >= max_seconds:
                 break
+            if not heard_speech and no_speech_timeout > 0 and (now - started_at >= no_speech_timeout):
+                break
             try:
                 chunk = await asyncio.wait_for(self._proc.stdout.read(CHUNK_BYTES), timeout=0.25)
             except TimeoutError:
@@ -184,6 +194,8 @@ class MicRecorder:
             elif heard_speech and (now - last_voice_at >= silence_seconds):
                 break
 
+        if require_speech and not heard_speech:
+            return b""
         return bytes(buf)
 
     async def _record_sounddevice(
@@ -192,7 +204,9 @@ class MicRecorder:
         on_level: LevelCallback | None,
         max_seconds: float,
         silence_seconds: float,
+        no_speech_timeout: float,
         speech_threshold: float,
+        require_speech: bool,
     ) -> bytes:
         import sounddevice as sd  # type: ignore[import-not-found]
 
@@ -219,6 +233,8 @@ class MicRecorder:
                 now = time.monotonic()
                 if now - started_at >= max_seconds:
                     break
+                if not heard_speech and no_speech_timeout > 0 and (now - started_at >= no_speech_timeout):
+                    break
                 try:
                     chunk = await asyncio.wait_for(q.get(), timeout=0.25)
                 except TimeoutError:
@@ -235,4 +251,6 @@ class MicRecorder:
                 elif heard_speech and (now - last_voice_at >= silence_seconds):
                     break
 
+        if require_speech and not heard_speech:
+            return b""
         return bytes(buf)

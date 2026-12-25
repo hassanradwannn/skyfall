@@ -25,7 +25,25 @@ ensure_path_rc() {
   fi
 }
 
-# 0. Ensure uv is installed for fast, reliable Python setup
+# 0. Check Linux system dependencies (Ubuntu/Debian) & ensure uv is installed
+if [ "$OS_NAME" = "Linux" ] && command -v dpkg >/dev/null 2>&1; then
+  MISSING_APT=""
+  for pkg in libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev libssl-dev libxdo-dev libportaudio2 pulseaudio-utils; do
+    if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+      MISSING_APT="$MISSING_APT $pkg"
+    fi
+  done
+  if [ -n "$MISSING_APT" ]; then
+    echo "==> Missing Linux system packages:$MISSING_APT"
+    if command -v sudo >/dev/null 2>&1 && [ -t 0 ]; then
+      sudo apt-get update && sudo apt-get install -y $MISSING_APT || true
+    else
+      echo "--> Install with: sudo apt-get update && sudo apt-get install -y$MISSING_APT"
+    fi
+  fi
+fi
+
+# 0b. Ensure uv is installed for fast, reliable Python setup
 if ! command -v uv >/dev/null 2>&1; then
   echo "==> Installing uv (fast Python package manager)..."
   if command -v curl >/dev/null 2>&1; then

@@ -362,14 +362,22 @@ class SkyfallUpdater:
             if not pending_rebuild:
                 marker.unlink(missing_ok=True)
             raise
-        await step("Updating Skyfall Python Brain…")
-        await self._run_step_cmd([*python_install, "-e", "."], repo / "brain", timeout=180.0)
+        await step("Updating Skyfall Python Brain & voice runtimes…")
+        try:
+            await self._run_step_cmd([*python_install, "-e", ".[dev,local-stt,local-tts,screen-ocr]"], repo / "brain", timeout=240.0)
+        except Exception:
+            await self._run_step_cmd([*python_install, "-e", "."], repo / "brain", timeout=180.0)
+        await step("Verifying offline STT & TTS models…")
+        try:
+            await self._run_step_cmd([sys.executable, "-m", "skyfall_brain", "download-models"], repo / "brain", timeout=600.0)
+        except Exception:
+            pass
         await step("Building Skyfall Desktop UI…")
         await self._run_step_cmd([npm, "ci", "--no-audit", "--no-fund"], desktop_dir, timeout=180.0)
         await self._run_step_cmd([npm, "run", "build"], desktop_dir, timeout=120.0)
         await step("Compiling updated Skyfall Desktop binary…")
         await self._run_step_cmd(
-            [cargo, "build", "--locked", "--release", "--features", "custom-protocol", "--target-dir", str(staging)],
+            [cargo, "build", "--release", "--features", "custom-protocol", "--target-dir", str(staging)],
             tauri_dir,
             timeout=360.0,
         )
@@ -420,13 +428,25 @@ class SkyfallUpdater:
             digest = hashlib.sha256()
             temp = None
             try:
-                async with client.stream("GET", str(asset["browser_download_url"])) as download:
+                async with client.stream("GET", str(asset["browser_download_url"]), timeout=None) as download:
                     download.raise_for_status()
+                    total_bytes = int(download.headers.get("content-length") or asset.get("size") or 0)
+                    done_bytes = 0
+                    last_pct = -1
                     with tempfile.NamedTemporaryFile(dir=directory, delete=False) as handle:
                         temp = Path(handle.name)
-                        async for chunk in download.aiter_bytes():
+                        async for chunk in download.aiter_bytes(chunk_size=1024 * 256):
                             handle.write(chunk)
                             digest.update(chunk)
+                            done_bytes += len(chunk)
+                            if total_bytes > 0:
+                                pct = int(done_bytes * 100 / total_bytes)
+                                if pct != last_pct and (pct == 100 or pct % 4 == 0):
+                                    last_pct = pct
+                                    await step(
+                                        f"Downloading {filename}… {done_bytes / 1_048_576:.0f} / "
+                                        f"{total_bytes / 1_048_576:.0f} MB ({pct}%)"
+                                    )
                 if digest.hexdigest() != expected:
                     raise RuntimeError("The installer checksum did not match the release.")
                 os.replace(temp, dest)

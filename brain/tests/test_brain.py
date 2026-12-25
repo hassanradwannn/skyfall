@@ -312,3 +312,23 @@ def test_codex_and_antigravity_isolate_user_plugins_and_screen_reader(monkeypatc
 
     agy = AntigravityProvider("hydrogen", transport_factory=lambda _a: None)  # type: ignore[arg-type]
     assert "--include-default-customizations=false" in agy._build_argv()
+
+
+def test_collapse_effort_variants_dedupes_only_effort_suffixes():
+    from skyfall_brain.providers.catalog import ModelEntry, collapse_effort_variants
+
+    entries = [
+        ModelEntry("gemini-4-carbon-high", "Gemini Carbon (High)"),
+        ModelEntry("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+        ModelEntry("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+        ModelEntry("gemini-helium-medium", "Gemini Helium (Medium)"),
+        ModelEntry("orchestrator-neon", "Orchestrator (Neon)"),
+        ModelEntry("orchestrator-carbon", "Orchestrator (Carbon)"),
+    ]
+    collapsed = collapse_effort_variants(entries)
+    assert [(m.id, m.label) for m in collapsed] == [
+        ("gemini-4-carbon", "Gemini Carbon"),
+        ("gemini-helium", "Gemini Helium"),
+        ("orchestrator-neon", "Orchestrator (Neon)"),
+        ("orchestrator-carbon", "Orchestrator (Carbon)"),
+    ]

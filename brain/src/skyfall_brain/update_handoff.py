@@ -26,6 +26,7 @@ class PendingUpdate:
     executable: str
     version: str
     python: str = sys.executable
+    frozen: bool = bool(getattr(sys, "frozen", False))
 
 
 def write_pending(plan: PendingUpdate) -> None:
@@ -128,17 +129,16 @@ def activate(plan: PendingUpdate) -> None:
         (update_dir() / "pending.json").unlink(missing_ok=True)
 
 
-def main() -> None:
+def run_handoff(parent_pid: int, executable: str) -> None:
     directory = update_dir()
     plan = None
     closed = False
     try:
-        parent, executable = int(sys.argv[1]), sys.argv[2]
         plan = read_pending(executable)
         if not plan:
             raise RuntimeError("The staged update could not be found.")
         if plan.kind not in {"dmg", "deb"}:
-            wait_for_exit(parent)
+            wait_for_exit(parent_pid)
             closed = True
         activate(plan)
     except (OSError, RuntimeError, ValueError) as exc:
@@ -148,6 +148,10 @@ def main() -> None:
                 subprocess.Popen([plan.executable], close_fds=True)
             except OSError:
                 pass
+
+
+def main() -> None:
+    run_handoff(int(sys.argv[1]), sys.argv[2])
 
 
 if __name__ == "__main__":

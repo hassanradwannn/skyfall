@@ -89,6 +89,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
     )
     mic = MicRecorder()
     mic_task: asyncio.Task[None] | None = None
+    voice_session_active = False
     pcm_buffer = bytearray()
 
     async def emit(event_type: str, data: dict[str, Any]) -> None:
@@ -107,6 +108,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
     loop = SkyfallLoop(config=config, emit=emit, driver=driver, frames=frames)
 
     async def _on_global_double_esc() -> None:
+        nonlocal voice_session_active
+        voice_session_active = False
         mic.request_stop()
         pcm_buffer.clear()
         await emit("voice.listening", {"active": False, "status": ""})
@@ -219,56 +222,77 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 )
             elif mtype == "input.voice.start":
                 if mic_task and not mic_task.done():
+                    voice_session_active = False
                     mic.request_stop()
                 else:
+                    voice_session_active = True
+
                     async def _run_native_mic() -> None:
-                        await emit("voice.listening", {"active": True, "status": "Listening…"})
-                        await emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
+                        nonlocal voice_session_active
+                        turn = 0
                         try:
-                            async def _on_lvl(lvl: float) -> None:
-                                await emit("voice.level", {"level": round(lvl, 3)})
+                            while voice_session_active:
+                                is_followup = turn > 0
+                                status_label = "Listening for follow-up…" if is_followup else "Listening…"
+                                await emit("voice.listening", {"active": True, "status": status_label, "followup": is_followup})
+                                await emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
+                                try:
+                                    async def _on_lvl(lvl: float) -> None:
+                                        await emit("voice.level", {"level": round(lvl, 3)})
 
-                            pcm = await mic.record(on_level=_on_lvl)
-                        except Exception as exc:
-                            await emit("voice.listening", {"active": False, "status": ""})
-                            await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
-                            await emit("bubble.transcript", {"text": f"Mic error: {exc}", "final": True})
-                            return
+                                    pcm = await mic.record(
+                                        on_level=_on_lvl,
+                                        max_seconds=15.0,
+                                        silence_seconds=1.25,
+                                        no_speech_timeout=6.5 if is_followup else 8.5,
+                                        speech_threshold=0.022,
+                                        require_speech=True,
+                                    )
+                                except Exception as exc:
+                                    await emit("bubble.transcript", {"text": f"Mic error: {exc}", "final": True})
+                                    break
 
-                        await emit("voice.listening", {"active": False, "status": "Transcribing…"})
-                        if not pcm or len(pcm) < 3200:
-                            await emit("voice.listening", {"active": False, "status": ""})
-                            await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
-                            return
+                                if not voice_session_active or not pcm or len(pcm) < 3200:
+                                    # Went silent or user cancelled — end follow-up listening cleanly
+                                    break
 
-                        try:
-                            heard = await stt.transcribe(pcm)
-                        except ModuleNotFoundError:
-                            msg_note = (
-                                "Voice captured — install local STT (`uv pip install onnx-asr numpy`) "
-                                "or choose OpenAI STT in Settings → Voice."
-                            )
-                            await emit("voice.listening", {"active": False, "status": ""})
-                            await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
-                            await emit("bubble.transcript", {"text": msg_note, "final": True})
-                            await emit("bubble.stream", {"text": msg_note, "streaming": False})
-                            return
-                        except Exception as exc:
-                            err_note = f"Speech error: {exc}"
-                            await emit("voice.listening", {"active": False, "status": ""})
-                            await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
-                            await emit("bubble.transcript", {"text": err_note, "final": True})
-                            return
+                                await emit("voice.listening", {"active": False, "status": "Transcribing…"})
+                                try:
+                                    heard = await stt.transcribe(pcm)
+                                except ModuleNotFoundError:
+                                    msg_note = (
+                                        "Voice captured — install offline voice models in Settings → Voice "
+                                        "or choose OpenAI STT."
+                                    )
+                                    await emit("bubble.transcript", {"text": msg_note, "final": True})
+                                    await emit("bubble.stream", {"text": msg_note, "streaming": False})
+                                    break
+                                except Exception as exc:
+                                    await emit("bubble.transcript", {"text": f"Speech error: {exc}", "final": True})
+                                    break
 
-                        await emit("voice.listening", {"active": False, "status": ""})
-                        if heard:
-                            await emit("bubble.transcript", {"text": heard, "final": True})
-                            await loop.handle_utterance(heard)
-                        else:
+                                if not voice_session_active or not heard:
+                                    break
+
+                                await emit("voice.listening", {"active": False, "status": ""})
+                                await emit("bubble.transcript", {"text": heard, "final": True})
+                                await loop.handle_utterance(heard)
+                                if not voice_session_active:
+                                    break
+                                # Wait for spoken TTS reply before re-opening mic for follow-ups
+                                await loop.tts.wait_until_done()
+                                if not voice_session_active:
+                                    break
+                                await asyncio.sleep(0.25)
+                                turn += 1
+                        finally:
+                            voice_session_active = False
+                            await emit("voice.listening", {"active": False, "status": ""})
                             await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
 
                     mic_task = asyncio.create_task(_run_native_mic())
             elif mtype == "input.voice.stop":
+                voice_session_active = False
                 mic.request_stop()
             elif mtype == "input.voice.partial":
                 await emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
@@ -295,6 +319,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                         )
                     )
             elif mtype == "input.cancel":
+                voice_session_active = False
                 mic.request_stop()
                 pcm_buffer.clear()
                 await emit("voice.listening", {"active": False, "status": ""})

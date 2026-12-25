@@ -1,7 +1,13 @@
 //! Auto-spawns and supervises the local loopback Skyfall Python Brain sidecar.
+//!
+//! Priority order:
+//! 1. Self-contained frozen `skyfall-brain` executable bundled inside the installer's
+//!    Tauri `resource_dir/brain/` (works on clean end-user machines with zero Python/uv).
+//! 2. Source-tree `brain/.venv` or `uv run skyfall-brain` (for source/dev installs).
+//! 3. `skyfall-brain` on `PATH`.
 
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -16,7 +22,11 @@ pub struct BrainSidecar {
 }
 
 impl BrainSidecar {
-    pub fn ensure_running(port: u16, desktop_version: &str) -> Self {
+    pub fn ensure_running(
+        port: u16,
+        desktop_version: &str,
+        resource_dir: Option<PathBuf>,
+    ) -> Self {
         // If user already started `skyfall-brain serve`, attach to it directly
         if TcpStream::connect_timeout(
             &format!("127.0.0.1:{}", port).parse().unwrap(),
@@ -27,9 +37,14 @@ impl BrainSidecar {
             return Self { child: None };
         }
 
-        let child = locate_brain_dir()
-            .and_then(|dir| spawn_brain_from_dir(&dir, port, desktop_version))
-            .or_else(|| spawn_brain_from_path(port, desktop_version));
+        let res_ref = resource_dir.as_deref();
+        let child = locate_bundled_brain_exe(res_ref)
+            .and_then(|exe| spawn_frozen_brain(&exe, port, desktop_version, res_ref))
+            .or_else(|| {
+                locate_brain_dir(res_ref)
+                    .and_then(|dir| spawn_brain_from_dir(&dir, port, desktop_version, res_ref))
+            })
+            .or_else(|| spawn_brain_from_path(port, desktop_version, res_ref));
         Self { child }
     }
 }
@@ -44,7 +59,81 @@ impl Drop for BrainSidecar {
     }
 }
 
-fn locate_brain_dir() -> Option<PathBuf> {
+fn resource_roots(resource_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(rd) = resource_dir {
+        roots.push(rd.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            roots.push(exe_dir.to_path_buf());
+            roots.push(exe_dir.join("resources"));
+            roots.push(exe_dir.join("../Resources"));
+            roots.push(exe_dir.join("../lib/Skyfall"));
+            roots.push(exe_dir.join("../share/skyfall"));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        roots.push(PathBuf::from("/usr/lib/Skyfall"));
+        roots.push(PathBuf::from("/usr/share/skyfall"));
+    }
+    roots
+}
+
+fn locate_bundled_brain_exe(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let bin_name = "skyfall-brain.exe";
+    #[cfg(not(target_os = "windows"))]
+    let bin_name = "skyfall-brain";
+
+    for root in resource_roots(resource_dir) {
+        let cand = root.join("brain").join(bin_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn locate_bundled_models_dir(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("SKYFALL_MODELS_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("stt").is_dir() || p.join("tts").is_dir() {
+            return Some(p);
+        }
+    }
+    for root in resource_roots(resource_dir) {
+        let cand = root.join("models");
+        if cand.join("stt").is_dir() || cand.join("tts").is_dir() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn locate_bundled_cua_driver(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(env_bin) = std::env::var("SKYFALL_CUA_DRIVER_BIN") {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let bin_name = "cua-driver.exe";
+    #[cfg(not(target_os = "windows"))]
+    let bin_name = "cua-driver";
+
+    for root in resource_roots(resource_dir) {
+        let cand = root.join("bin").join(bin_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn locate_brain_dir(resource_dir: Option<&Path>) -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("SKYFALL_BRAIN_DIR") {
         let p = PathBuf::from(env_dir);
         if p.join("pyproject.toml").is_file() || p.is_dir() {
@@ -53,26 +142,23 @@ fn locate_brain_dir() -> Option<PathBuf> {
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
+    for root in resource_roots(resource_dir) {
+        candidates.push(root.join("brain"));
+    }
 
-    // 1. Relative to the installed desktop executable (NSIS, MSI, AppImage, .app bundle)
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("brain"));
-            candidates.push(exe_dir.join("resources").join("brain"));
-            candidates.push(exe_dir.join("../Resources/brain"));
             candidates.push(exe_dir.join("../../../brain"));
             candidates.push(exe_dir.join("../../../../brain"));
         }
     }
 
-    // 2. Relative to current working directory (dev runs)
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("brain"));
         candidates.push(cwd.join("../../brain"));
         candidates.push(cwd.join("../../../brain"));
     }
 
-    // 3. Standard user-level Skyfall install / source directories
     #[cfg(target_os = "windows")]
     {
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
@@ -121,54 +207,81 @@ fn locate_brain_dir() -> Option<PathBuf> {
     None
 }
 
-fn locate_bundled_models_dir() -> Option<PathBuf> {
-    if let Ok(env_dir) = std::env::var("SKYFALL_MODELS_DIR") {
-        let p = PathBuf::from(env_dir);
-        if p.join("stt").is_dir() || p.join("tts").is_dir() {
-            return Some(p);
-        }
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("models"));
-            candidates.push(exe_dir.join("resources").join("models"));
-            candidates.push(exe_dir.join("../Resources/models"));
-            candidates.push(exe_dir.join("../lib/Skyfall/models"));
-            candidates.push(exe_dir.join("../share/skyfall/models"));
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        candidates.push(PathBuf::from("/usr/lib/Skyfall/models"));
-        candidates.push(PathBuf::from("/usr/share/skyfall/models"));
-    }
-    for cand in candidates {
-        if cand.join("stt").is_dir() || cand.join("tts").is_dir() {
-            return Some(cand);
-        }
-    }
-    None
+fn brain_log_file() -> Option<std::fs::File> {
+    #[cfg(target_os = "windows")]
+    let dir = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Skyfall"));
+    #[cfg(not(target_os = "windows"))]
+    let dir = std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache").join("skyfall"));
+
+    let log_dir = dir?;
+    let _ = std::fs::create_dir_all(&log_dir);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("brain.log"))
+        .ok()
 }
 
-fn configure_cmd(cmd: &mut Command, desktop_version: &str) {
+fn configure_cmd(cmd: &mut Command, desktop_version: &str, resource_dir: Option<&Path>) {
     cmd.env("SKYFALL_DESKTOP_VERSION", desktop_version);
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("SKYFALL_UPDATE_BIN", exe);
     }
-    if let Some(models_dir) = locate_bundled_models_dir() {
+    if let Some(models_dir) = locate_bundled_models_dir(resource_dir) {
         cmd.env("SKYFALL_MODELS_DIR", models_dir);
     }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+    if let Some(cua_bin) = locate_bundled_cua_driver(resource_dir) {
+        cmd.env("SKYFALL_CUA_DRIVER_BIN", cua_bin);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        cmd.env("CUA_DRIVER_RS_A11Y_ADVERTISE_MODE", "is_enabled_only");
+    }
+    cmd.stdin(Stdio::null());
+    if let Some(log) = brain_log_file() {
+        if let Ok(err_log) = log.try_clone() {
+            cmd.stdout(Stdio::from(log)).stderr(Stdio::from(err_log));
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::from(log));
+        }
+    } else {
+        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
     #[cfg(target_os = "windows")]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 }
 
-fn spawn_brain_from_dir(dir: &PathBuf, port: u16, desktop_version: &str) -> Option<Child> {
+fn spawn_frozen_brain(
+    exe: &Path,
+    port: u16,
+    desktop_version: &str,
+    resource_dir: Option<&Path>,
+) -> Option<Child> {
+    let provider =
+        std::env::var("SKYFALL_PROVIDER").unwrap_or_else(|_| "antigravity:hydrogen".into());
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "serve",
+        "--port",
+        &port.to_string(),
+        "--provider",
+        &provider,
+    ]);
+    if let Some(parent) = exe.parent() {
+        cmd.current_dir(parent);
+    }
+    configure_cmd(&mut cmd, desktop_version, resource_dir);
+    cmd.spawn().ok()
+}
+
+fn spawn_brain_from_dir(
+    dir: &Path,
+    port: u16,
+    desktop_version: &str,
+    resource_dir: Option<&Path>,
+) -> Option<Child> {
     #[cfg(target_os = "windows")]
     let venv_py = dir.join(".venv").join("Scripts").join("python.exe");
     #[cfg(not(target_os = "windows"))]
@@ -204,11 +317,15 @@ fn spawn_brain_from_dir(dir: &PathBuf, port: u16, desktop_version: &str) -> Opti
     };
 
     cmd.current_dir(dir);
-    configure_cmd(&mut cmd, desktop_version);
+    configure_cmd(&mut cmd, desktop_version, resource_dir);
     cmd.spawn().ok()
 }
 
-fn spawn_brain_from_path(port: u16, desktop_version: &str) -> Option<Child> {
+fn spawn_brain_from_path(
+    port: u16,
+    desktop_version: &str,
+    resource_dir: Option<&Path>,
+) -> Option<Child> {
     let provider =
         std::env::var("SKYFALL_PROVIDER").unwrap_or_else(|_| "antigravity:hydrogen".into());
     let mut cmd = Command::new("skyfall-brain");
@@ -219,6 +336,6 @@ fn spawn_brain_from_path(port: u16, desktop_version: &str) -> Option<Child> {
         "--provider",
         &provider,
     ]);
-    configure_cmd(&mut cmd, desktop_version);
+    configure_cmd(&mut cmd, desktop_version, resource_dir);
     cmd.spawn().ok()
 }

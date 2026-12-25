@@ -43,9 +43,15 @@ def _bundled_candidates() -> list[Path]:
     cands: list[Path] = []
     if env_dir := os.environ.get("SKYFALL_MODELS_DIR", "").strip():
         cands.append(Path(env_dir))
-    # Relative to source repo layout (`brain/src/skyfall_brain/audio/models.py`)
-    repo_root = Path(__file__).resolve().parents[4]
-    cands.append(repo_root / "apps" / "desktop" / "src-tauri" / "resources" / "models")
+    # Frozen PyInstaller bundle layout (`<resources>/brain/skyfall-brain` -> `<resources>/models`)
+    if getattr(sys, "frozen", False):
+        exe_parent = Path(sys.executable).resolve().parent
+        cands.append(exe_parent.parent / "models")
+        cands.append(exe_parent / "models")
+    else:
+        # Relative to source repo layout (`brain/src/skyfall_brain/audio/models.py`)
+        repo_root = Path(__file__).resolve().parents[4]
+        cands.append(repo_root / "apps" / "desktop" / "src-tauri" / "resources" / "models")
     # Standard system/user data directory
     cands.append(user_models_dir())
     return cands

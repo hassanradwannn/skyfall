@@ -544,7 +544,12 @@ pub fn run() {
                 overlay_platform::configure_overlay_window(&overlay);
             }
 
-            let sidecar = brain_sidecar::BrainSidecar::ensure_running(port, &app.package_info().version.to_string());
+            let resource_dir = app.path().resource_dir().ok();
+            let sidecar = brain_sidecar::BrainSidecar::ensure_running(
+                port,
+                &app.package_info().version.to_string(),
+                resource_dir,
+            );
             if let Ok(mut guard) = app.state::<BrainState>()._sidecar.lock() {
                 *guard = Some(sidecar);
             }

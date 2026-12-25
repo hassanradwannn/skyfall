@@ -142,6 +142,18 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
     PROVIDER_FAMILIES.find((f) => f.vendor === parsed.vendor) || PROVIDER_FAMILIES[0];
   const liveCatalog = modelCatalogs[activeFamily.vendor];
   const modelOptions = liveCatalog?.models?.length ? liveCatalog.models : activeFamily.models;
+  const resolvedSelectedModel = (() => {
+    const raw = parsed.model;
+    if (!raw) return modelOptions[0]?.id || "";
+    if (modelOptions.some((m) => m.id === raw)) return raw;
+    const stripped = raw.replace(/-(?:xhigh|high|medium|med|low|max|minimal)$/i, "");
+    const byStripped = modelOptions.find((m) => m.id.toLowerCase() === stripped.toLowerCase());
+    if (byStripped) return byStripped.id;
+    const byFamily = modelOptions.find(
+      (m) => m.id.toLowerCase().includes(stripped.toLowerCase()) || m.label.toLowerCase().includes(stripped.toLowerCase()),
+    );
+    return byFamily ? byFamily.id : raw;
+  })();
 
   useEffect(() => {
     if (tab === "providers") {
@@ -308,38 +320,25 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               <h2>AI Provider</h2>
               <p className="sf-muted">Choose how Skyfall plans, selects models, and tunes reasoning effort.</p>
 
-              <div className="sf-list">
-                {PROVIDER_FAMILIES.map((fam) => {
-                  const isSelected = activeFamily.vendor === fam.vendor;
-                  const status = diagnostics?.providers?.[fam.vendor];
-                  return (
-                    <button
-                      key={fam.vendor}
-                      type="button"
-                      className={`sf-row-btn ${isSelected ? "selected" : ""}`}
-                      onClick={() => selectVendor(fam.vendor)}
-                    >
-                      <div>
-                        <div className="sf-row-title">{fam.name}</div>
-                        <div className="sf-row-sub">{fam.subtitle}</div>
-                      </div>
-                      <div className="sf-row-right">
-                        {status && (
-                          <span className={`sf-prov-badge ${status.ready ? "ready" : ""}`} title={status.path || status.detail}>
-                            <span className={`sf-prov-dot ${status.ready ? "ready" : ""}`} />
-                            {status.detail}
-                          </span>
-                        )}
-                        {isSelected && (
-                          <span className="sf-active-tag">
-                            <span className="sf-zenith-dot" />
-                            Active
-                          </span>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })}
+              <div className="sf-field">
+                <label>Provider</label>
+                <CustomSelect
+                  value={activeFamily.vendor}
+                  placeholder="Select a provider…"
+                  searchPlaceholder="Filter providers…"
+                  options={PROVIDER_FAMILIES.map((fam) => {
+                    const status = diagnostics?.providers?.[fam.vendor];
+                    return {
+                      id: fam.vendor,
+                      label: fam.name,
+                      subtitle: fam.subtitle,
+                      badge: status?.detail,
+                      badgeReady: status?.ready,
+                    };
+                  })}
+                  onChange={selectVendor}
+                />
+                <div className="sf-hint">{activeFamily.subtitle}</div>
               </div>
 
               <div className="sf-divider" />
@@ -389,9 +388,10 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                   </button>
                 </div>
                 <CustomSelect
-                  value={parsed.model}
+                  value={resolvedSelectedModel}
                   options={modelOptions}
                   loading={!liveCatalog}
+                  searchPlaceholder="Filter models…"
                   onChange={selectModel}
                 />
                 {liveCatalog?.note && <div className="sf-hint">{liveCatalog.note}</div>}

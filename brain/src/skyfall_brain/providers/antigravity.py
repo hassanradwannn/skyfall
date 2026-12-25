@@ -419,38 +419,53 @@ class AntigravityProvider:
         """Select requested model & reasoning effort via ACP RPC after `session/new`."""
         wanted = self.raw_model.lower().strip()
         effort_suffix = "xhigh" if self.effort == "max" else (self.effort or "low").lower()
+        # Strip any previously saved effort suffix so the Reasoning Effort control always wins
+        base_wanted = wanted
+        for sfx in ("-xhigh", "-high", "-medium", "-med", "-low", "-max", "-minimal"):
+            if base_wanted.endswith(sfx):
+                base_wanted = base_wanted[: -len(sfx)]
+                break
         target_model_id: str | None = None
         if isinstance(sess_result, dict):
             models_obj = sess_result.get("models") or {}
             avail = models_obj.get("availableModels") or []
             if isinstance(avail, list):
-                # 1. Exact modelId match (e.g. user picked `gemini-4-hydrogen-low` from live catalog)
-                for m in avail:
-                    if isinstance(m, dict):
-                        mid = str(m.get("modelId") or m.get("id") or "")
-                        if mid.lower() == wanted:
-                            target_model_id = mid
-                            break
+                # 1. Exact base + effort match (e.g. `gemini-4-carbon` + `low` -> `gemini-4-carbon-low`)
+                if base_wanted:
+                    for m in avail:
+                        if isinstance(m, dict):
+                            mid = str(m.get("modelId") or m.get("id") or "")
+                            if mid.lower() == f"{base_wanted}-{effort_suffix}":
+                                target_model_id = mid
+                                break
                 # 2. Family + effort match (e.g. `hydrogen` + `low` -> `gemini-4-hydrogen-low`)
-                if not target_model_id and wanted:
+                if not target_model_id and base_wanted:
                     for m in avail:
                         if not isinstance(m, dict):
                             continue
                         mid = str(m.get("modelId") or m.get("id") or "")
                         name = str(m.get("name") or "").lower()
-                        if (wanted in mid.lower() or wanted in name) and (
+                        if (base_wanted in mid.lower() or base_wanted in name) and (
                             mid.lower().endswith(f"-{effort_suffix}") or f"({effort_suffix})" in name
                         ):
                             target_model_id = mid
                             break
-                # 3. Any substring family match
+                # 3. Exact modelId match (models without effort tiers, e.g. `orchestrator-neon`)
                 if not target_model_id and wanted:
+                    for m in avail:
+                        if isinstance(m, dict):
+                            mid = str(m.get("modelId") or m.get("id") or "")
+                            if mid.lower() in (wanted, base_wanted):
+                                target_model_id = mid
+                                break
+                # 4. Any substring family match
+                if not target_model_id and base_wanted:
                     for m in avail:
                         if not isinstance(m, dict):
                             continue
                         mid = str(m.get("modelId") or m.get("id") or "")
                         name = str(m.get("name") or "").lower()
-                        if wanted in mid.lower() or wanted in name or self.resolved_model.lower() in name:
+                        if base_wanted in mid.lower() or base_wanted in name or self.resolved_model.lower() in name:
                             target_model_id = mid
                             break
 

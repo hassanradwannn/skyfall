@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Skyfall",
-  "version": "0.2.14",
+  "version": "0.2.15",
   "identifier": "app.skyfall.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -49,7 +49,18 @@
     "active": true,
     "targets": "all",
     "resources": {
-      "resources/models/**/*": "models/"
+      "resources/models/": "models/",
+      "resources/brain/": "brain/",
+      "resources/bin/": "bin/"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libportaudio2",
+          "libayatana-appindicator3-1",
+          "pulseaudio-utils"
+        ]
+      }
     },
     "icon": [
       "icons/32x32.png",

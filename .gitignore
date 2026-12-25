@@ -24,3 +24,7 @@ Thumbs.db
 graphify-out/
 apps/desktop/src-tauri/resources/models/stt/
 apps/desktop/src-tauri/resources/models/tts/
+apps/desktop/src-tauri/resources/brain/*
+!apps/desktop/src-tauri/resources/brain/.gitkeep
+apps/desktop/src-tauri/resources/bin/*
+!apps/desktop/src-tauri/resources/bin/.gitkeep

@@ -128,6 +128,29 @@ def _run_cli(argv: list[str], timeout: float = 8.0) -> tuple[int, str]:
         return 1, ""
 
 
+_EFFORT_ID_RE = re.compile(r"-(?:xhigh|high|medium|med|low|max|minimal)$", re.IGNORECASE)
+_EFFORT_LBL_RE = re.compile(r"\s*\((?:xhigh|high|medium|med|low|max|minimal)\)\s*$", re.IGNORECASE)
+
+
+def collapse_effort_variants(entries: list[ModelEntry]) -> list[ModelEntry]:
+    """Deduplicate per-effort model variants (e.g. `*-low`/`*-high`/`*-xhigh`)
+    into one base model entry so the Reasoning Effort selector controls effort cleanly."""
+    grouped: dict[str, ModelEntry] = {}
+    order: list[str] = []
+    for entry in entries:
+        base_id = _EFFORT_ID_RE.sub("", entry.id).strip()
+        base_lbl = _EFFORT_LBL_RE.sub("", entry.label).strip()
+        key = base_id.lower()
+        if key not in grouped:
+            grouped[key] = ModelEntry(
+                id=base_id or entry.id,
+                label=base_lbl or base_id or entry.label,
+                meta=entry.meta,
+            )
+            order.append(key)
+    return [grouped[k] for k in order]
+
+
 def parse_agy_models_output(raw: str) -> list[ModelEntry]:
     """Parse `agy models` stdout (JSON or formatted table/lines) into ModelEntry list."""
     raw = raw.strip()
@@ -192,7 +215,7 @@ async def list_models_for_vendor(vendor: str, config: Config) -> ModelListResult
             return _fallback(v, "Install Antigravity CLI (`agy`) to pull your plan's live models.")
         rc, out = await asyncio.to_thread(_run_cli, [exe, "models"], 10.0)
         if rc == 0 and out:
-            parsed = parse_agy_models_output(out)
+            parsed = collapse_effort_variants(parse_agy_models_output(out))
             if parsed:
                 return ModelListResult(v, parsed, "live", f"{len(parsed)} live models from Antigravity")
         return _fallback(v, "Sign in with `agy login` to query live Antigravity models.")

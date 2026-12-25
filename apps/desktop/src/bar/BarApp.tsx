@@ -64,12 +64,22 @@ export const BarApp: React.FC = () => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<any>(null);
   const listeningRef = useRef(false);
+  const connectedRef = useRef(false);
+  const diagnosticsRef = useRef<DiagnosticsState | null>(null);
   const heardClearTimer = useRef<number | null>(null);
   const lastEscRef = useRef<number>(0);
 
   useEffect(() => {
     listeningRef.current = listening;
   }, [listening]);
+
+  useEffect(() => {
+    connectedRef.current = connected;
+  }, [connected]);
+
+  useEffect(() => {
+    diagnosticsRef.current = diagnostics;
+  }, [diagnostics]);
 
   // Dock sleek compact Floating Command Bar at top-center; center Onboarding & Settings Studio!
   useEffect(() => {
@@ -283,9 +293,26 @@ export const BarApp: React.FC = () => {
 
   const startVoice = () => {
     if (listeningRef.current) return;
+    if (!connectedRef.current) {
+      setVoiceStatus("Connecting to Brain…");
+      window.setTimeout(() => setVoiceStatus((cur) => (cur === "Connecting to Brain…" ? "" : cur)), 2500);
+      return;
+    }
     setListening(true);
     setHeardText("");
     setVoiceStatus("Listening…");
+    // Always prefer native Brain MicRecorder + bundled offline Parakeet v3 STT (works on
+    // Windows WebView2 where webkitSpeechRecognition immediately errors with `network`,
+    // Linux WebKit2GTK, and macOS, AND supports continuous follow-up listening!).
+    const diag = diagnosticsRef.current;
+    const hasNativeMic = diag === null || Boolean(diag.mic_backend);
+    if (hasNativeMic) {
+      invoke("send_brain_event", { eventType: "input.voice.start", data: {} }).catch(() => {
+        setListening(false);
+        setVoiceStatus("");
+      });
+      return;
+    }
     const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (SpeechRec) {
       invoke("send_brain_event", { eventType: "input.voice.partial", data: { text: "" } }).catch(() => {});
@@ -317,8 +344,11 @@ export const BarApp: React.FC = () => {
           }
         };
         rec.onerror = () => {
-          setListening(false);
-          setVoiceStatus("");
+          // Fall back to Brain native mic capture if Web Speech API fails
+          invoke("send_brain_event", { eventType: "input.voice.start", data: {} }).catch(() => {
+            setListening(false);
+            setVoiceStatus("");
+          });
         };
         rec.onend = () => {
           setListening(false);
@@ -331,7 +361,6 @@ export const BarApp: React.FC = () => {
         // Fall through to native Brain MicRecorder
       }
     }
-    // Native Brain mic capture (Ubuntu Linux parecord/arecord & cross-platform sounddevice)
     invoke("send_brain_event", { eventType: "input.voice.start", data: {} }).catch(() => {
       setListening(false);
       setVoiceStatus("");

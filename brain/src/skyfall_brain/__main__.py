@@ -56,11 +56,20 @@ def main(argv: list[str] | None = None) -> int:
     p_dl.add_argument("--skip-stt", action="store_true")
     p_dl.add_argument("--skip-tts", action="store_true")
 
+    p_upd = sub.add_parser("apply-update", help="Internal handoff helper to activate a staged Skyfall update")
+    p_upd.add_argument("pid", type=int)
+    p_upd.add_argument("executable")
+
     args = parser.parse_args(argv)
     cfg = Config.load()
 
     if args.cmd == "doctor":
         return cmd_doctor(cfg)
+    if args.cmd == "apply-update":
+        from .update_handoff import run_handoff
+
+        run_handoff(args.pid, args.executable)
+        return 0
     if args.cmd == "download-models":
         res = download_all_voice_models(
             args.dest,
