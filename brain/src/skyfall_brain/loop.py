@@ -635,6 +635,7 @@ class SkyfallLoop:
                         first_line_dispatched = True
                         clock.transport_ms = provider.timing.transport_ms
                         clock.inference_ms = provider.timing.ttft_ms
+                    prev_op = last_op
                     executed_any_command = True
                     last_op = cmd.op
                     step_raw_cmds.append(cmd.raw or cmd.op)
@@ -645,6 +646,10 @@ class SkyfallLoop:
                         say_txt = str(cmd.args.get("text") or "").strip()
                         if say_txt:
                             all_turn_says.append(say_txt)
+                    # Inside a multi-action batch, give clicked web/Electron/WebView inputs ~90ms
+                    # to finish acquiring focus before sending keystrokes!
+                    if prev_op in ("click", "double", "press_el") and cmd.op in ("type", "type_el", "press"):
+                        await asyncio.sleep(0.09)
                     # Snapshot a tiny ~8ms pre-action luma thumbnail before the first real UI action
                     # so short-cap early-exit settle can detect the instant the screen responds!
                     if (
@@ -794,8 +799,10 @@ class SkyfallLoop:
                         last_error_sig = ""
                         continue
 
-                # Stop cleanly on explicit `done`, conversational / Guide turns (no acting), or user denial
-                if user_denied or saw_done or not acted_in_step:
+                # Stop cleanly on user denial, conversational/Guide turns (no acting), or `done`
+                # ONLY when the step did NOT hit an action error (if the model speculatively emitted
+                # `done` at the end of a batch where a click failed, re-observe and let it recover!).
+                if user_denied or not acted_in_step or (saw_done and not step_had_error):
                     break
 
                 # Only stop automatically if the exact same ERROR repeats 5 steps straight (never stop valid long workflows!)

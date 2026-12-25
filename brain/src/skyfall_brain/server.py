@@ -172,6 +172,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
             installing_vendors.discard(v)
 
     asyncio.create_task(prewarm_provider(config.provider))
+    asyncio.create_task(stt.prewarm())
 
     async def emit_updater(payload: dict[str, Any]) -> None:
         await emit("updater.state", payload)
@@ -283,10 +284,10 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                             pcm = await mic.record(
                                 on_level=_on_lvl_steer,
                                 max_seconds=45.0,
-                                silence_seconds=0.55,
+                                silence_seconds=0.75,
                                 no_speech_timeout=0.0,
-                                speech_threshold=0.024,
-                                min_speech_ms=220.0,
+                                speech_threshold=0.018,
+                                min_speech_ms=180.0,
                                 require_speech=True,
                             )
                         except Exception:
@@ -335,10 +336,10 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                         pcm = await mic.record(
                             on_level=_on_lvl,
                             max_seconds=15.0,
-                            silence_seconds=1.05,
+                            silence_seconds=1.35,
                             no_speech_timeout=3.0 if is_followup else 8.0,
-                            speech_threshold=0.014,
-                            min_speech_ms=140.0,
+                            speech_threshold=0.008,
+                            min_speech_ms=100.0,
                             require_speech=True,
                         )
                     except Exception as exc:
@@ -449,9 +450,9 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                                 pcm = await approval_mic.record(
                                     on_level=_on_lvl,
                                     max_seconds=8.0,
-                                    silence_seconds=0.9,
+                                    silence_seconds=1.0,
                                     no_speech_timeout=6.0,
-                                    speech_threshold=0.022,
+                                    speech_threshold=0.014,
                                     require_speech=True,
                                 )
                                 if pcm and len(pcm) >= 3200:
@@ -466,9 +467,16 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
 
                         approval_mic_task = asyncio.create_task(_run_approval_mic())
                 elif mic_task and not mic_task.done():
-                    voice_session_active = False
-                    mic.request_stop()
-                    approval_mic.request_stop()
+                    # Strictly idempotent: duplicate start events (OS hotkey repeat, UI race)
+                    # must never toggle listening OFF — only `input.voice.stop` stops listening.
+                    await emit(
+                        "voice.listening",
+                        {
+                            "active": True,
+                            "status": "Listening to steer…" if loop.is_busy else "Listening…",
+                            "steering": loop.is_busy,
+                        },
+                    )
                 else:
                     _start_native_mic_session(start_turn=0)
             elif mtype == "input.voice.stop":
@@ -542,6 +550,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 loop.tts.backend = config.tts if config.speak_replies else "none"
                 stt.spec = config.stt
                 stt.language = config.stt_language
+                if "stt" in data:
+                    asyncio.create_task(stt.prewarm())
                 mic.set_preferred_device(config.mic_device)
                 approval_mic.set_preferred_device(config.mic_device)
                 await emit("settings.state", redact_settings_for_ui(updated))
@@ -602,6 +612,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                     try:
                         await asyncio.to_thread(download_all_voice_models, stt_spec=config.stt or "parakeet:v3", on_progress=_cb)
                         await emit("voice.models.progress", {"active": False, "stage": "done", "message": "Offline STT & TTS models ready."})
+                        asyncio.create_task(stt.prewarm())
                     except Exception as exc:
                         await emit("voice.models.progress", {"active": False, "stage": "error", "message": f"Download failed: {exc}"})
                     await emit("diagnostics.state", await build_diagnostics())

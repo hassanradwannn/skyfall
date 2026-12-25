@@ -181,6 +181,27 @@ def _macos_frontmost_pid() -> int | None:
     return None
 
 
+def _os_frontmost_pid() -> int | None:
+    """Return the OS foreground window's PID (Windows/macOS) so we only call `bring_to_front`
+    when switching away from another app (preserving open menus/dropdowns in the active app)."""
+    if sys.platform == "darwin":
+        return _macos_frontmost_pid()
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if hwnd:
+                pid = ctypes.c_ulong(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value:
+                    return int(pid.value)
+        except Exception:
+            pass
+    return None
+
+
 def _is_permissions_error(code: str, msg: str, raw: dict[str, Any]) -> bool:
     hay = f"{code} {msg}".lower()
     if any(tok in hay for tok in _PERMISSION_ERROR_TOKENS):
@@ -674,8 +695,9 @@ class CuaDriverBridge:
             pass
         return self.windows
 
-    def _window_at(self, x: int, y: int) -> dict[str, Any] | None:
-        """Return the topmost real window whose bounding box contains screen point (x, y)."""
+    def _windows_at(self, x: int, y: int) -> list[dict[str, Any]]:
+        """Return all real visible windows containing screen point (x, y) in top-to-bottom order."""
+        hits: list[dict[str, Any]] = []
         for w in self.windows:
             if not w.get("is_on_screen", True):
                 continue
@@ -685,8 +707,13 @@ class CuaDriverBridge:
             ww = int(b.get("width") or 0)
             wh = int(b.get("height") or 0)
             if ww > 10 and wh > 10 and wx <= x <= wx + ww and wy <= y <= wy + wh:
-                return w
-        return None
+                hits.append(w)
+        return hits
+
+    def _window_at(self, x: int, y: int) -> dict[str, Any] | None:
+        """Return the topmost real window whose bounding box contains screen point (x, y)."""
+        hits = self._windows_at(x, y)
+        return hits[0] if hits else None
 
     async def _activate_existing_window(self, target: str) -> ActionResult | None:
         """If an app matching `target` is already open (e.g. minimized or in GNOME Stage Manager),
@@ -910,6 +937,27 @@ class CuaDriverBridge:
                 wwid = int(hit_win["window_id"])
                 bw = int(b.get("width") or 0)
                 bh = int(b.get("height") or 0)
+                prev_active = (self.active_pid, self.active_window_id)
+                self.active_pid = wpid
+                self.active_window_id = wwid
+                # In foreground/Drive mode, bring the target window forward BEFORE clicking when
+                # another app (e.g. Skyfall's bar or a Monitor 1 app) holds OS focus so cua-driver
+                # never restores focus back to that prior app right after clicking an input!
+                if delivery_mode == "foreground":
+                    front_pid = await asyncio.to_thread(_os_frontmost_pid)
+                    need_activate = (
+                        (front_pid != wpid) if front_pid is not None else ((wpid, wwid) != prev_active)
+                    )
+                    if need_activate:
+                        try:
+                            await self.call_tool(
+                                "bring_to_front",
+                                {"pid": wpid, "window_id": wwid, "session": self.session_label},
+                                timeout=3.0,
+                            )
+                            await asyncio.sleep(0.06)
+                        except Exception:
+                            pass
                 args.update({
                     "target": {
                         "kind": "window",
@@ -920,9 +968,11 @@ class CuaDriverBridge:
                     "y": max(0, sy - int(b.get("y") or 0)),
                     "delivery_mode": delivery_mode,
                 })
+                # ALWAYS pass `coordinate_space` on ALL OSes whenever supported! cua-driver 0.86.0+
+                # downscales large window captures (e.g. 1920x1032 -> 1456x782, frame_scale=0.759),
+                # which otherwise causes +31.7% click drift on non-primary monitors & background clicks.
                 if (
-                    (sys.platform == "darwin" or self.scale_factor != 1.0)
-                    and bw > 0
+                    bw > 0
                     and bh > 0
                     and "coordinate_space" in self._tool_props.get("click", set())
                 ):
@@ -933,6 +983,9 @@ class CuaDriverBridge:
                 # Secondary monitor bare desktop / taskbar on Windows: Win32 SetCursorPos supports full virtual desktop
                 return await asyncio.to_thread(_win32_fallback_execute, cmd)
             else:
+                if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
+                    self.active_pid = int(hit_win["pid"])
+                    self.active_window_id = int(hit_win["window_id"])
                 # On macOS foreground/Drive clicks, activate an inactive target app first so
                 # macOS doesn't eat the first click just to focus the window (without disturbing
                 # already-active apps that may have open menus/popovers).
@@ -965,10 +1018,7 @@ class CuaDriverBridge:
                     "target": {"kind": "desktop", "display_id": "primary"},
                     "delivery_mode": "foreground",
                 })
-                if (
-                    (sys.platform == "darwin" or self.scale_factor != 1.0)
-                    and "coordinate_space" in self._tool_props.get("click", set())
-                ):
+                if "coordinate_space" in self._tool_props.get("click", set()):
                     if not self._desktop_primed:
                         await self._prime_desktop_context()
                     args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
@@ -1011,8 +1061,7 @@ class CuaDriverBridge:
                 args["y"] = max(0, sy - int(b.get("y") or 0))
                 args["delivery_mode"] = delivery_mode
                 if (
-                    (sys.platform == "darwin" or self.scale_factor != 1.0)
-                    and bw > 0
+                    bw > 0
                     and bh > 0
                     and "coordinate_space" in self._tool_props.get("scroll", set())
                 ):
@@ -1026,10 +1075,7 @@ class CuaDriverBridge:
                 args["y"] = sy
                 args["target"] = {"kind": "desktop", "display_id": "primary"}
                 args["delivery_mode"] = "foreground"
-                if (
-                    (sys.platform == "darwin" or self.scale_factor != 1.0)
-                    and "coordinate_space" in self._tool_props.get("scroll", set())
-                ):
+                if "coordinate_space" in self._tool_props.get("scroll", set()):
                     if not self._desktop_primed:
                         await self._prime_desktop_context()
                     args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
@@ -1133,6 +1179,8 @@ class CuaDriverBridge:
             if not on_primary and hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
                 b = hit_win.get("bounds") or hit_win
                 wx, wy = int(b.get("x") or 0), int(b.get("y") or 0)
+                bw, bh = int(b.get("width") or 0), int(b.get("height") or 0)
+                wpid, wwid = int(hit_win["pid"]), int(hit_win["window_id"])
                 tool_name = "drag"
                 args.update({
                     "from_x": max(0, x1 - wx),
@@ -1142,10 +1190,14 @@ class CuaDriverBridge:
                     "delivery_mode": "foreground",
                     "target": {
                         "kind": "window",
-                        "pid": int(hit_win["pid"]),
-                        "window_id": int(hit_win["window_id"]),
+                        "pid": wpid,
+                        "window_id": wwid,
                     },
                 })
+                if bw > 0 and bh > 0 and "coordinate_space" in self._tool_props.get("drag", set()):
+                    if (wpid, wwid) not in self._primed_windows:
+                        await self._prime_window_context(wpid, wwid)
+                    args["coordinate_space"] = {"width": bw, "height": bh}
             elif not on_primary and sys.platform == "win32":
                 return await asyncio.to_thread(_win32_fallback_execute, cmd)
             else:
@@ -1158,10 +1210,7 @@ class CuaDriverBridge:
                     "delivery_mode": "foreground",
                     "target": {"kind": "desktop", "display_id": "primary"},
                 })
-                if (
-                    (sys.platform == "darwin" or self.scale_factor != 1.0)
-                    and "coordinate_space" in self._tool_props.get("drag", set())
-                ):
+                if "coordinate_space" in self._tool_props.get("drag", set()):
                     if not self._desktop_primed:
                         await self._prime_desktop_context()
                     args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
@@ -1173,7 +1222,14 @@ class CuaDriverBridge:
         except Exception as exc:
             return ActionResult(ok=False, route="error", effect="error", message=str(exc))
 
-        # Auto-recover from transient cua-driver 0.86.0+ refusals (`screenshot_context_missing` & `user_busy`)
+        # Auto-recover from transient cua-driver 0.86.0+ refusals:
+        # 1. `screenshot_context_missing` -> prime desktop or window screenshot and retry.
+        # 2. `user_busy` -> brief pause and retry.
+        # 3. `focus moved away from the guarded window` (multi-process WebView2/UWP/Electron apps
+        #    like WhatsApp/Teams where focus legitimately moves to an embedded child renderer PID) ->
+        #    retry on the inner overlapping window at (x, y) or deliver a direct OS foreground click
+        #    so focus stays pinned on the clicked input!
+        tried_child_pids: set[int] = set()
         for _retry in range(2):
             if not raw.get("isError"):
                 break
@@ -1187,6 +1243,62 @@ class CuaDriverBridge:
                     await self._prime_desktop_context()
             elif "user_busy" in err_blob:
                 await asyncio.sleep(0.6)
+            elif (
+                ("focus moved away" in err_blob or "guarded window" in err_blob or "input interrupted" in err_blob)
+                and delivery_mode == "foreground"
+                and cmd.op in ("click", "double", "scroll", "drag")
+            ):
+                tgt = args.get("target") if isinstance(args.get("target"), dict) else {}
+                cur_pid = int(tgt.get("pid") or 0)
+                if cur_pid:
+                    tried_child_pids.add(cur_pid)
+                px = cmd.args.get("x") if "x" in cmd.args else cmd.args.get("x1")
+                py = cmd.args.get("y") if "y" in cmd.args else cmd.args.get("y1")
+                alt_win = None
+                if isinstance(px, int) and isinstance(py, int):
+                    for cand in self._windows_at(px, py):
+                        cpid = int(cand.get("pid") or 0)
+                        if cpid and cpid not in tried_child_pids and cand.get("window_id"):
+                            alt_win = cand
+                            break
+                if alt_win is not None and isinstance(px, int) and isinstance(py, int):
+                    cb = alt_win.get("bounds") or alt_win
+                    cpid = int(alt_win["pid"])
+                    cwid = int(alt_win["window_id"])
+                    cbw = int(cb.get("width") or 0)
+                    cbh = int(cb.get("height") or 0)
+                    tried_child_pids.add(cpid)
+                    self.active_pid = cpid
+                    self.active_window_id = cwid
+                    args["target"] = {"kind": "window", "pid": cpid, "window_id": cwid}
+                    if "x" in args and "y" in args:
+                        args["x"] = max(0, px - int(cb.get("x") or 0))
+                        args["y"] = max(0, py - int(cb.get("y") or 0))
+                    if cbw > 0 and cbh > 0 and "coordinate_space" in self._tool_props.get(tool_name, set()):
+                        if (cpid, cwid) not in self._primed_windows:
+                            await self._prime_window_context(cpid, cwid)
+                        args["coordinate_space"] = {"width": cbw, "height": cbh}
+                elif (
+                    isinstance(px, int)
+                    and isinstance(py, int)
+                    and self._is_on_primary(px, py)
+                    and tgt.get("kind") == "window"
+                ):
+                    # Primary-display multi-process WebView/Electron window: retry as desktop click
+                    args["target"] = {"kind": "desktop", "display_id": "primary"}
+                    if "x" in args and "y" in args:
+                        args["x"] = px
+                        args["y"] = py
+                    if "coordinate_space" in self._tool_props.get(tool_name, set()):
+                        if not self._desktop_primed:
+                            await self._prime_desktop_context()
+                        args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
+                else:
+                    # Direct OS foreground fallback (keeps focus on embedded WebView/child process)
+                    os_res = await asyncio.to_thread(_native_foreground_fallback, cmd)
+                    if os_res is not None and os_res.ok:
+                        return os_res
+                    break
             else:
                 break
             try:
@@ -1253,6 +1365,31 @@ class CuaDriverBridge:
                     pass
         if self._reader:
             self._reader.cancel()
+
+
+def _native_foreground_fallback(cmd: Command) -> ActionResult | None:
+    """Cross-platform direct OS foreground fallback used only when cua-driver's single-PID window
+    guard aborts on multi-process embedded WebViews/UWP/child renderers."""
+    if sys.platform == "win32":
+        return _win32_fallback_execute(cmd)
+    if sys.platform.startswith("linux") and shutil.which("xdotool"):
+        try:
+            if cmd.op in ("click", "double"):
+                sx, sy = int(cmd.args["x"]), int(cmd.args["y"])
+                btn = {"left": "1", "middle": "2", "right": "3"}.get(
+                    str(cmd.args.get("button", "left")).lower(), "1"
+                )
+                cnt = 2 if cmd.op == "double" else max(1, int(cmd.args.get("count", 1) or 1))
+                argv = ["xdotool", "mousemove", "--sync", str(sx), str(sy), "click"]
+                if cnt > 1:
+                    argv.extend(["--repeat", str(cnt), "--delay", "50"])
+                argv.append(btn)
+                r = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
+                if r.returncode == 0:
+                    return ActionResult(ok=True, route="xdotool_fallback", effect="confirmed", target_x=sx, target_y=sy)
+        except Exception:
+            pass
+    return None
 
 
 def _win32_fallback_execute(cmd: Command) -> ActionResult:

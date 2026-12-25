@@ -1801,7 +1801,7 @@ wheels = [
 
 [[package]]
 name = "skyfall-brain"
-version = "0.2.22"
+version = "0.2.25"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

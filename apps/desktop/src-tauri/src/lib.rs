@@ -23,6 +23,7 @@ struct BrainState {
     tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
     _sidecar: Mutex<Option<brain_sidecar::BrainSidecar>>,
     current_mode: Mutex<String>,
+    last_listen_toggle: Mutex<Option<std::time::Instant>>,
 }
 
 fn default_toggle_listen() -> String {
@@ -274,10 +275,34 @@ fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Shor
     }
 
     if let Err(e) = apply_shortcut(app, &cfg.toggle_listen, |h| {
+        // 400ms debounce prevents OS key-repeat (Windows WM_HOTKEY / X11 / macOS) from
+        // double-firing on a single press and immediately toggling listening back off!
+        let should_fire = {
+            let state = h.state::<BrainState>();
+            let now = std::time::Instant::now();
+            if let Ok(mut guard) = state.last_listen_toggle.lock() {
+                if let Some(prev) = *guard {
+                    if now.duration_since(prev) < Duration::from_millis(400) {
+                        false
+                    } else {
+                        *guard = Some(now);
+                        true
+                    }
+                } else {
+                    *guard = Some(now);
+                    true
+                }
+            } else {
+                true
+            }
+        };
+        if !should_fire {
+            return;
+        }
         if let Some(win) = h.get_webview_window("main") {
             let _ = win.show();
         }
-        let _ = h.emit("skyfall://toggle-listen", ());
+        emit_to_main(h, "skyfall://toggle-listen");
     }) {
         errors.insert("toggle_listen".into(), e);
     }
@@ -629,6 +654,7 @@ pub fn run() {
             tx: Mutex::new(None),
             _sidecar: Mutex::new(None),
             current_mode: Mutex::new("drive".into()),
+            last_listen_toggle: Mutex::new(None),
         })
         .setup(move |app| {
             if let Ok(mut guard) = listener_slot.lock() {

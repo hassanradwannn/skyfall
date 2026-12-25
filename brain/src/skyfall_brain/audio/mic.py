@@ -11,6 +11,7 @@ Backends (auto-detected in order):
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import math
 import os
 import shutil
@@ -26,6 +27,37 @@ SAMPLE_RATE = 16_000
 BYTES_PER_SAMPLE = 2
 CHUNK_MS = 80
 CHUNK_BYTES = int(SAMPLE_RATE * BYTES_PER_SAMPLE * CHUNK_MS / 1000)
+PRE_ROLL_MS = 350.0
+
+
+def _downmix_to_mono_pcm16(raw: bytes, channels: int) -> bytes:
+    """Downmix interleaved int16 PCM to mono without losing signal on single-sided stereo mics.
+
+    Opening Windows WASAPI stereo devices at `channels=2` and downmixing cleanly avoids
+    PortAudio's `channels=1` attenuation (~10x weaker on some USB/monitor mics).
+    """
+    if not raw or channels <= 1:
+        return raw
+    n_frames = len(raw) // (2 * channels)
+    if n_frames <= 0:
+        return b""
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+
+        arr = np.frombuffer(raw[: n_frames * 2 * channels], dtype=np.int16).reshape(n_frames, channels)
+        if channels == 2:
+            l_pk = int(np.max(np.abs(arr[:, 0])))
+            r_pk = int(np.max(np.abs(arr[:, 1])))
+            if l_pk > r_pk * 4:
+                return arr[:, 0].tobytes()
+            if r_pk > l_pk * 4:
+                return arr[:, 1].tobytes()
+        mono = np.mean(arr.astype(np.float32), axis=1)
+        return np.clip(mono, -32768.0, 32767.0).astype(np.int16).tobytes()
+    except Exception:
+        samples = struct.unpack_from(f"<{n_frames * channels}h", raw, 0)
+        out = [sum(samples[i * channels : (i + 1) * channels]) // channels for i in range(n_frames)]
+        return struct.pack(f"<{len(out)}h", *out)
 
 
 def _pcm_rms(chunk: bytes) -> float:
@@ -535,13 +567,14 @@ class MicRecorder:
         )
         assert self._proc.stdout is not None
 
-        buf = bytearray()
+        speech_buf = bytearray()
+        pre_roll: deque[tuple[float, bytes]] = deque()
+        pre_roll_ms = 0.0
         started_at = time.monotonic()
         heard_speech = False
+        speech_started = False
         speech_ms = 0.0
-        elapsed_audio_ms = 0.0
-        calib_samples: list[float] = []
-        noise_floor = speech_threshold * 0.45
+        noise_floor = min(0.006, speech_threshold * 0.6)
         last_voice_at = started_at
 
         while not self._stop_event.is_set():
@@ -556,35 +589,46 @@ class MicRecorder:
                 continue
             if not chunk:
                 break
-            buf.extend(chunk)
             chunk_ms = (len(chunk) * 1000.0) / (SAMPLE_RATE * BYTES_PER_SAMPLE)
-            elapsed_audio_ms += chunk_ms
 
             rms = _pcm_rms(chunk)
             if on_level is not None:
                 await on_level(rms)
 
-            if elapsed_audio_ms <= 160.0 and rms < 0.06:
-                calib_samples.append(rms)
-                ordered = sorted(calib_samples)
-                noise_floor = min(0.06, ordered[len(ordered) // 2])
-                continue
-
-            adaptive_thresh = max(speech_threshold, min(0.12, noise_floor * 2.2 + 0.008))
+            # Never absorb voice-level frames (>= 0.010) into noise_floor; cap noise_floor <= 0.015.
+            adaptive_thresh = max(speech_threshold, min(0.06, noise_floor * 2.0 + 0.004))
             if rms >= adaptive_thresh:
+                if not speech_started:
+                    speech_started = True
+                    for _ms, prev_chunk in pre_roll:
+                        speech_buf.extend(prev_chunk)
+                    pre_roll.clear()
+                    pre_roll_ms = 0.0
+                speech_buf.extend(chunk)
                 speech_ms += chunk_ms
                 last_voice_at = now
                 if speech_ms >= min_speech_ms:
                     heard_speech = True
             else:
-                if not heard_speech:
-                    noise_floor = min(0.06, noise_floor * 0.92 + rms * 0.08)
-                elif now - last_voice_at >= silence_seconds:
+                if speech_started:
+                    speech_buf.extend(chunk)
+                else:
+                    pre_roll.append((chunk_ms, chunk))
+                    pre_roll_ms += chunk_ms
+                    while pre_roll and pre_roll_ms > PRE_ROLL_MS:
+                        old_ms, _ = pre_roll.popleft()
+                        pre_roll_ms -= old_ms
+                if not heard_speech and rms < 0.010:
+                    noise_floor = min(0.015, noise_floor * 0.90 + rms * 0.10)
+                elif heard_speech and (now - last_voice_at >= silence_seconds):
                     break
 
         if require_speech and not heard_speech:
             return b""
-        return bytes(buf)
+        if not speech_buf and pre_roll:
+            for _ms, prev_chunk in pre_roll:
+                speech_buf.extend(prev_chunk)
+        return bytes(speech_buf)
 
     async def _record_sounddevice(
         self,
@@ -624,27 +668,47 @@ class MicRecorder:
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue()
 
-        def _make_cb(sid: int):
+        def _make_cb(sid: int, n_ch: int):
             def _cb(indata: bytes, _frames: int, _t: object, _status: object) -> None:
-                loop.call_soon_threadsafe(q.put_nowait, (sid, bytes(indata)))
+                raw_bytes = bytes(indata)
+                mono = _downmix_to_mono_pcm16(raw_bytes, n_ch) if n_ch > 1 else raw_bytes
+                loop.call_soon_threadsafe(q.put_nowait, (sid, mono))
             return _cb
 
-        with contextlib.ExitStack() as stack:
-            opened: dict[int, tuple[int | None, int]] = {}
-            for sid, (dev_idx, sr) in enumerate(targets):
+        try:
+            all_devices = sd.query_devices()
+        except Exception:
+            all_devices = []
+
+        def _preferred_channels(dev_idx: int | None) -> int:
+            if isinstance(dev_idx, int) and 0 <= dev_idx < len(all_devices):
+                max_ch = int(all_devices[dev_idx].get("max_input_channels") or 1)
+                return min(2, max(1, max_ch))
+            return 1
+
+        def _open_stream(stack_obj: contextlib.ExitStack, sid: int, dev_idx: int | None, sr: int) -> bool:
+            want_ch = _preferred_channels(dev_idx)
+            for ch in ((want_ch, 1) if want_ch > 1 else (1,)):
                 try:
                     stream = sd.RawInputStream(
                         device=dev_idx,
                         samplerate=sr,
-                        channels=1,
+                        channels=ch,
                         dtype="int16",
                         blocksize=0,
-                        callback=_make_cb(sid),
+                        callback=_make_cb(sid, ch),
                     )
-                    stack.enter_context(stream)
-                    opened[sid] = (dev_idx, sr)
+                    stack_obj.enter_context(stream)
+                    return True
                 except Exception:
                     continue
+            return False
+
+        with contextlib.ExitStack() as stack:
+            opened: dict[int, tuple[int | None, int]] = {}
+            for sid, (dev_idx, sr) in enumerate(targets):
+                if _open_stream(stack, sid, dev_idx, sr):
+                    opened[sid] = (dev_idx, sr)
 
             if not opened and self._sd_device_proven:
                 # Previously proven mic was unplugged; re-enumerate all mics once
@@ -652,19 +716,8 @@ class MicRecorder:
                 self._sd_device_proven = False
                 found = await asyncio.to_thread(_list_sounddevice_inputs_sync, sd, 3)
                 for sid, (dev_idx, sr) in enumerate(found):
-                    try:
-                        stream = sd.RawInputStream(
-                            device=dev_idx,
-                            samplerate=sr,
-                            channels=1,
-                            dtype="int16",
-                            blocksize=0,
-                            callback=_make_cb(sid),
-                        )
-                        stack.enter_context(stream)
+                    if _open_stream(stack, sid, dev_idx, sr):
                         opened[sid] = (dev_idx, sr)
-                    except Exception:
-                        continue
 
             if not opened:
                 raise RuntimeError("No working audio input device could be opened.")
@@ -675,12 +728,13 @@ class MicRecorder:
             heard_speech = False
             last_voice_at = started_at
 
-            # Per-stream buffers & adaptive VAD state
-            bufs: dict[int, bytearray] = {sid: bytearray() for sid in opened}
+            # Per-stream 350ms pre-roll ring buffer + speech buffer & voice-safe adaptive VAD
+            speech_bufs: dict[int, bytearray] = {sid: bytearray() for sid in opened}
+            speech_started_map: dict[int, bool] = {sid: False for sid in opened}
+            pre_rolls: dict[int, deque[tuple[float, bytes]]] = {sid: deque() for sid in opened}
+            pre_roll_ms_map: dict[int, float] = {sid: 0.0 for sid in opened}
             speech_ms_map: dict[int, float] = {sid: 0.0 for sid in opened}
-            elapsed_ms_map: dict[int, float] = {sid: 0.0 for sid in opened}
-            calib_map: dict[int, list[float]] = {sid: [] for sid in opened}
-            noise_floor_map: dict[int, float] = {sid: speech_threshold * 0.45 for sid in opened}
+            noise_floor_map: dict[int, float] = {sid: min(0.006, speech_threshold * 0.6) for sid in opened}
             latest_rms: dict[int, float] = {sid: 0.0 for sid in opened}
 
             while not self._stop_event.is_set():
@@ -699,9 +753,7 @@ class MicRecorder:
                     continue
 
                 _dev_idx, sr = opened[sid]
-                bufs[sid].extend(chunk)
                 chunk_ms = (len(chunk) * 1000.0) / (sr * BYTES_PER_SAMPLE)
-                elapsed_ms_map[sid] += chunk_ms
                 rms = _pcm_rms(chunk)
                 latest_rms[sid] = rms
 
@@ -710,14 +762,16 @@ class MicRecorder:
                     shown_rms = rms if locked_sid is not None else max(latest_rms.values(), default=rms)
                     await on_level(shown_rms)
 
-                if elapsed_ms_map[sid] <= 160.0 and rms < 0.06:
-                    calib_map[sid].append(rms)
-                    ordered_cal = sorted(calib_map[sid])
-                    noise_floor_map[sid] = min(0.06, ordered_cal[len(ordered_cal) // 2])
-                    continue
-
-                adaptive_thresh = max(speech_threshold, min(0.12, noise_floor_map[sid] * 2.2 + 0.008))
+                # Never absorb speech-level frames (>= 0.010) into noise_floor; cap noise_floor <= 0.015.
+                adaptive_thresh = max(speech_threshold, min(0.06, noise_floor_map[sid] * 2.0 + 0.004))
                 if rms >= adaptive_thresh:
+                    if not speech_started_map[sid]:
+                        speech_started_map[sid] = True
+                        for _ms, prev_chunk in pre_rolls[sid]:
+                            speech_bufs[sid].extend(prev_chunk)
+                        pre_rolls[sid].clear()
+                        pre_roll_ms_map[sid] = 0.0
+                    speech_bufs[sid].extend(chunk)
                     speech_ms_map[sid] += chunk_ms
                     last_voice_at = now
                     if speech_ms_map[sid] >= min_speech_ms:
@@ -727,9 +781,17 @@ class MicRecorder:
                             self._sd_device = opened[sid]
                             self._sd_device_proven = True
                 else:
-                    if not heard_speech:
-                        noise_floor_map[sid] = min(0.06, noise_floor_map[sid] * 0.92 + rms * 0.08)
-                    elif (locked_sid is None or sid == locked_sid) and (now - last_voice_at >= silence_seconds):
+                    if speech_started_map[sid]:
+                        speech_bufs[sid].extend(chunk)
+                    else:
+                        pre_rolls[sid].append((chunk_ms, chunk))
+                        pre_roll_ms_map[sid] += chunk_ms
+                        while pre_rolls[sid] and pre_roll_ms_map[sid] > PRE_ROLL_MS:
+                            old_ms, _ = pre_rolls[sid].popleft()
+                            pre_roll_ms_map[sid] -= old_ms
+                    if not heard_speech and rms < 0.010:
+                        noise_floor_map[sid] = min(0.015, noise_floor_map[sid] * 0.90 + rms * 0.10)
+                    elif heard_speech and (locked_sid is None or sid == locked_sid) and (now - last_voice_at >= silence_seconds):
                         break
 
         if not heard_speech:
@@ -737,14 +799,19 @@ class MicRecorder:
             if require_speech:
                 return b""
 
+        def _stream_bytes(sid: int) -> bytes:
+            if speech_bufs[sid]:
+                return bytes(speech_bufs[sid])
+            return b"".join(c for _ms, c in pre_rolls[sid])
+
         chosen_sid = locked_sid if locked_sid is not None else max(
-            opened.keys(), key=lambda s: _pcm_peak(bytes(bufs[s])) if bufs[s] else 0
+            opened.keys(), key=lambda s: _pcm_peak(_stream_bytes(s))
         )
         self._sd_device = opened[chosen_sid]
         if heard_speech:
             self._sd_device_proven = True
         capture_rate = opened[chosen_sid][1]
-        raw_pcm = bytes(bufs[chosen_sid])
+        raw_pcm = _stream_bytes(chosen_sid)
         if capture_rate != SAMPLE_RATE:
             return await asyncio.to_thread(_resample_pcm16, raw_pcm, capture_rate, SAMPLE_RATE)
         return raw_pcm

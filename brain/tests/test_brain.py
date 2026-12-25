@@ -1306,3 +1306,275 @@ def test_v0224_prewarmed_acp_session_swaps_with_zero_rpc():
         agy_mod.reset_warm_sessions()
 
     asyncio.run(_run())
+
+
+def test_v0225_coordinate_space_focus_and_webview_guard_recovery(monkeypatch):
+    from skyfall_brain.driver import cua_bridge as cb
+
+    class _MultiMonBridge(CuaDriverBridge):
+        def __init__(self) -> None:
+            super().__init__(dry_fallback=True)
+            self.connected = True
+            self.primary_left = 0
+            self.primary_top = 0
+            self.screen_width = 1920
+            self.screen_height = 1080
+            self._tools = {"click", "bring_to_front", "get_window_state", "get_desktop_state"}
+            self._tool_props = {
+                "click": {"x", "y", "button", "count", "coordinate_space", "target", "delivery_mode"},
+            }
+            self.windows = [
+                {
+                    "app_name": "Antigravity.exe",
+                    "title": "Antigravity",
+                    "pid": 2001,
+                    "window_id": 5001,
+                    "is_on_screen": True,
+                    "bounds": {"x": -1920, "y": 0, "width": 1920, "height": 1032},
+                },
+                {
+                    "app_name": "WhatsApp.Root.exe",
+                    "title": "WhatsApp",
+                    "pid": 3001,
+                    "window_id": 6001,
+                    "is_on_screen": True,
+                    "bounds": {"x": 1920, "y": 0, "width": 1920, "height": 1032},
+                },
+                {
+                    "app_name": "msedgewebview2.exe",
+                    "title": "WhatsApp Content",
+                    "pid": 3002,
+                    "window_id": 6002,
+                    "is_on_screen": True,
+                    "bounds": {"x": 1920, "y": 40, "width": 1920, "height": 992},
+                },
+            ]
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+            self.guard_pids: set[int] = set()
+
+        async def call_tool(self, name: str, arguments: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+            self.calls.append((name, dict(arguments)))
+            if name == "click":
+                tgt = arguments.get("target") or {}
+                if int(tgt.get("pid") or 0) in self.guard_pids:
+                    return {
+                        "isError": True,
+                        "structuredContent": {
+                            "refusal": {
+                                "code": "input_interrupted",
+                                "message": "input interrupted: focus moved away from the guarded window",
+                            }
+                        },
+                    }
+            return {"structuredContent": {"route": "foreground", "effect": "confirmed"}}
+
+    async def _run():
+        # Simulate non-macOS (Windows) platform
+        monkeypatch.setattr(cb.sys, "platform", "win32")
+        front_pid_box = [9999]  # Skyfall bar holds focus initially
+        monkeypatch.setattr(cb, "_os_frontmost_pid", lambda: front_pid_box[0])
+
+        b = _MultiMonBridge()
+        # 1. Secondary monitor window click on Windows passes exact window coordinate_space
+        #    and brings target window forward when another app holds focus!
+        res = await b.execute(parse_line("click -1800 220 left"), delivery_mode="foreground")  # type: ignore[arg-type]
+        assert res.ok is True
+        tool_names = [n for n, _ in b.calls]
+        assert "bring_to_front" in tool_names
+        assert "get_window_state" in tool_names
+        assert tool_names.index("bring_to_front") < tool_names.index("click")
+        click_args = next(a for n, a in b.calls if n == "click")
+        assert click_args["x"] == 120 and click_args["y"] == 220
+        assert click_args["coordinate_space"] == {"width": 1920, "height": 1032}
+
+        # 2. If target is ALREADY OS frontmost, skip bring_to_front (preserves open popups/menus)
+        b.calls.clear()
+        front_pid_box[0] = 2001
+        res2 = await b.execute(parse_line("click -1750 260 left"), delivery_mode="foreground")  # type: ignore[arg-type]
+        assert res2.ok is True
+        assert all(n != "bring_to_front" for n, _ in b.calls)
+
+        # 3. Multi-process WebView guard failure retries overlapping child window at (x, y)
+        b.calls.clear()
+        front_pid_box[0] = 9999
+        b.guard_pids = {3001}
+        res3 = await b.execute(parse_line("click 2200 180 left"), delivery_mode="foreground")  # type: ignore[arg-type]
+        assert res3.ok is True
+        wa_clicks = [a for n, a in b.calls if n == "click"]
+        assert len(wa_clicks) == 2
+        assert wa_clicks[0]["target"]["pid"] == 3001
+        assert wa_clicks[1]["target"]["pid"] == 3002
+        assert wa_clicks[1]["coordinate_space"] == {"width": 1920, "height": 992}
+
+        # 4. If all overlapping windows guard-fail, falls back cleanly to direct OS foreground click
+        b.calls.clear()
+        b.guard_pids = {3001, 3002}
+        native_calls: list[str] = []
+        monkeypatch.setattr(
+            cb,
+            "_native_foreground_fallback",
+            lambda cmd: (
+                native_calls.append(cmd.op)
+                or ActionResult(ok=True, route="win32_fallback", effect="confirmed", target_x=2200, target_y=180)
+            ),
+        )
+        res4 = await b.execute(parse_line("click 2200 180 left"), delivery_mode="foreground")  # type: ignore[arg-type]
+        assert res4.ok is True and res4.route == "win32_fallback"
+        assert native_calls == ["click"]
+
+    asyncio.run(_run())
+
+
+def test_v0225_speculative_done_does_not_abort_after_step_error(monkeypatch):
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.providers.base import StreamTiming
+
+    seen_edges: list[int] = []
+    monkeypatch.setattr(
+        loop_mod,
+        "capture_frame_now",
+        lambda max_edge=1280, monitor=None, **_kw: (seen_edges.append(max_edge) or None),
+    )
+    monkeypatch.setattr(loop_mod, "STEP_SETTLE_SEC", 0.0)
+
+    class _FailFirstClickDriver(CuaDriverBridge):
+        def __init__(self) -> None:
+            super().__init__(dry_fallback=True)
+            self.ops: list[str] = []
+
+        async def execute(self, cmd, *, delivery_mode: str = "background") -> ActionResult:
+            self.ops.append(cmd.op)
+            if len(self.ops) == 1:
+                return ActionResult(ok=False, route="foreground", effect="error", message="focus moved away")
+            return ActionResult(ok=True, route="foreground", effect="confirmed")
+
+    class _SpeculativeDoneProvider:
+        name = "fake:speculative-done"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+            self.turn = 0
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            self.turn += 1
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            if self.turn == 1:
+                # Speculatively finishes batch with `done` even though click 1 fails!
+                yield 'click 400 200 left\ntype "hello"\ndone\n'
+            else:
+                yield 'click 400 200 left\ntype "hello"\ndone\n'
+            self.timing.mark_done()
+
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: _SpeculativeDoneProvider())
+
+    async def _run():
+        async def emit(_e, _d):
+            pass
+
+        drv = _FailFirstClickDriver()
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=drv, frames=FrameRingBuffer())
+        await sky.handle_utterance("search hello")
+        # Must NOT have aborted after Step 1's failed click! Must re-observe at 1920px and finish on Step 2.
+        assert seen_edges == [1280, 1920]
+        assert drv.ops.count("click") == 2
+
+    asyncio.run(_run())
+
+
+def test_v0225_mic_downmix_voice_safe_vad_and_stt_normalization(monkeypatch):
+    import struct
+    from skyfall_brain.audio import mic as mic_mod
+    from skyfall_brain.audio.stt import _normalize_quiet_pcm16
+
+    # 1. Single-sided stereo mic preserves the active channel without 50% attenuation
+    frames_one_sided = []
+    for _ in range(160):
+        frames_one_sided.extend((5000, 0))
+    raw_one = struct.pack(f"<{len(frames_one_sided)}h", *frames_one_sided)
+    mono_one = mic_mod._downmix_to_mono_pcm16(raw_one, 2)
+    assert mic_mod._pcm_peak(mono_one) == 5000
+
+    # Balanced stereo averages cleanly
+    frames_bal = []
+    for _ in range(160):
+        frames_bal.extend((4000, 4000))
+    raw_bal = struct.pack(f"<{len(frames_bal)}h", *frames_bal)
+    mono_bal = mic_mod._downmix_to_mono_pcm16(raw_bal, 2)
+    assert mic_mod._pcm_peak(mono_bal) == 4000
+
+    # 2. Gentle STT peak normalization boosts quiet speech without touching silence or loud speech
+    quiet_pcm = struct.pack("<1600h", *([1638] * 1600))  # peak = 0.05
+    norm_quiet = _normalize_quiet_pcm16(quiet_pcm)
+    assert mic_mod._pcm_peak(norm_quiet) > 10000
+
+    silent_pcm = struct.pack("<1600h", *([20] * 1600))  # peak ~ 0.0006 (< 0.015)
+    assert _normalize_quiet_pcm16(silent_pcm) == silent_pcm
+
+    loud_pcm = struct.pack("<1600h", *([23000] * 1600))  # peak ~ 0.70 (>= 0.35)
+    assert _normalize_quiet_pcm16(loud_pcm) == loud_pcm
+
+    # 3. Immediate speech at t=0 (rms ~ 0.03) is NOT absorbed into noise_floor, and leading dead
+    #    silence is trimmed to the 350ms pre-roll window!
+    silent_chunk = struct.pack("<1280h", *([0] * 1280))        # 80ms silence
+    speech_chunk = struct.pack("<1280h", *([1200] * 1280))     # 80ms speech (rms ~ 0.037)
+
+    class _FakeStdout:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+
+        async def read(self, _n: int) -> bytes:
+            await asyncio.sleep(0.002)
+            return self._chunks.pop(0) if self._chunks else b""
+
+    class _FakeProc:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self.stdout = _FakeStdout(chunks)
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _run_vad():
+        # Case A: immediate speech right at t=0 (would have been eaten by old 160ms calibration!)
+        chunks_a = [speech_chunk] * 5 + [silent_chunk] * 4
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", lambda *a, **kw: asyncio.sleep(0, result=_FakeProc(chunks_a)))
+        rec = mic_mod.MicRecorder()
+        pcm_a = await rec._record_subprocess(
+            ["parecord"],
+            on_level=None,
+            max_seconds=5.0,
+            silence_seconds=1.35,
+            no_speech_timeout=8.0,
+            speech_threshold=0.008,
+            min_speech_ms=100.0,
+            require_speech=True,
+        )
+        assert len(pcm_a) >= len(speech_chunk) * 5
+
+        # Case B: 20 chunks (1.6s) of dead silence followed by 4 chunks of speech -> pre-roll trims
+        # leading silence to <= ~400ms instead of passing all 1.6s of dead air to STT!
+        chunks_b = [silent_chunk] * 20 + [speech_chunk] * 4
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", lambda *a, **kw: asyncio.sleep(0, result=_FakeProc(chunks_b)))
+        pcm_b = await rec._record_subprocess(
+            ["parecord"],
+            on_level=None,
+            max_seconds=5.0,
+            silence_seconds=1.35,
+            no_speech_timeout=8.0,
+            speech_threshold=0.008,
+            min_speech_ms=100.0,
+            require_speech=True,
+        )
+        # 5 chunks pre-roll (~400ms) + 4 speech chunks = <= 10 chunks (far less than 24 chunks!)
+        assert len(speech_chunk) * 4 <= len(pcm_b) <= len(speech_chunk) * 10
+
+    asyncio.run(_run_vad())
