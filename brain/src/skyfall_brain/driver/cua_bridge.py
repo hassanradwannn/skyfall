@@ -42,19 +42,42 @@ _SHELL_APP_NAMES = {
     "program manager",
     "dock",
     "window server",
+    "windowserver",
+    "notification center",
+    "control center",
+    "window_sharing_indicator",
+    "passive_popup",
 }
+
+_IGNORED_WINDOW_KINDS = {
+    "window_sharing_indicator",
+    "passive_popup",
+}
+
+_PERMISSION_ERROR_TOKENS = (
+    "permissions_pending",
+    "missing_accessibility",
+    "missing_screen_recording",
+    "accessibility_permission",
+    "screen_recording_permission",
+)
 
 
 _CUA_MCP_FLAGS_CACHE: dict[str, list[str]] = {}
 
 
 def _detect_cua_mcp_flags(exe: str) -> list[str]:
-    """Detect whether this `cua-driver` version needs `--legacy-mcp` (0.86.0+)
-    to expose the full individual-tool MCP registry alongside `--no-overlay`."""
+    """Detect CLI flags supported by `cua-driver mcp` across 0.73.x and 0.86.0+ on all OSes.
+
+    - Includes `--legacy-mcp` when advertised (cua-driver 0.86.0+) so individual desktop tools work.
+    - Omits `--no-overlay` on macOS unless explicitly listed in `mcp --help` (cua-driver 0.86.0
+      on macOS treats `--no-overlay` as serve-only and rejects it on `mcp`).
+    """
     cached = _CUA_MCP_FLAGS_CACHE.get(exe)
     if cached is not None:
         return list(cached)
-    flags = ["--no-overlay"]
+    flags: list[str] = []
+    help_txt = ""
     try:
         env = os.environ.copy()
         if sys.platform.startswith("linux"):
@@ -70,12 +93,103 @@ def _detect_cua_mcp_flags(exe: str) -> list[str]:
             kwargs["creationflags"] = 0x08000000
         res = subprocess.run([exe, "mcp", "--help"], **kwargs)
         help_txt = (res.stdout or "") + "\n" + (res.stderr or "")
-        if "--legacy-mcp" in help_txt:
-            flags = ["--legacy-mcp", "--no-overlay"]
     except Exception:
-        pass
+        help_txt = ""
+
+    if "--legacy-mcp" in help_txt:
+        flags.append("--legacy-mcp")
+    if "--no-overlay" in help_txt:
+        flags.append("--no-overlay")
+    elif sys.platform != "darwin":
+        flags.append("--no-overlay")
+
     _CUA_MCP_FLAGS_CACHE[exe] = list(flags)
     return list(flags)
+
+
+def _macos_display_metrics() -> tuple[int, int, float] | None:
+    """Read physical pixel width, physical pixel height, and Retina scale factor via CoreGraphics."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        cg.CGDisplayPixelsWide.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayPixelsWide.restype = ctypes.c_size_t
+        cg.CGDisplayPixelsHigh.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayPixelsHigh.restype = ctypes.c_size_t
+
+        class _CGPoint(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+        class _CGSize(ctypes.Structure):
+            _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+        class _CGRect(ctypes.Structure):
+            _fields_ = [("origin", _CGPoint), ("size", _CGSize)]
+
+        cg.CGDisplayBounds.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayBounds.restype = _CGRect
+
+        did = cg.CGMainDisplayID()
+        pw = int(cg.CGDisplayPixelsWide(did))
+        ph = int(cg.CGDisplayPixelsHigh(did))
+        lw = float(cg.CGDisplayBounds(did).size.width)
+        scale = round(pw / lw, 2) if pw > 0 and lw > 0 else 1.0
+        if pw > 0 and ph > 0:
+            return pw, ph, max(1.0, scale)
+    except Exception:
+        pass
+    return None
+
+
+def _macos_frontmost_pid() -> int | None:
+    """Return the PID of the currently active macOS application (for inactive-window click focus)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        from AppKit import NSWorkspace  # type: ignore[import-not-found]
+
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is not None:
+            return int(app.processIdentifier())
+    except Exception:
+        pass
+    try:
+        front = subprocess.run(
+            ["lsappinfo", "front"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        ).stdout.strip()
+        if front:
+            info = subprocess.run(
+                ["lsappinfo", "info", "-only", "pid", front],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            ).stdout
+            for token in info.replace("=", " ").split():
+                if token.isdigit():
+                    return int(token)
+    except Exception:
+        pass
+    return None
+
+
+def _is_permissions_error(code: str, msg: str, raw: dict[str, Any]) -> bool:
+    hay = f"{code} {msg}".lower()
+    if any(tok in hay for tok in _PERMISSION_ERROR_TOKENS):
+        return True
+    sc = raw.get("structuredContent") or {}
+    if sc.get("permissions_pending") is True:
+        return True
+    refusal = sc.get("refusal") if isinstance(sc.get("refusal"), dict) else {}
+    return str(refusal.get("code") or "").lower() in _PERMISSION_ERROR_TOKENS
 
 
 def _primary_monitor_size() -> tuple[int, int] | None:
@@ -148,6 +262,8 @@ def find_cua_driver(explicit: str = "") -> str | None:
         ])
     else:
         candidates.extend([
+            Path("/Applications/CuaDriver.app/Contents/MacOS/cua-driver"),
+            home / "Applications" / "CuaDriver.app" / "Contents" / "MacOS" / "cua-driver",
             home / ".local" / "bin" / "cua-driver",
             home / ".cua-driver" / "packages" / "current" / "cua-driver",
             Path("/opt/homebrew/bin/cua-driver"),
@@ -202,15 +318,20 @@ class CuaDriverBridge:
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._reader: asyncio.Task[None] | None = None
         self.connected = False
+        self.permissions_pending = False
         self._tools: set[str] = set()
+        self._tool_props: dict[str, set[str]] = {}
         self.elements: dict[int, ElementInfo] = {}
         self.windows: list[dict[str, Any]] = []
         self.screen_width: int = 1920
         self.screen_height: int = 1080
+        self.scale_factor: float = 1.0
         self.primary_left: int = 0
         self.primary_top: int = 0
         self.active_pid: int | None = None
         self.active_window_id: int | None = None
+        self._desktop_primed = False
+        self._primed_windows: set[tuple[int, int]] = set()
 
     def _is_on_primary(self, x: int, y: int) -> bool:
         return (
@@ -270,17 +391,22 @@ class CuaDriverBridge:
             )
             await self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             self.connected = True
-            # Discover advertised tool surface so both cua-driver 0.73.x and 0.86.0+ work seamlessly
+            # Discover advertised tool surface & schemas so both 0.73.x and 0.86.0+ work seamlessly
             try:
                 listed = await self._rpc("tools/list", {}, timeout=5.0)
                 raw_tools = listed.get("tools") if isinstance(listed, dict) else []
-                self._tools = {
-                    str(t["name"])
-                    for t in (raw_tools or [])
-                    if isinstance(t, dict) and t.get("name")
-                }
+                self._tools = set()
+                self._tool_props = {}
+                for t in raw_tools or []:
+                    if isinstance(t, dict) and t.get("name"):
+                        name = str(t["name"])
+                        self._tools.add(name)
+                        props = (t.get("inputSchema") or {}).get("properties")
+                        if isinstance(props, dict):
+                            self._tool_props[name] = {str(k) for k in props.keys()}
             except Exception:
                 self._tools = set()
+                self._tool_props = {}
             if not self._tools or "start_session" in self._tools:
                 try:
                     await self.call_tool(
@@ -309,9 +435,43 @@ class CuaDriverBridge:
                     )
                 except Exception:
                     pass
-            # Read exact primary display bounds (`get_screen_size` on 0.73.x, `mss` on 0.86.0+)
+            # Read exact display bounds & Retina scale factor across 0.73.x and 0.86.0+
             got_bounds = False
-            if "get_screen_size" in self._tools:
+            if sys.platform == "darwin":
+                mac_metrics = await asyncio.to_thread(_macos_display_metrics)
+                if mac_metrics is not None:
+                    self.screen_width, self.screen_height, self.scale_factor = mac_metrics
+                    got_bounds = True
+            if "get_desktop_state" in self._tools:
+                try:
+                    res = await self.call_tool(
+                        "get_desktop_state",
+                        {"metadata_only": "display", "session": self.session_label},
+                        timeout=4.0,
+                    )
+                    if res.get("isError"):
+                        code, msg = _extract_error_info(res)
+                        if _is_permissions_error(code, msg, res):
+                            self.permissions_pending = True
+                    else:
+                        sc = res.get("structuredContent") or {}
+                        sf = float(sc.get("scale_factor") or sc.get("backing_scale_factor") or 0.0)
+                        if sf >= 1.0:
+                            self.scale_factor = sf
+                        w = int(sc.get("width") or 0)
+                        h = int(sc.get("height") or 0)
+                        if w > 0 and h > 0:
+                            # If macOS display metadata returned logical points while scale > 1, normalize to physical
+                            if sys.platform == "darwin" and self.scale_factor > 1.0 and not got_bounds:
+                                w = round(w * self.scale_factor)
+                                h = round(h * self.scale_factor)
+                            if not got_bounds or w >= self.screen_width:
+                                self.screen_width = w
+                                self.screen_height = h
+                                got_bounds = True
+                except Exception:
+                    pass
+            if not got_bounds and "get_screen_size" in self._tools:
                 try:
                     sc = (
                         await self.call_tool("get_screen_size", {"session": self.session_label}, timeout=3.0)
@@ -326,6 +486,10 @@ class CuaDriverBridge:
                 mon = await asyncio.to_thread(_primary_monitor_size)
                 if mon is not None:
                     self.screen_width, self.screen_height = mon
+            # Prime desktop screenshot context once on startup so cua-driver 0.86.0+ never refuses
+            # clicks with `screenshot_context_missing` (`desktop_never_read`)!
+            if "get_desktop_state" in self._tools and not self.permissions_pending:
+                await self._prime_desktop_context()
             return True
         except Exception:
             await self.close()
@@ -390,14 +554,79 @@ class CuaDriverBridge:
             pass
         return None
 
+    async def _prime_desktop_context(self) -> bool:
+        """Prime cua-driver's desktop screenshot context so coordinate-based clicks never fail with
+        `screenshot_context_missing` (`desktop_never_read`)."""
+        if not self.connected or ("get_desktop_state" not in self._tools and self._tools):
+            return False
+        try:
+            res = await self.call_tool("get_desktop_state", {"session": self.session_label}, timeout=5.0)
+            if res.get("isError"):
+                code, msg = _extract_error_info(res)
+                if _is_permissions_error(code, msg, res):
+                    self.permissions_pending = True
+                return False
+            self._desktop_primed = True
+            return True
+        except Exception:
+            return False
+
+    async def _prime_window_context(self, pid: int, window_id: int) -> bool:
+        """Prime cua-driver's per-window screenshot context so window-targeted clicks never fail with
+        `screenshot_context_missing` (`window_never_read`)."""
+        if not self.connected or ("get_window_state" not in self._tools and self._tools):
+            return False
+        try:
+            res = await self.call_tool(
+                "get_window_state",
+                {
+                    "pid": int(pid),
+                    "window_id": int(window_id),
+                    "include_screenshot": True,
+                    "include_accessibility_tree": False,
+                    "session": self.session_label,
+                },
+                timeout=4.0,
+            )
+            if res.get("isError"):
+                code, msg = _extract_error_info(res)
+                if _is_permissions_error(code, msg, res):
+                    self.permissions_pending = True
+                return False
+            self._primed_windows.add((int(pid), int(window_id)))
+            return True
+        except Exception:
+            return False
+
     def _is_real_window(self, w: dict[str, Any]) -> bool:
         app = str(w.get("app_name") or "").strip().lower()
         title = str(w.get("title") or "").strip().lower()
+        kind = str(w.get("kind") or w.get("window_kind") or w.get("role") or "").strip().lower()
+        if kind in _IGNORED_WINDOW_KINDS:
+            return False
         if app in _SHELL_APP_NAMES or title.startswith("@!0,0"):
             return False
         if "skyfall" in app or title in ("skyfall", "skyfall overlay"):
             return False
         return True
+
+    def _scale_macos_window(self, w: dict[str, Any]) -> dict[str, Any]:
+        """Scale macOS logical window bounds into physical Retina pixels matching screenshots/overlay."""
+        if sys.platform != "darwin" or self.scale_factor <= 1.0:
+            return w
+        sf = self.scale_factor
+        out = dict(w)
+        if isinstance(w.get("bounds"), dict):
+            b = dict(w["bounds"])
+            for k in ("x", "y", "width", "height"):
+                if b.get(k) is not None:
+                    b[k] = round(float(b[k]) * sf)
+            out["bounds"] = b
+        else:
+            for k in ("x", "y", "width", "height"):
+                if out.get(k) is not None:
+                    out[k] = round(float(out[k]) * sf)
+        return out
 
     async def refresh_windows(self) -> list[dict[str, Any]]:
         """Refresh the list of open application windows (excluding desktop shell & Skyfall)."""
@@ -405,27 +634,37 @@ class CuaDriverBridge:
             return self.windows
         try:
             wins = await self.call_tool("list_windows", {"session": self.session_label}, timeout=2.5)
+            if wins.get("isError"):
+                code, msg = _extract_error_info(wins)
+                if _is_permissions_error(code, msg, wins):
+                    self.permissions_pending = True
+                return self.windows
             sc = wins.get("structuredContent") or {}
             raw_list = sc.get("windows") or []
-            filtered = [w for w in raw_list if isinstance(w, dict) and self._is_real_window(w)]
+            filtered = [
+                self._scale_macos_window(w)
+                for w in raw_list
+                if isinstance(w, dict) and self._is_real_window(w)
+            ]
+            # Sort topmost / current-Space windows first so `_window_at` hits the front window accurately
+            filtered.sort(
+                key=lambda w: (
+                    1 if w.get("on_current_space", True) else 0,
+                    0 if w.get("minimized", False) else 1,
+                    1 if w.get("is_on_screen", True) else 0,
+                    1 if (w.get("is_focused") or w.get("focused") or w.get("is_active")) else 0,
+                    int(w.get("z_index") or 0),
+                ),
+                reverse=True,
+            )
             self.windows = filtered
-            # Always track the topmost visible non-minimized window so newly opened
-            # dialogs/apps in multi-step workflows become the active element target.
             visible = [
                 w for w in filtered
-                if not w.get("minimized", False) and w.get("is_on_screen", True)
+                if not w.get("minimized", False)
+                and w.get("is_on_screen", True)
+                and w.get("on_current_space", True)
             ]
-            top = None
-            if visible:
-                top = max(
-                    visible,
-                    key=lambda w: (
-                        1 if (w.get("is_focused") or w.get("focused") or w.get("is_active")) else 0,
-                        int(w.get("z_index") or 0),
-                    ),
-                )
-            elif filtered:
-                top = filtered[0]
+            top = visible[0] if visible else (filtered[0] if filtered else None)
             if top is not None:
                 if top.get("pid") is not None:
                     self.active_pid = int(top["pid"])
@@ -558,15 +797,16 @@ class CuaDriverBridge:
             return list(self.elements.values())
         sc = res.get("structuredContent") or {}
         raw_els = sc.get("elements") or []
+        sf = self.scale_factor if (sys.platform == "darwin" and self.scale_factor > 1.0) else 1.0
         parsed: dict[int, ElementInfo] = {}
         for idx, el in enumerate(raw_els, start=1):
             if not isinstance(el, dict):
                 continue
             bounds = el.get("frame") or el.get("bounds") or el.get("rect") or {}
-            w = int(bounds.get("width") or bounds.get("w") or 24)
-            h = int(bounds.get("height") or bounds.get("h") or 24)
-            x = int((bounds.get("x") or 0) + w / 2)
-            y = int((bounds.get("y") or 0) + h / 2)
+            w = round(float(bounds.get("width") or bounds.get("w") or 24) * sf)
+            h = round(float(bounds.get("height") or bounds.get("h") or 24) * sf)
+            x = round((float(bounds.get("x") or 0) * sf) + w / 2.0)
+            y = round((float(bounds.get("y") or 0) * sf) + h / 2.0)
             parsed[idx] = ElementInfo(
                 index=idx,
                 token=str(el.get("element_token") or el.get("token") or ""),
@@ -641,38 +881,92 @@ class CuaDriverBridge:
             })
         elif cmd.op in ("click", "double"):
             tool_name = "click"
-            args.update({
-                "button": cmd.args.get("button", "left"),
-                "count": 2 if cmd.op == "double" else cmd.args.get("count", 1),
-            })
+            btn = str(cmd.args.get("button", "left") or "left").lower()
+            cnt = 2 if cmd.op == "double" else int(cmd.args.get("count", 1) or 1)
+            args["button"] = btn
+            # cua-driver 0.86.0+ rejects `count` on non-left clicks (and redundant count=1).
+            if btn == "left" and cnt > 1:
+                args["count"] = cnt
             sx = int(cmd.args["x"])
             sy = int(cmd.args["y"])
             on_primary = self._is_on_primary(sx, sy)
             # On secondary monitors (which may have x < 0 or x >= primary_width), ALWAYS resolve
             # the window under (sx, sy) so window-local positive coords hit accurately across OSes!
-            hit_win = self._window_at(sx, sy) if (delivery_mode == "background" or not on_primary) else None
-            if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
+            hit_win = self._window_at(sx, sy)
+            use_window_target = (
+                hit_win is not None
+                and hit_win.get("pid")
+                and hit_win.get("window_id")
+                and (delivery_mode == "background" or not on_primary)
+            )
+            if use_window_target and hit_win is not None:
                 b = hit_win.get("bounds") or hit_win
+                wpid = int(hit_win["pid"])
+                wwid = int(hit_win["window_id"])
+                bw = int(b.get("width") or 0)
+                bh = int(b.get("height") or 0)
                 args.update({
                     "target": {
                         "kind": "window",
-                        "pid": int(hit_win["pid"]),
-                        "window_id": int(hit_win["window_id"]),
+                        "pid": wpid,
+                        "window_id": wwid,
                     },
                     "x": max(0, sx - int(b.get("x") or 0)),
                     "y": max(0, sy - int(b.get("y") or 0)),
                     "delivery_mode": delivery_mode,
                 })
+                if (
+                    (sys.platform == "darwin" or self.scale_factor != 1.0)
+                    and bw > 0
+                    and bh > 0
+                    and "coordinate_space" in self._tool_props.get("click", set())
+                ):
+                    if (wpid, wwid) not in self._primed_windows:
+                        await self._prime_window_context(wpid, wwid)
+                    args["coordinate_space"] = {"width": bw, "height": bh}
             elif not on_primary and sys.platform == "win32":
                 # Secondary monitor bare desktop / taskbar on Windows: Win32 SetCursorPos supports full virtual desktop
                 return await asyncio.to_thread(_win32_fallback_execute, cmd)
             else:
+                # On macOS foreground/Drive clicks, activate an inactive target app first so
+                # macOS doesn't eat the first click just to focus the window (without disturbing
+                # already-active apps that may have open menus/popovers).
+                if (
+                    sys.platform == "darwin"
+                    and delivery_mode == "foreground"
+                    and hit_win is not None
+                    and hit_win.get("pid")
+                    and hit_win.get("window_id")
+                ):
+                    front_pid = await asyncio.to_thread(_macos_frontmost_pid)
+                    target_pid = int(hit_win["pid"])
+                    if front_pid is not None and front_pid != target_pid:
+                        try:
+                            await self.call_tool(
+                                "bring_to_front",
+                                {
+                                    "pid": target_pid,
+                                    "window_id": int(hit_win["window_id"]),
+                                    "session": self.session_label,
+                                },
+                                timeout=3.0,
+                            )
+                            await asyncio.sleep(0.08)
+                        except Exception:
+                            pass
                 args.update({
                     "x": sx,
                     "y": sy,
                     "target": {"kind": "desktop", "display_id": "primary"},
                     "delivery_mode": "foreground",
                 })
+                if (
+                    (sys.platform == "darwin" or self.scale_factor != 1.0)
+                    and "coordinate_space" in self._tool_props.get("click", set())
+                ):
+                    if not self._desktop_primed:
+                        await self._prime_desktop_context()
+                    args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
         elif cmd.op == "scroll":
             tool_name = "scroll"
             raw_x = cmd.args.get("x")
@@ -699,14 +993,27 @@ class CuaDriverBridge:
             })
             if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
                 b = hit_win.get("bounds") or hit_win
+                wpid = int(hit_win["pid"])
+                wwid = int(hit_win["window_id"])
+                bw = int(b.get("width") or 0)
+                bh = int(b.get("height") or 0)
                 args["target"] = {
                     "kind": "window",
-                    "pid": int(hit_win["pid"]),
-                    "window_id": int(hit_win["window_id"]),
+                    "pid": wpid,
+                    "window_id": wwid,
                 }
                 args["x"] = max(0, sx - int(b.get("x") or 0))
                 args["y"] = max(0, sy - int(b.get("y") or 0))
                 args["delivery_mode"] = delivery_mode
+                if (
+                    (sys.platform == "darwin" or self.scale_factor != 1.0)
+                    and bw > 0
+                    and bh > 0
+                    and "coordinate_space" in self._tool_props.get("scroll", set())
+                ):
+                    if (wpid, wwid) not in self._primed_windows:
+                        await self._prime_window_context(wpid, wwid)
+                    args["coordinate_space"] = {"width": bw, "height": bh}
             elif not on_primary and sys.platform == "win32":
                 return await asyncio.to_thread(_win32_fallback_execute, cmd)
             else:
@@ -714,6 +1021,13 @@ class CuaDriverBridge:
                 args["y"] = sy
                 args["target"] = {"kind": "desktop", "display_id": "primary"}
                 args["delivery_mode"] = "foreground"
+                if (
+                    (sys.platform == "darwin" or self.scale_factor != 1.0)
+                    and "coordinate_space" in self._tool_props.get("scroll", set())
+                ):
+                    if not self._desktop_primed:
+                        await self._prime_desktop_context()
+                    args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
         elif cmd.op == "zoom":
             direction = str(cmd.args.get("direction") or "in").lower()
             steps = 1 if direction == "reset" else max(1, min(10, int(cmd.args.get("steps", 1))))
@@ -839,6 +1153,13 @@ class CuaDriverBridge:
                     "delivery_mode": "foreground",
                     "target": {"kind": "desktop", "display_id": "primary"},
                 })
+                if (
+                    (sys.platform == "darwin" or self.scale_factor != 1.0)
+                    and "coordinate_space" in self._tool_props.get("drag", set())
+                ):
+                    if not self._desktop_primed:
+                        await self._prime_desktop_context()
+                    args["coordinate_space"] = {"width": self.screen_width, "height": self.screen_height}
         else:
             return ActionResult(ok=True, route="noop", effect="confirmed")
 
@@ -846,9 +1167,33 @@ class CuaDriverBridge:
             raw = await self.call_tool(tool_name, args)
         except Exception as exc:
             return ActionResult(ok=False, route="error", effect="error", message=str(exc))
+
+        # Auto-recover from transient cua-driver 0.86.0+ refusals (`screenshot_context_missing` & `user_busy`)
+        for _retry in range(2):
+            if not raw.get("isError"):
+                break
+            code, err_msg = _extract_error_info(raw)
+            err_blob = f"{code} {err_msg}".lower()
+            if "screenshot_context_missing" in err_blob or "desktop_never_read" in err_blob or "window_never_read" in err_blob:
+                tgt = args.get("target") if isinstance(args.get("target"), dict) else {}
+                if tgt.get("kind") == "window" and tgt.get("pid") and tgt.get("window_id"):
+                    await self._prime_window_context(int(tgt["pid"]), int(tgt["window_id"]))
+                else:
+                    await self._prime_desktop_context()
+            elif "user_busy" in err_blob:
+                await asyncio.sleep(0.6)
+            else:
+                break
+            try:
+                raw = await self.call_tool(tool_name, args)
+            except Exception as exc:
+                return ActionResult(ok=False, route="error", effect="error", message=str(exc))
+
         sc = raw.get("structuredContent") or {}
         if raw.get("isError"):
             code, err_msg = _extract_error_info(raw)
+            if _is_permissions_error(code, err_msg, raw):
+                self.permissions_pending = True
             if code == "background_unavailable" or "background_unavailable" in json.dumps(raw):
                 return ActionResult(
                     ok=False,

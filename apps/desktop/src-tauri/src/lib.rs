@@ -637,6 +637,10 @@ pub fn run() {
                 }
             }
 
+            if let Some(main_win) = app.get_webview_window("main") {
+                overlay_platform::configure_main_window(&main_win);
+            }
+
             if let Some(overlay) = app.get_webview_window("overlay") {
                 #[cfg(target_os = "linux")]
                 overlay_platform::prepare_overlay_window(&overlay);

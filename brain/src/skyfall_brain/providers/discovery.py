@@ -93,8 +93,11 @@ def _discover_sync_providers(config: Any) -> dict[str, ProviderStatus]:
         path=agy_path,
     )
 
-    # 2. Antigravity Python SDK (`google-antigravity`)
-    sdk_installed = importlib.util.find_spec("google_antigravity") is not None
+    # 2. Antigravity Python SDK (`google-antigravity` installs under `google.antigravity`)
+    sdk_installed = (
+        importlib.util.find_spec("google.antigravity") is not None
+        or importlib.util.find_spec("google_antigravity") is not None
+    )
     gemini_key = bool(config.api_key("gemini"))
     if sdk_installed and gemini_key:
         out["antigravity-sdk"] = ProviderStatus("antigravity-sdk", True, "Ready (SDK + key)")

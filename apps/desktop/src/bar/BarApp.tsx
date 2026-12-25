@@ -546,7 +546,7 @@ export const BarApp: React.FC = () => {
               : isWorking && listening
                 ? "Speak or type to steer…"
                 : isWorking
-                  ? "Type to steer Skyfall…"
+                  ? "Click mic or type to steer…"
                   : listening
                     ? voiceStatus || "Listening…"
                     : "Ask Skyfall…"

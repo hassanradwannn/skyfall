@@ -147,9 +147,15 @@ fn locate_brain_dir(resource_dir: Option<&Path>) -> Option<PathBuf> {
     }
 
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("../../../brain"));
-            candidates.push(exe_dir.join("../../../../brain"));
+        // Walk up to 10 ancestor levels so nested `.app/Contents/MacOS/` builds still locate `brain/`
+        let mut cur = exe.parent();
+        for _ in 0..10 {
+            if let Some(dir) = cur {
+                candidates.push(dir.join("brain"));
+                cur = dir.parent();
+            } else {
+                break;
+            }
         }
     }
 
@@ -222,8 +228,45 @@ fn brain_log_file() -> Option<std::fs::File> {
         .ok()
 }
 
+#[cfg(not(target_os = "windows"))]
+fn augmented_unix_path() -> String {
+    let mut entries: Vec<String> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        entries.push(format!("{}/.local/bin", home));
+        entries.push(format!("{}/.cargo/bin", home));
+    }
+    entries.push("/opt/homebrew/bin".into());
+    entries.push("/opt/homebrew/sbin".into());
+    entries.push("/usr/local/bin".into());
+    if let Ok(cur) = std::env::var("PATH") {
+        if !cur.is_empty() {
+            entries.push(cur);
+        }
+    }
+    entries.join(":")
+}
+
+#[cfg(not(target_os = "windows"))]
+fn resolve_unix_tool(name: &str) -> PathBuf {
+    let path_str = augmented_unix_path();
+    for dir in path_str.split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let cand = PathBuf::from(dir).join(name);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from(name)
+}
+
 fn configure_cmd(cmd: &mut Command, desktop_version: &str, resource_dir: Option<&Path>) {
     cmd.env("SKYFALL_DESKTOP_VERSION", desktop_version);
+    #[cfg(not(target_os = "windows"))]
+    {
+        cmd.env("PATH", augmented_unix_path());
+    }
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("SKYFALL_UPDATE_BIN", exe);
     }
@@ -303,6 +346,9 @@ fn spawn_brain_from_dir(
         ]);
         c
     } else {
+        #[cfg(not(target_os = "windows"))]
+        let mut c = Command::new(resolve_unix_tool("uv"));
+        #[cfg(target_os = "windows")]
         let mut c = Command::new("uv");
         c.args([
             "run",
@@ -328,6 +374,9 @@ fn spawn_brain_from_path(
 ) -> Option<Child> {
     let provider =
         std::env::var("SKYFALL_PROVIDER").unwrap_or_else(|_| "antigravity:hydrogen".into());
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = Command::new(resolve_unix_tool("skyfall-brain"));
+    #[cfg(target_os = "windows")]
     let mut cmd = Command::new("skyfall-brain");
     cmd.args([
         "serve",

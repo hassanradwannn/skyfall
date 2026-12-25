@@ -745,7 +745,7 @@ def test_live_mid_task_steering_interrupts_and_redirects(monkeypatch):
         elapsed = asyncio.get_running_loop().time() - t0
         assert elapsed < 2.0, f"Steering did not interrupt 5s wait immediately (took {elapsed:.2f}s)"
         assert len(prov.calls) == 2
-        assert "LIVE USER STEERING" in prov.calls[1][-1].content
+        assert "HIGHEST-PRIORITY STEER OVERRIDE" in prov.calls[1][-1].content
         assert "knight to f3" in prov.calls[1][-1].content
         assert any("knight to f3" in b for b in bubbles)
 
@@ -830,3 +830,285 @@ def test_warm_acp_rotates_after_5_turns():
     assert agy_mod.MAX_WARM_ACP_TURNS == 5
     agy_mod.reset_warm_sessions()
     assert agy_mod._WARM_TURN_COUNT == {}
+
+
+def test_windows_mic_resample_and_dead_default_failover(monkeypatch):
+    import struct
+    from skyfall_brain.audio import mic as mic_mod
+
+    # 48 kHz -> 16 kHz resampling preserves duration and peak amplitude
+    src_samples = [int(12000 * ((i % 24) / 24.0 - 0.5)) for i in range(4800)]
+    pcm48 = struct.pack(f"<{len(src_samples)}h", *src_samples)
+    pcm16 = mic_mod._resample_pcm16(pcm48, 48000, 16000)
+    assert len(pcm16) == 1600 * 2
+    assert mic_mod._pcm_peak(pcm16) > 2000
+
+    # Dead default input (peak=0) automatically fails over to live USB mic at native 48 kHz
+    class _FakeSD:
+        default = type("D", (), {"device": (1, 3)})()
+
+        @staticmethod
+        def query_devices():
+            return [
+                {"name": "Output", "max_input_channels": 0, "default_samplerate": 48000.0},
+                {"name": "Unplugged Jack", "max_input_channels": 2, "default_samplerate": 44100.0},
+                {"name": "Dell USB Mic", "max_input_channels": 1, "default_samplerate": 48000.0},
+            ]
+
+        @staticmethod
+        def query_hostapis():
+            return [{"name": "Windows WASAPI"}]
+
+    def _fake_probe(_sd, dev_idx, sr, duration_s=0.22):
+        if dev_idx == 1:
+            return (16000, 0)  # unplugged default returns digital zero
+        if dev_idx == 2 and sr == 48000:
+            return (19200, 85)  # live USB mic at native 48 kHz
+        return (0, 0)
+
+    monkeypatch.setattr(mic_mod, "_probe_sd_device_sync", _fake_probe)
+    dev_idx, chosen_sr = mic_mod._pick_sounddevice_input_sync(_FakeSD())
+    assert dev_idx == 2
+    assert chosen_sr == 48000
+
+    # Multi-mic input enumerator puts default first, skips mappers, and deduplicates physical mics
+    listed = mic_mod._list_sounddevice_inputs_sync(_FakeSD(), max_devices=3)
+    assert listed == [(1, 44100), (2, 48000)]
+
+
+def test_steer_filter_and_instant_highest_priority_override(monkeypatch):
+    import time
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.providers.base import StreamTiming
+    from skyfall_brain.server import _is_meaningful_steer
+
+    assert _is_meaningful_steer("") is False
+    assert _is_meaningful_steer("um") is False
+    assert _is_meaningful_steer("hmm.") is False
+    assert _is_meaningful_steer("nvm close settings") is True
+    assert _is_meaningful_steer("scroll down") is True
+
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *a, **kw: None)
+
+    # 1. Slow in-flight TTFT model call is interrupted in <0.5s and steer promoted to highest priority
+    seen_prompts: list[str] = []
+
+    class _SlowThenSteeredProvider:
+        name = "fake:slow-steer"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            user_txt = messages[-1].content
+            seen_prompts.append(user_txt)
+            self.timing.mark_headers()
+            if len(seen_prompts) == 1:
+                await asyncio.sleep(8.0)  # simulate slow TTFT thinking!
+                yield 'click 100 100 left\ndone\n'
+                return
+            self.timing.mark_token()
+            yield 'say "Closing settings now"\ndone\n'
+            self.timing.mark_done()
+
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _spec, _cfg: _SlowThenSteeredProvider())
+
+    async def _run_override():
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        async def emit(ev, data):
+            events.append((ev, data))
+
+        driver = _BackgroundNeedsForegroundDriver()
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=driver, frames=FrameRingBuffer())
+
+        t0 = time.monotonic()
+        task = sky.start_utterance_background("close discord")
+        assert task is not None
+        await asyncio.sleep(0.08)
+        await sky.steer("nvm close settings")
+        await asyncio.wait_for(task, timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.2, f"Steer took too long: {elapsed:.2f}s"
+        assert len(seen_prompts) == 2
+        assert "HIGHEST-PRIORITY STEER OVERRIDE" in seen_prompts[1]
+        assert "nvm close settings" in seen_prompts[1]
+        assert not driver.calls  # old click never ran!
+        assert any(ev == "bubble.stream" and "Closing settings now" in str(d.get("text")) for ev, d in events)
+
+    asyncio.run(_run_override())
+
+    # 2. Tier-0 instant steer executes immediately without a second LLM call
+    seen_prompts.clear()
+
+    async def _run_tier0_steer():
+        driver = _BackgroundNeedsForegroundDriver()
+
+        async def emit(_ev, _data):
+            pass
+
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=driver, frames=FrameRingBuffer())
+        task = sky.start_utterance_background("close discord")
+        assert task is not None
+        await asyncio.sleep(0.08)
+        await sky.steer("scroll down")
+        await asyncio.wait_for(task, timeout=1.5)
+        assert len(seen_prompts) == 1  # second LLM call skipped!
+        assert any(op == "scroll" for op, _ in driver.calls)
+
+    asyncio.run(_run_tier0_steer())
+
+
+def test_cua_bridge_macos_flags_priming_retries_and_click_payload(monkeypatch):
+    from skyfall_brain.driver import cua_bridge as cb
+
+    # 1. On macOS, `--no-overlay` is omitted when not listed in `mcp --help`, while `--legacy-mcp` is preserved
+    cb._CUA_MCP_FLAGS_CACHE.clear()
+    monkeypatch.setattr(cb.sys, "platform", "darwin")
+
+    class _FakeRun:
+        stdout = "Usage: cua-driver mcp [OPTIONS]\n  --legacy-mcp  List full registry\n"
+        stderr = ""
+
+    monkeypatch.setattr(cb.subprocess, "run", lambda *a, **kw: _FakeRun())
+    flags = cb._detect_cua_mcp_flags("/Applications/CuaDriver.app/Contents/MacOS/cua-driver")
+    assert flags == ["--legacy-mcp"]
+
+    # 2. Click payload omits `count` on single/right clicks, includes `count=2` on double left-click,
+    #    retries on `screenshot_context_missing` (priming desktop first) & `user_busy`, and scales Retina bounds
+    class _FakeBridge(CuaDriverBridge):
+        def __init__(self) -> None:
+            super().__init__(dry_fallback=True)
+            self.connected = True
+            self.scale_factor = 2.0
+            self.screen_width = 3420
+            self.screen_height = 2214
+            self._tools = {"click", "get_desktop_state", "get_window_state", "list_windows"}
+            self._tool_props = {"click": {"x", "y", "button", "count", "coordinate_space", "target", "delivery_mode"}}
+            self._desktop_primed = True
+            self.tool_calls: list[tuple[str, dict[str, Any]]] = []
+            self.fail_once: list[str] = ["screenshot_context_missing", "user_busy"]
+
+        async def call_tool(self, name: str, arguments: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
+            self.tool_calls.append((name, dict(arguments)))
+            if name == "list_windows":
+                return {
+                    "structuredContent": {
+                        "windows": [
+                            {"app_name": "window_sharing_indicator", "title": "", "pid": 1, "window_id": 1, "bounds": {"x": 0, "y": 0, "width": 100, "height": 50}},
+                            {"app_name": "Safari", "title": "Docs", "pid": 42, "window_id": 99, "on_current_space": True, "z_index": 5, "bounds": {"x": 100, "y": 50, "width": 800, "height": 600}},
+                        ]
+                    }
+                }
+            if name == "click" and self.fail_once:
+                code = self.fail_once.pop(0)
+                return {"isError": True, "structuredContent": {"refusal": {"code": code, "message": code}}}
+            return {"structuredContent": {"route": "foreground", "effect": "confirmed"}}
+
+    async def _run_bridge():
+        monkeypatch.setattr(cb, "_macos_frontmost_pid", lambda: 42)
+        b = _FakeBridge()
+        wins = await b.refresh_windows()
+        assert len(wins) == 1 and wins[0]["app_name"] == "Safari"
+        # Logical bounds (100, 50, 800, 600) scaled by Retina 2.0x -> (200, 100, 1600, 1200)
+        assert wins[0]["bounds"] == {"x": 200, "y": 100, "width": 1600, "height": 1200}
+
+        # Right-click omits `count`, passes Retina `coordinate_space`, and auto-recovers from screenshot_context_missing
+        b.fail_once = ["screenshot_context_missing"]
+        res_r = await b.execute(parse_line("click 500 500 right"), delivery_mode="foreground")  # type: ignore[arg-type]
+        assert res_r.ok is True
+        click_calls = [args for name, args in b.tool_calls if name == "click"]
+        assert "count" not in click_calls[0]
+        assert click_calls[0]["button"] == "right"
+        assert click_calls[0]["coordinate_space"] == {"width": 3420, "height": 2214}
+        assert any(name == "get_desktop_state" for name, _ in b.tool_calls)
+
+        # Double-click includes `count=2` and auto-recovers from `user_busy`
+        b.fail_once = ["user_busy"]
+        res_d = await b.execute(parse_line("double 500 500"), delivery_mode="foreground")  # type: ignore[arg-type]
+        assert res_d.ok is True
+        dbl_calls = [args for name, args in b.tool_calls if name == "click" and args.get("count") == 2]
+        assert len(dbl_calls) == 2  # initial user_busy + 1 retry
+
+    asyncio.run(_run_bridge())
+
+
+def test_discovery_checks_google_antigravity_namespace(monkeypatch):
+    import importlib.util
+    from skyfall_brain.providers import discovery
+
+    real_find_spec = importlib.util.find_spec
+
+    def _fake_find_spec(name: str, package=None):
+        if name == "google.antigravity":
+            return object()
+        if name == "google_antigravity":
+            return None
+        return real_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec)
+    cfg = Config()
+    cfg.extra_keys["gemini"] = "AIza-test"
+    statuses = discovery._discover_sync_providers(cfg)
+    assert statuses["antigravity-sdk"].ready is True
+    assert "Ready" in statuses["antigravity-sdk"].detail
+
+
+def test_context_trimming_always_pins_original_request_and_steers(monkeypatch):
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.providers.base import StreamTiming
+
+    recorded_batches: list[list[str]] = []
+
+    class _MultiStepProvider:
+        name = "fake:multistep-trim"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            recorded_batches.append([m.content for m in messages])
+            step_n = len(recorded_batches)
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            if step_n < 7:
+                yield "wait 10\n"
+            else:
+                yield "done\n"
+            self.timing.mark_done()
+
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _spec, _cfg: _MultiStepProvider())
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *a, **kw: None)
+    monkeypatch.setattr(loop_mod, "STEP_SETTLE_AFTER_WAIT_SEC", 0.01)
+
+    async def _run():
+        async def emit(_ev, _data):
+            pass
+
+        driver = _BackgroundNeedsForegroundDriver()
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=driver, frames=FrameRingBuffer())
+
+        async def _steer_midway():
+            for _ in range(200):
+                if len(recorded_batches) >= 2:
+                    await sky.steer("defend the queen first")
+                    return
+                await asyncio.sleep(0.01)
+
+        st = asyncio.create_task(_steer_midway())
+        await asyncio.wait_for(sky.handle_utterance("play a full chess game"), timeout=5.0)
+        await st
+
+        assert len(recorded_batches) == 7
+        final_msgs = recorded_batches[-1]
+        # Bounded to system + 1 pinned goal/steer msg + at most 5 recent step pairs (10 msgs) + current user msg = 13 max!
+        assert len(final_msgs) <= 13
+        joined = "\n".join(final_msgs)
+        assert "play a full chess game" in joined
+        assert "defend the queen first" in joined
+
+    asyncio.run(_run())

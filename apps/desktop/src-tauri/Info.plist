@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Skyfall uses your microphone to hear voice commands, live mid-task steering, and hands-free approvals.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Skyfall transcribes spoken commands and steering instructions locally.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Skyfall interacts with applications on your Mac when you ask it to automate tasks.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Skyfall reads your screen so it can see UI controls and guide or automate tasks accurately.</string>
+</dict>
+</plist>

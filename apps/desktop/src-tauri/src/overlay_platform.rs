@@ -1,9 +1,50 @@
 //! Cross-platform transparent overlay setup:
 //! - Windows 10 (2004+) / Windows 11: `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`
 //!   so continuous screen streaming NEVER sees Skyfall's cloud cursor or speech bubbles!
-//! - macOS / Linux: Configures click-through & capture exclusion hooks.
+//! - macOS: `NSWindowSharingType::None` + `set_content_protected(true)` for capture exclusion,
+//!   `CanJoinAllSpaces | FullScreenAuxiliary` across fullscreen Spaces, and `NSStatusWindowLevel + 1`
+//!   so the overlay floats above the macOS menu bar.
+//! - Linux: X11 override-redirect + click-through hooks.
 
 use tauri::WebviewWindow;
+
+#[cfg(target_os = "macos")]
+fn configure_macos_window(win: &WebviewWindow, is_overlay: bool) {
+    use objc2_app_kit::{
+        NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowSharingType,
+    };
+
+    let _ = win.set_content_protected(true);
+    let win_clone = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        if let Ok(ptr) = win_clone.ns_window() {
+            if !ptr.is_null() {
+                let ns_win = unsafe { &*(ptr as *const NSWindow) };
+                ns_win.setSharingType(NSWindowSharingType::None);
+                let behavior = if is_overlay {
+                    NSWindowCollectionBehavior::CanJoinAllSpaces
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary
+                        | NSWindowCollectionBehavior::Stationary
+                        | NSWindowCollectionBehavior::IgnoresCycle
+                } else {
+                    NSWindowCollectionBehavior::CanJoinAllSpaces
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary
+                };
+                ns_win.setCollectionBehavior(behavior);
+                if is_overlay {
+                    ns_win.setLevel(NSStatusWindowLevel + 1);
+                }
+            }
+        }
+    });
+}
+
+pub fn configure_main_window(win: &WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    configure_macos_window(win, false);
+    #[cfg(not(target_os = "macos"))]
+    let _ = win;
+}
 
 #[cfg(target_os = "linux")]
 pub fn prepare_overlay_window(win: &WebviewWindow) {
@@ -35,6 +76,9 @@ pub fn configure_overlay_window(win: &WebviewWindow) {
     if can_set_clickthrough {
         let _ = win.set_ignore_cursor_events(true);
     }
+
+    #[cfg(target_os = "macos")]
+    configure_macos_window(win, true);
 
     #[cfg(target_os = "windows")]
     {

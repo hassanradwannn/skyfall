@@ -42,9 +42,14 @@ def _command_env() -> dict[str, str]:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     if os.name != "nt":
         home = Path.home()
-        env["PATH"] = os.pathsep.join(
-            (str(home / ".local" / "bin"), str(home / ".cargo" / "bin"), env.get("PATH", ""))
-        )
+        extra_paths = [
+            str(home / ".local" / "bin"),
+            str(home / ".cargo" / "bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            env.get("PATH", ""),
+        ]
+        env["PATH"] = os.pathsep.join(p for p in extra_paths if p)
     if sys.platform.startswith("linux"):
         # Never allow `cua-driver update --apply` / `serve` restarts to flip ScreenReaderEnabled (Orca).
         env["CUA_DRIVER_RS_A11Y_ADVERTISE_MODE"] = "is_enabled_only"

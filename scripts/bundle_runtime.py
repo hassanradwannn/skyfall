@@ -130,6 +130,8 @@ def _find_installed_cua_driver() -> Path | None:
         ])
     else:
         candidates.extend([
+            Path("/Applications/CuaDriver.app/Contents/MacOS/cua-driver"),
+            home / "Applications" / "CuaDriver.app" / "Contents" / "MacOS" / "cua-driver",
             home / ".local" / "bin" / "cua-driver",
             home / ".cua-driver" / "packages" / "current" / "cua-driver",
             Path("/opt/homebrew/bin/cua-driver"),

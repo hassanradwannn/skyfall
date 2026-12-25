@@ -13,6 +13,7 @@ import io
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -24,6 +25,42 @@ from .capture_gate import ChangeGate, FrameRingBuffer, encode_jpeg
 from .types import Frame
 
 
+def _macos_backing_scale() -> float:
+    """Return the primary display's Retina backing scale factor on macOS (e.g. 2.0), else 1.0."""
+    if sys.platform != "darwin":
+        return 1.0
+    try:
+        import ctypes
+
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        cg.CGDisplayPixelsWide.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayPixelsWide.restype = ctypes.c_size_t
+
+        class _CGPoint(ctypes.Structure):
+            _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+        class _CGSize(ctypes.Structure):
+            _fields_ = [("width", ctypes.c_double), ("height", ctypes.c_double)]
+
+        class _CGRect(ctypes.Structure):
+            _fields_ = [("origin", _CGPoint), ("size", _CGSize)]
+
+        cg.CGDisplayBounds.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayBounds.restype = _CGRect
+
+        did = cg.CGMainDisplayID()
+        phys_w = float(cg.CGDisplayPixelsWide(did))
+        log_w = float(cg.CGDisplayBounds(did).size.width)
+        if phys_w > 0 and log_w > 0:
+            ratio = phys_w / log_w
+            if 1.0 <= ratio <= 4.0:
+                return round(ratio, 2)
+    except Exception:
+        pass
+    return 1.0
+
+
 @dataclass(slots=True)
 class MonitorInfo:
     index: int       # 1-based display index (1 = primary)
@@ -33,17 +70,37 @@ class MonitorInfo:
     height: int
     is_primary: bool = False
     position_hint: str = "primary"
+    scale_factor: float = 1.0
+
+    @property
+    def phys_left(self) -> int:
+        return round(self.left * self.scale_factor) if self.scale_factor != 1.0 else self.left
+
+    @property
+    def phys_top(self) -> int:
+        return round(self.top * self.scale_factor) if self.scale_factor != 1.0 else self.top
+
+    @property
+    def phys_width(self) -> int:
+        return max(1, round(self.width * self.scale_factor)) if self.scale_factor != 1.0 else self.width
+
+    @property
+    def phys_height(self) -> int:
+        return max(1, round(self.height * self.scale_factor)) if self.scale_factor != 1.0 else self.height
 
     def contains(self, x: int, y: int) -> bool:
-        return self.left <= x < self.left + self.width and self.top <= y < self.top + self.height
+        return (
+            self.phys_left <= x < self.phys_left + self.phys_width
+            and self.phys_top <= y < self.phys_top + self.phys_height
+        )
 
     @property
     def center(self) -> tuple[int, int]:
-        return self.left + self.width // 2, self.top + self.height // 2
+        return self.phys_left + self.phys_width // 2, self.phys_top + self.phys_height // 2
 
     def describe(self) -> str:
         tag = "primary" if self.is_primary else self.position_hint
-        return f"Monitor {self.index} ({tag}): {self.width}x{self.height} at ({self.left}, {self.top})"
+        return f"Monitor {self.index} ({tag}): {self.phys_width}x{self.phys_height} at ({self.phys_left}, {self.phys_top})"
 
 
 def list_monitors() -> list[MonitorInfo]:
@@ -67,6 +124,7 @@ def list_monitors() -> list[MonitorInfo]:
 
             # Put primary first so Monitor 1 is always the user's primary display
             ordered = [prim_raw] + [m for m in raw_mons if m is not prim_raw]
+            mac_scale = _macos_backing_scale() if sys.platform == "darwin" else 1.0
             out: list[MonitorInfo] = []
             for idx, m in enumerate(ordered, start=1):
                 left = int(m.get("left", 0))
@@ -85,7 +143,18 @@ def list_monitors() -> list[MonitorInfo]:
                         hint = "right" if dx > 0 else "left"
                     else:
                         hint = "below" if dy > 0 else "above"
-                out.append(MonitorInfo(idx, left, top, width, height, is_primary=is_prim, position_hint=hint))
+                out.append(
+                    MonitorInfo(
+                        idx,
+                        left,
+                        top,
+                        width,
+                        height,
+                        is_primary=is_prim,
+                        position_hint=hint,
+                        scale_factor=mac_scale,
+                    )
+                )
             return out
     except Exception:
         return [MonitorInfo(1, 0, 0, 1920, 1080, is_primary=True, position_hint="primary")]

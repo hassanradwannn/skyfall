@@ -77,6 +77,7 @@ export interface DiagnosticsState {
   effort?: EffortLevel;
   mode: string;
   driver_connected: boolean;
+  cua_permissions_pending?: boolean;
   cua_driver_path: string;
   agy_cli_path: string;
   codex_cli_path?: string;

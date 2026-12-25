@@ -8,7 +8,7 @@ set -euo pipefail
 # - Installs CLI commands (`skyfall`, `skyfall-brain`) to ~/.local/bin and adds to PATH
 # - Installs desktop launcher, hicolor icons, and GNOME AppIndicator support on Linux
 
-export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OS_NAME="$(uname -s)"
 if [ "$OS_NAME" = "Linux" ]; then
@@ -31,8 +31,22 @@ ensure_path_rc() {
   fi
 }
 
-# 0. Check Linux system dependencies (Ubuntu/Debian) & ensure uv is installed
-if [ "$OS_NAME" = "Linux" ] && command -v dpkg >/dev/null 2>&1; then
+# 0. Check OS system dependencies
+if [ "$OS_NAME" = "Darwin" ]; then
+  if command -v brew >/dev/null 2>&1; then
+    BREW_MISSING=""
+    command -v node >/dev/null 2>&1 || BREW_MISSING="$BREW_MISSING node"
+    command -v cargo >/dev/null 2>&1 || BREW_MISSING="$BREW_MISSING rust"
+    command -v uv >/dev/null 2>&1 || BREW_MISSING="$BREW_MISSING uv"
+    brew list portaudio >/dev/null 2>&1 || BREW_MISSING="$BREW_MISSING portaudio"
+    if [ -n "$BREW_MISSING" ]; then
+      echo "==> Installing macOS prerequisites via Homebrew:$BREW_MISSING"
+      brew install $BREW_MISSING || true
+    fi
+  else
+    echo "--> Note: Homebrew not found; ensure node, rust (cargo), uv, and portaudio are installed."
+  fi
+elif [ "$OS_NAME" = "Linux" ] && command -v dpkg >/dev/null 2>&1; then
   MISSING_APT=""
   for pkg in libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev libssl-dev libxdo-dev libportaudio2 pulseaudio-utils; do
     if ! dpkg -s "$pkg" >/dev/null 2>&1; then
@@ -88,16 +102,27 @@ cd "$ROOT_DIR/apps/desktop"
 npm ci --no-audit --no-fund || npm install --no-save
 npm run build
 
-# 4. Desktop Binary (Rust / Tauri v2)
+# 4. Desktop Binary / Bundle (Rust / Tauri v2)
 BIN_BUILT=0
 if command -v cargo >/dev/null 2>&1; then
   echo "==> Compiling Skyfall Desktop (Tauri v2)..."
-  cd "$ROOT_DIR/apps/desktop/src-tauri"
-  if cargo build --release --features custom-protocol; then
-    BIN_BUILT=1
+  if [ "$OS_NAME" = "Darwin" ]; then
+    cd "$ROOT_DIR/apps/desktop"
+    if npx tauri build --bundles app; then
+      BIN_BUILT=1
+    else
+      echo "--> Warning: macOS Tauri .app bundle build failed; falling back to cargo build..."
+      cd "$ROOT_DIR/apps/desktop/src-tauri"
+      cargo build --release --features custom-protocol && BIN_BUILT=1 || true
+    fi
   else
-    echo "--> Warning: Tauri release build requires system dev headers on Linux:"
-    echo "    sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev libssl-dev libxdo-dev"
+    cd "$ROOT_DIR/apps/desktop/src-tauri"
+    if cargo build --release --features custom-protocol; then
+      BIN_BUILT=1
+    else
+      echo "--> Warning: Tauri release build requires system dev headers on Linux:"
+      echo "    sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev libssl-dev libxdo-dev"
+    fi
   fi
 fi
 
@@ -106,6 +131,7 @@ mkdir -p "$HOME/.local/bin"
 
 cat > "$HOME/.local/bin/skyfall-brain" <<EOF
 #!/usr/bin/env bash
+export PATH="\$HOME/.local/bin:\$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
 exec "$ROOT_DIR/brain/.venv/bin/python" -m skyfall_brain "\$@"
 EOF
 chmod +x "$HOME/.local/bin/skyfall-brain"
@@ -113,8 +139,14 @@ chmod +x "$HOME/.local/bin/skyfall-brain"
 cat > "$HOME/.local/bin/skyfall" <<EOF
 #!/usr/bin/env bash
 export SKYFALL_BRAIN_DIR="$ROOT_DIR/brain"
-export PATH="\$HOME/.local/bin:\$HOME/.cargo/bin:\$PATH"
-if [ "\$(uname -s)" = "Linux" ]; then
+export PATH="\$HOME/.local/bin:\$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:\$PATH"
+if [ "\$(uname -s)" = "Darwin" ]; then
+  if [ -d "/Applications/Skyfall.app" ]; then
+    exec open -a "/Applications/Skyfall.app" "\$@"
+  elif [ -d "\$HOME/Applications/Skyfall.app" ]; then
+    exec open -a "\$HOME/Applications/Skyfall.app" "\$@"
+  fi
+elif [ "\$(uname -s)" = "Linux" ]; then
   export CUA_DRIVER_RS_A11Y_ADVERTISE_MODE="is_enabled_only"
   if [ -z "\${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "/run/user/\$(id -u)/bus" ]; then
     export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/\$(id -u)/bus"
@@ -167,10 +199,22 @@ if [ "$OS_NAME" = "Linux" ]; then
 elif [ "$OS_NAME" = "Darwin" ]; then
   APP_BUNDLE="$ROOT_DIR/apps/desktop/src-tauri/target/release/bundle/macos/Skyfall.app"
   if [ -d "$APP_BUNDLE" ]; then
-    mkdir -p "$HOME/Applications"
-    rm -rf "$HOME/Applications/Skyfall.app"
-    ln -s "$APP_BUNDLE" "$HOME/Applications/Skyfall.app"
-    echo "--> Linked ~/Applications/Skyfall.app"
+    if command -v codesign >/dev/null 2>&1; then
+      echo "==> Ad-hoc signing Skyfall.app for local macOS TCC permissions..."
+      codesign --force --deep --sign - "$APP_BUNDLE" || true
+    fi
+    INSTALL_TARGET="/Applications/Skyfall.app"
+    if [ -w "/Applications" ]; then
+      rm -rf "$INSTALL_TARGET"
+      cp -R "$APP_BUNDLE" "$INSTALL_TARGET"
+      echo "--> Installed $INSTALL_TARGET"
+    else
+      mkdir -p "$HOME/Applications"
+      INSTALL_TARGET="$HOME/Applications/Skyfall.app"
+      rm -rf "$INSTALL_TARGET"
+      cp -R "$APP_BUNDLE" "$INSTALL_TARGET"
+      echo "--> Installed $INSTALL_TARGET"
+    fi
   fi
   echo "--> Installed macOS CLI wrappers in ~/.local/bin/{skyfall,skyfall-brain}"
 fi

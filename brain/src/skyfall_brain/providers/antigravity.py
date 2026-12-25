@@ -687,16 +687,29 @@ class AntigravityProvider:
             if get_task is not None and not get_task.done():
                 get_task.cancel()
             if not prompt_task.done():
-                prompt_task.cancel()
-                _WARM_SESSIONS.pop(sess_key, None)
-                _WARM_PROMPTED.discard(prompt_key)
+                # Fast graceful cancel: send `session/cancel` and await ~20ms ack so we KEEP
+                # the warm session + cached prompt tokens alive for instant (~2.5s) steering!
+                kept_warm = False
                 try:
                     await client.t.send({
-                        "jsonrpc": "2.0", "method": "session/cancel",
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
                         "params": {"sessionId": session_id},
                     })
-                except (ProviderError, OSError):
-                    pass
+                    await asyncio.wait_for(asyncio.shield(prompt_task), timeout=1.5)
+                    kept_warm = True
+                except Exception:
+                    if not prompt_task.done():
+                        prompt_task.cancel()
+                if not kept_warm:
+                    _WARM_SESSIONS.pop(sess_key, None)
+                    _WARM_PROMPTED.discard(prompt_key)
+                    _WARM_TURN_COUNT.pop(prompt_key, None)
+                while not q.empty():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
             client.unsubscribe(session_id)
             self.timing.mark_done()
 
