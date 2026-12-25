@@ -5,17 +5,20 @@ import { SkyfallLogo } from "../shared/SkyfallLogo";
 import { CustomSelect } from "../shared/CustomSelect";
 import { startWindowDrag } from "../shared/windowDrag";
 import {
+  AUTO_INSTALL_VENDORS,
   DEFAULT_SHORTCUTS,
   EFFORT_OPTIONS,
   PROVIDER_FAMILIES,
   STT_OPTIONS,
   TTS_OPTIONS,
+  sortProvidersByReadiness,
   splitProviderSpec,
   type CursorPace,
   type DiagnosticsState,
   type EffortLevel,
   type ExecutionMode,
   type LiveModelCatalog,
+  type ProviderCliProgress,
   type ShortcutMap,
   type SkyfallSettings,
   type UpdaterState,
@@ -27,10 +30,13 @@ interface SettingsPaneProps {
   settings: SkyfallSettings;
   diagnostics: DiagnosticsState | null;
   updater: UpdaterState | null;
+  cliProgress?: ProviderCliProgress | null;
   modelCatalogs: Record<string, LiveModelCatalog>;
   initialTab?: TabId;
   connected: boolean;
   onFetchModels: (vendor: string) => void;
+  onInstallCli: (vendor: string) => Promise<void>;
+  onLoginCli: (vendor: string) => Promise<void>;
   onSavePatch: (patch: Record<string, unknown>) => Promise<void>;
   onCheckUpdates: () => Promise<void>;
   onApplyUpdate: () => Promise<void>;
@@ -120,10 +126,13 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   settings,
   diagnostics,
   updater,
+  cliProgress,
   modelCatalogs,
   initialTab = "providers",
   connected,
   onFetchModels,
+  onInstallCli,
+  onLoginCli,
   onSavePatch,
   onCheckUpdates,
   onApplyUpdate,
@@ -176,11 +185,21 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
     window.setTimeout(() => setSavedToast(""), 2200);
   };
 
+  const sortedFamilies = sortProvidersByReadiness(PROVIDER_FAMILIES, diagnostics);
+  const activeStatus = diagnostics?.providers?.[activeFamily.vendor];
+  const activeNeedsCli =
+    AUTO_INSTALL_VENDORS.has(activeFamily.vendor) && diagnostics !== null && !activeStatus?.ready;
+  const activeCliProg = cliProgress && cliProgress.vendor === activeFamily.vendor ? cliProgress : null;
+
   const selectVendor = async (vendor: string) => {
     const fam = PROVIDER_FAMILIES.find((f) => f.vendor === vendor);
     const defaultModel = fam?.models[0]?.id || "default";
     await onSavePatch({ provider: `${vendor}:${defaultModel}` });
-    flash(`Provider: ${fam?.name || vendor}`);
+    if (AUTO_INSTALL_VENDORS.has(vendor) && diagnostics && !diagnostics.providers?.[vendor]?.ready) {
+      flash(`Installing ${fam?.name || vendor} CLI…`);
+    } else {
+      flash(`Provider: ${fam?.name || vendor}`);
+    }
   };
 
   const selectModel = async (modelId: string) => {
@@ -326,13 +345,14 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                   value={activeFamily.vendor}
                   placeholder="Select a provider…"
                   searchPlaceholder="Filter providers…"
-                  options={PROVIDER_FAMILIES.map((fam) => {
+                  options={sortedFamilies.map((fam) => {
                     const status = diagnostics?.providers?.[fam.vendor];
+                    const isRec = Boolean(status?.ready) && fam.vendor !== "fake";
                     return {
                       id: fam.vendor,
                       label: fam.name,
                       subtitle: fam.subtitle,
-                      badge: status?.detail,
+                      badge: status ? (isRec ? `Recommended · ${status.detail}` : status.detail) : undefined,
                       badgeReady: status?.ready,
                     };
                   })}
@@ -395,22 +415,41 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                   onChange={selectModel}
                 />
                 {liveCatalog?.note && <div className="sf-hint">{liveCatalog.note}</div>}
-                {activeFamily.vendor === "antigravity" && diagnostics && !diagnostics.agy_cli_path && (
+                {(activeNeedsCli || activeCliProg) && (
                   <div className="sf-install-callout">
-                    <strong>Antigravity CLI (agy) not found on this machine.</strong>
-                    <span>Install it in terminal:</span>
-                    <code>
-                      {diagnostics.platform === "windows"
-                        ? "irm https://antigravity.google/cli/install.ps1 | iex"
-                        : "curl -fsSL https://antigravity.google/cli/install.sh | bash"}
-                    </code>
-                  </div>
-                )}
-                {activeFamily.vendor === "chatgpt" && diagnostics && !diagnostics.providers?.chatgpt?.ready && (
-                  <div className="sf-install-callout">
-                    <strong>Codex CLI not found on this machine.</strong>
-                    <span>Install and sign in:</span>
-                    <code>npm i -g @openai/codex && codex login</code>
+                    <strong>
+                      {activeCliProg?.active
+                        ? `Installing ${activeFamily.name} CLI…`
+                        : activeStatus?.ready
+                          ? `${activeFamily.name} CLI ready`
+                          : `${activeFamily.name} CLI not found on this machine.`}
+                    </strong>
+                    <span>
+                      {activeCliProg?.message ||
+                        `Skyfall can automatically install ${activeFamily.name} and add it to PATH.`}
+                    </span>
+                    <div className="sf-inline-row" style={{ marginTop: 8 }}>
+                      {!activeStatus?.ready && (
+                        <button
+                          type="button"
+                          className="sf-btn-primary"
+                          disabled={Boolean(activeCliProg?.active)}
+                          onClick={() => onInstallCli(activeFamily.vendor)}
+                        >
+                          {activeCliProg?.active ? "Installing…" : "Install CLI & add to PATH"}
+                        </button>
+                      )}
+                      {(activeFamily.vendor === "antigravity" || activeFamily.vendor === "chatgpt") &&
+                        activeStatus?.ready && (
+                          <button
+                            type="button"
+                            className="sf-btn-secondary"
+                            onClick={() => onLoginCli(activeFamily.vendor)}
+                          >
+                            Sign in
+                          </button>
+                        )}
+                    </div>
                   </div>
                 )}
                 <div className="sf-inline-row" style={{ marginTop: 6 }}>

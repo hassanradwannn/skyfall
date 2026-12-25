@@ -16,6 +16,7 @@ import {
   type DiagnosticsState,
   type ExecutionMode,
   type LiveModelCatalog,
+  type ProviderCliProgress,
   type SkyfallSettings,
   type UpdaterState,
 } from "../shared/protocol";
@@ -60,6 +61,7 @@ export const BarApp: React.FC = () => {
     active: false,
     message: "",
   });
+  const [cliProgress, setCliProgress] = useState<ProviderCliProgress | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<any>(null);
@@ -203,6 +205,8 @@ export const BarApp: React.FC = () => {
           active: Boolean(d.active),
           message: String(d.message || ""),
         });
+      } else if (msg.type === "provider.cli.progress") {
+        setCliProgress(d as unknown as ProviderCliProgress);
       }
     });
 
@@ -407,14 +411,26 @@ export const BarApp: React.FC = () => {
     invoke("send_brain_event", { eventType: "models.list", data: { vendor } }).catch(() => {});
   };
 
+  const installProviderCli = async (vendor: string) => {
+    setCliProgress({ vendor, active: true, stage: "starting", message: `Setting up ${vendor} CLI and PATH…` });
+    await invoke("send_brain_event", { eventType: "provider.install_cli", data: { vendor } }).catch(() => {});
+  };
+
+  const loginProviderCli = async (vendor: string) => {
+    await invoke("send_brain_event", { eventType: "provider.login_cli", data: { vendor } }).catch(() => {});
+  };
+
   if (view === "onboarding") {
     return (
       <OnboardingFlow
         settings={settings}
         diagnostics={diagnostics}
         connected={connected}
+        cliProgress={cliProgress}
         modelCatalogs={modelCatalogs}
         onFetchModels={fetchModels}
+        onInstallCli={installProviderCli}
+        onLoginCli={loginProviderCli}
         onSavePatch={savePatch}
         onTestDemo={runDemoPrompt}
         onFinish={() => setView("bar")}
@@ -428,10 +444,13 @@ export const BarApp: React.FC = () => {
         settings={settings}
         diagnostics={diagnostics}
         updater={updater}
+        cliProgress={cliProgress}
         modelCatalogs={modelCatalogs}
         initialTab={settingsTab}
         connected={connected}
         onFetchModels={fetchModels}
+        onInstallCli={installProviderCli}
+        onLoginCli={loginProviderCli}
         onSavePatch={savePatch}
         onCheckUpdates={async () => {
           await invoke("send_brain_event", { eventType: "updater.check", data: {} }).catch(() => {});

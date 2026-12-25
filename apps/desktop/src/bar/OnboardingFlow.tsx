@@ -5,14 +5,17 @@ import { CustomSelect } from "../shared/CustomSelect";
 import { startWindowDrag } from "../shared/windowDrag";
 import { CloudCursor } from "../overlay/CloudCursor";
 import {
+  AUTO_INSTALL_VENDORS,
   EFFORT_OPTIONS,
   PROVIDER_FAMILIES,
+  sortProvidersByReadiness,
   splitProviderSpec,
   type CursorPace,
   type DiagnosticsState,
   type EffortLevel,
   type ExecutionMode,
   type LiveModelCatalog,
+  type ProviderCliProgress,
   type SkyfallSettings,
 } from "../shared/protocol";
 
@@ -20,8 +23,11 @@ interface OnboardingFlowProps {
   settings: SkyfallSettings;
   diagnostics: DiagnosticsState | null;
   connected: boolean;
+  cliProgress?: ProviderCliProgress | null;
   modelCatalogs: Record<string, LiveModelCatalog>;
   onFetchModels: (vendor: string) => void;
+  onInstallCli: (vendor: string) => Promise<void>;
+  onLoginCli: (vendor: string) => Promise<void>;
   onSavePatch: (patch: Record<string, unknown>) => Promise<void>;
   onTestDemo: (prompt: string) => Promise<void>;
   onFinish: () => void;
@@ -31,8 +37,11 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   settings,
   diagnostics,
   connected,
+  cliProgress,
   modelCatalogs,
   onFetchModels,
+  onInstallCli,
+  onLoginCli,
   onSavePatch,
   onTestDemo,
   onFinish,
@@ -78,12 +87,25 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
     }
   }, [liveCatalog]);
 
+  const sortedFamilies = sortProvidersByReadiness(PROVIDER_FAMILIES, diagnostics);
+  const detectedReady = sortedFamilies.filter(
+    (f) => f.vendor !== "fake" && diagnostics?.providers?.[f.vendor]?.ready,
+  );
+  const vendorStatus = diagnostics?.providers?.[vendor];
+  const vendorNeedsCliInstall =
+    AUTO_INSTALL_VENDORS.has(vendor) && diagnostics !== null && !vendorStatus?.ready;
+  const activeCliProg = cliProgress && cliProgress.vendor === vendor ? cliProgress : null;
+
   const selectVendor = (v: string) => {
     setUserPickedVendor(true);
     setVendor(v);
     const fam = PROVIDER_FAMILIES.find((f) => f.vendor === v);
     if (fam && fam.models.length > 0) {
       setModel(fam.models[0].id);
+    }
+    // Automatically install the chosen provider's CLI into PATH if missing
+    if (AUTO_INSTALL_VENDORS.has(v) && diagnostics && !diagnostics.providers?.[v]?.ready) {
+      void onInstallCli(v);
     }
   };
 
@@ -158,18 +180,26 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
             <p className="sf-muted">Pick a provider, model, and reasoning effort. You can change this anytime.</p>
 
             <div className="sf-field">
-              <label>Provider</label>
+              <label>
+                Provider
+                {detectedReady.length > 0 && (
+                  <span style={{ marginLeft: 8, color: "#4ade80", fontWeight: 500 }}>
+                    · Detected: {detectedReady.map((f) => f.name).slice(0, 2).join(", ")}
+                  </span>
+                )}
+              </label>
               <CustomSelect
                 value={vendor}
                 placeholder="Select a provider…"
                 searchPlaceholder="Filter providers…"
-                options={PROVIDER_FAMILIES.map((f) => {
+                options={sortedFamilies.map((f) => {
                   const status = diagnostics?.providers?.[f.vendor];
+                  const isRec = Boolean(status?.ready) && f.vendor !== "fake";
                   return {
                     id: f.vendor,
                     label: f.name,
                     subtitle: f.subtitle,
-                    badge: status?.detail,
+                    badge: status ? (isRec ? `Recommended · ${status.detail}` : status.detail) : undefined,
                     badgeReady: status?.ready,
                   };
                 })}
@@ -222,15 +252,40 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               )}
             </div>
 
-            {vendor === "antigravity" && diagnostics && !diagnostics.agy_cli_path && (
+            {(vendorNeedsCliInstall || activeCliProg) && (
               <div className="sf-install-callout" style={{ marginTop: 10 }}>
-                <strong>Antigravity CLI (agy) not found on this machine.</strong>
-                <span>Install it in terminal or pick another provider above:</span>
-                <code>
-                  {diagnostics.platform === "windows"
-                    ? "irm https://antigravity.google/cli/install.ps1 | iex"
-                    : "curl -fsSL https://antigravity.google/cli/install.sh | bash"}
-                </code>
+                <strong>
+                  {activeCliProg?.active
+                    ? `Installing ${family.name} CLI…`
+                    : vendorStatus?.ready
+                      ? `${family.name} CLI ready`
+                      : `${family.name} CLI not installed yet`}
+                </strong>
+                <span>
+                  {activeCliProg?.message ||
+                    `Skyfall can automatically install the ${family.name} CLI and add it to PATH.`}
+                </span>
+                <div className="sf-inline-row" style={{ marginTop: 8 }}>
+                  {!vendorStatus?.ready && (
+                    <button
+                      type="button"
+                      className="sf-btn-primary"
+                      disabled={Boolean(activeCliProg?.active)}
+                      onClick={() => onInstallCli(vendor)}
+                    >
+                      {activeCliProg?.active ? "Installing…" : "Install CLI & add to PATH"}
+                    </button>
+                  )}
+                  {(vendor === "antigravity" || vendor === "chatgpt") && vendorStatus?.ready && (
+                    <button
+                      type="button"
+                      className="sf-btn-secondary"
+                      onClick={() => onLoginCli(vendor)}
+                    >
+                      Sign in
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -369,7 +424,16 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
         </div>
 
         {step < 3 ? (
-          <button type="button" className="sf-btn-primary" onClick={() => setStep(step + 1)}>
+          <button
+            type="button"
+            className="sf-btn-primary"
+            onClick={() => {
+              if (step === 1 && vendorNeedsCliInstall && !activeCliProg?.active) {
+                void onInstallCli(vendor);
+              }
+              setStep(step + 1);
+            }}
+          >
             Continue
           </button>
         ) : (

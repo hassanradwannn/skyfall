@@ -134,16 +134,27 @@ async def _fetch_compatible_release(client: httpx.AsyncClient) -> dict[str, Any]
     latest = response.json()
     if isinstance(latest, dict) and _has_compatible_asset(latest):
         return latest
-    # Latest release may still be building its installers in CI; fall back to the newest
-    # published release that already has a compatible installer for this OS & arch.
+    # Always pick the highest semver non-draft release that already has a compatible
+    # installer for this OS & arch so updates jump straight to the latest version.
     try:
         list_resp = await client.get(RELEASES_LIST_API, headers=headers)
         list_resp.raise_for_status()
         items = list_resp.json()
         if isinstance(items, list):
-            for rel in items:
-                if isinstance(rel, dict) and not rel.get("draft") and not rel.get("prerelease") and _has_compatible_asset(rel):
-                    return rel
+            eligible = [
+                rel
+                for rel in items
+                if isinstance(rel, dict)
+                and not rel.get("draft")
+                and not rel.get("prerelease")
+                and _has_compatible_asset(rel)
+            ]
+            if eligible:
+                eligible.sort(
+                    key=lambda r: _parse_semver(str(r.get("tag_name") or "")),
+                    reverse=True,
+                )
+                return eligible[0]
     except Exception:
         pass
     return latest if isinstance(latest, dict) else {}

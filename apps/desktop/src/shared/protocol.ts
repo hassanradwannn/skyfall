@@ -303,6 +303,31 @@ export const EFFORT_OPTIONS: { id: EffortLevel; label: string; hint: string }[] 
   { id: "max", label: "Max", hint: "Complex tasks" },
 ];
 
+export interface ProviderCliProgress {
+  vendor: string;
+  active: boolean;
+  stage: string;
+  message: string;
+  path?: string;
+  login_command?: string;
+}
+
+export const AUTO_INSTALL_VENDORS = new Set(["antigravity", "chatgpt", "ollama"]);
+
+export function sortProvidersByReadiness(
+  families: ProviderFamily[],
+  diagnostics: DiagnosticsState | null,
+): ProviderFamily[] {
+  if (!diagnostics?.providers) return families;
+  const provs = diagnostics.providers;
+  return [...families].sort((a, b) => {
+    const aReady = Boolean(provs[a.vendor]?.ready) && a.vendor !== "fake";
+    const bReady = Boolean(provs[b.vendor]?.ready) && b.vendor !== "fake";
+    if (aReady !== bReady) return aReady ? -1 : 1;
+    return 0;
+  });
+}
+
 export function splitProviderSpec(spec: string): { vendor: string; model: string } {
   const idx = spec.indexOf(":");
   if (idx < 0) return { vendor: spec.trim().toLowerCase() || "antigravity", model: "" };

@@ -33,6 +33,12 @@ from .providers.antigravity import find_agy
 from .providers.catalog import list_models_for_vendor
 from .providers.chatgpt import find_codex
 from .providers.discovery import discover_all_providers
+from .providers.installer import (
+    AUTO_INSTALLABLE_VENDORS,
+    find_provider_cli,
+    install_provider_cli,
+    launch_provider_login,
+)
 from .settings_store import load_ui_settings, redact_settings_for_ui, save_ui_settings
 from .types import CursorState, ExecutionMode, Frame
 from .updater import SkyfallUpdater
@@ -90,6 +96,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
     mic = MicRecorder()
     mic_task: asyncio.Task[None] | None = None
     voice_session_active = False
+    installing_vendors: set[str] = set()
     pcm_buffer = bytearray()
 
     async def emit(event_type: str, data: dict[str, Any]) -> None:
@@ -126,6 +133,24 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 await prewarm()
         except Exception:
             pass
+
+    async def ensure_provider_cli_task(vendor: str) -> None:
+        v = vendor.strip().lower()
+        if v not in AUTO_INSTALLABLE_VENDORS or v in installing_vendors:
+            return
+        installing_vendors.add(v)
+        try:
+            async def _on_cli_prog(payload: dict[str, Any]) -> None:
+                await emit("provider.cli.progress", payload)
+
+            res = await install_provider_cli(v, config, on_progress=_on_cli_prog)
+            await emit("diagnostics.state", await build_diagnostics())
+            if res.get("stage") == "done":
+                cat = await list_models_for_vendor(v, config)
+                await emit("models.state", cat.to_dict())
+                asyncio.create_task(prewarm_provider(loop.provider_spec))
+        finally:
+            installing_vendors.discard(v)
 
     asyncio.create_task(prewarm_provider(config.provider))
 
@@ -343,7 +368,15 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 if isinstance(updated.get("provider"), str):
                     loop.set_provider(updated["provider"])
                     if {"provider", "effort", "acp_command"} & data.keys():
-                        asyncio.create_task(prewarm_provider(updated["provider"]))
+                        chosen_vendor = updated["provider"].split(":", 1)[0].strip().lower()
+                        if (
+                            "provider" in data
+                            and chosen_vendor in AUTO_INSTALLABLE_VENDORS
+                            and not find_provider_cli(chosen_vendor, config)
+                        ):
+                            asyncio.create_task(ensure_provider_cli_task(chosen_vendor))
+                        else:
+                            asyncio.create_task(prewarm_provider(updated["provider"]))
                 if isinstance(updated.get("mode"), str):
                     try:
                         loop.set_mode(ExecutionMode(updated["mode"]))
@@ -384,6 +417,18 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 asyncio.create_task(updater.check(on_progress=emit_updater))
             elif mtype == "updater.apply":
                 asyncio.create_task(updater.apply(on_progress=emit_updater))
+            elif mtype == "provider.install_cli":
+                v = str(data.get("vendor") or "").strip().lower()
+                if v:
+                    asyncio.create_task(ensure_provider_cli_task(v))
+            elif mtype == "provider.login_cli":
+                v = str(data.get("vendor") or "").strip().lower()
+                if v:
+                    ok, msg_txt = launch_provider_login(v, config)
+                    await emit(
+                        "provider.cli.progress",
+                        {"vendor": v, "active": False, "stage": "login" if ok else "error", "message": msg_txt},
+                    )
             elif mtype == "voice.models.install":
                 async def _install_voice_models() -> None:
                     ev_loop = asyncio.get_running_loop()
