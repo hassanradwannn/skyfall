@@ -299,7 +299,10 @@ export const BarApp: React.FC = () => {
   const sendCommand = async (textOverride?: string) => {
     const text = (textOverride ?? input).trim();
     if (!text) return;
-    if (listeningRef.current) stopVoice();
+    // If idle and listening, close idle mic before sending typed command;
+    // while working, keep concurrent voice-steering mic open so user can steer by voice OR typing!
+    const currentlyWorking = cursorState === "working" || cursorState === "thinking";
+    if (listeningRef.current && !currentlyWorking) stopVoice();
     setHeardText("");
     if (!textOverride) setInput("");
     await invoke("send_brain_event", {
@@ -540,9 +543,13 @@ export const BarApp: React.FC = () => {
           placeholder={
             heardText
               ? `“${heardText}”`
-              : listening
-                ? voiceStatus || "Listening…"
-                : "Ask Skyfall…"
+              : isWorking && listening
+                ? "Speak or type to steer…"
+                : isWorking
+                  ? "Type to steer Skyfall…"
+                  : listening
+                    ? voiceStatus || "Listening…"
+                    : "Ask Skyfall…"
           }
           autoFocus
         />

@@ -55,7 +55,7 @@ class GeminiProvider:
         url = f"{self._base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._api_key, "Content-Type": "application/json"}
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0)) as client:
             async with client.stream("POST", url, headers=headers, json=payload) as resp:
                 self.timing.mark_headers()
                 if resp.status_code >= 400:

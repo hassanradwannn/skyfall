@@ -161,11 +161,21 @@ export const OverlayApp: React.FC = () => {
           setStatusLabel(String(d.label || ""));
           break;
         }
+        case "monitor.active": {
+          refreshOffset();
+          window.setTimeout(refreshOffset, 60);
+          if (typeof d.center_x === "number" && typeof d.center_y === "number") {
+            posRef.current = { x: d.center_x, y: d.center_y };
+            setPos(posRef.current);
+          }
+          break;
+        }
         case "cursor.move": {
           const x = Number(d.x ?? posRef.current.x);
           const y = Number(d.y ?? posRef.current.y);
           const pace = (d.pace as CursorPace) || "balanced";
           refreshOffset();
+          window.setTimeout(refreshOffset, 50);
           setArrived(null);
           setParked(false);
           const moveId = typeof d.move_id === "string" ? d.move_id : null;

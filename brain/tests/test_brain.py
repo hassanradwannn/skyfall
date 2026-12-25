@@ -364,7 +364,14 @@ def test_parse_bare_done_scroll_variants_and_zoom():
     assert s_dir is not None and s_dir.op == "scroll" and s_dir.args["dy"] == -480
 
     s_bare = parse_line("scroll up 2")
-    assert s_bare is not None and s_bare.op == "scroll" and s_bare.args == {"x": -1, "y": -1, "dx": 0, "dy": 240}
+    assert s_bare is not None and s_bare.op == "scroll" and s_bare.args == {"x": None, "y": None, "dx": 0, "dy": 240}
+
+    m_num = parse_line("monitor 2")
+    assert m_num is not None and m_num.op == "monitor" and m_num.args == {"index": 2}
+    m_hint = parse_line("monitor left")
+    assert m_hint is not None and m_hint.op == "monitor" and m_hint.args == {"hint": "left"}
+    m_prim = parse_line("monitor primary")
+    assert m_prim is not None and m_prim.op == "monitor" and m_prim.args == {"index": 1}
 
     m = InstantMatcher()
     assert m.match("zoom in") and m.match("zoom in").lines == ["zoom in"]
@@ -378,7 +385,7 @@ def test_multistep_workflow_loop_reobserves_until_done(monkeypatch):
 
     monkeypatch.setattr(loop_mod, "STEP_SETTLE_SEC", 0.0)
     monkeypatch.setattr(loop_mod, "STEP_SETTLE_AFTER_WAIT_SEC", 0.0)
-    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda _max=1920: None)
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *_a, **_kw: None)
 
     class _ScriptedMultiStepProvider:
         name = "scripted:multi"
@@ -430,7 +437,7 @@ def test_single_step_and_chat_finish_in_one_step(monkeypatch):
     from skyfall_brain import loop as loop_mod
     from skyfall_brain.providers.base import StreamTiming
 
-    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda _max=1920: None)
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *_a, **_kw: None)
 
     class _OneShotProvider:
         name = "scripted:one"
@@ -477,7 +484,7 @@ def test_session_context_persists_until_double_esc_and_resets_warm_acp(monkeypat
     from skyfall_brain.providers import antigravity as agy_mod
     from skyfall_brain.providers.base import StreamTiming
 
-    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda _max=1920: None)
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *_a, **_kw: None)
 
     class _RecordingProvider:
         name = "scripted:ctx"
@@ -620,3 +627,206 @@ def test_cua_bridge_supports_both_073_and_086_surfaces(monkeypatch):
         lambda *_a, **_kw: SimpleNamespace(stdout="  --no-overlay  Disable overlay", stderr=""),
     )
     assert cua_bridge._detect_cua_mcp_flags("/fake/cua-driver-073") == ["--no-overlay"]
+
+
+def test_unlimited_steps_and_sliding_5_step_context_trim(monkeypatch):
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.capture import MonitorInfo
+    from skyfall_brain.providers.base import StreamTiming
+
+    monkeypatch.setattr(loop_mod, "STEP_SETTLE_SEC", 0.0)
+    monkeypatch.setattr(loop_mod, "STEP_SETTLE_AFTER_WAIT_SEC", 0.0)
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *_a, **_kw: None)
+    monkeypatch.setattr(loop_mod, "list_monitors", lambda: [MonitorInfo(1, 0, 0, 1920, 1080, True, "primary")])
+
+    class _LongGameProvider:
+        name = "scripted:chess"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self, total_steps: int = 18) -> None:
+            self.timing = StreamTiming()
+            self.total_steps = total_steps
+            self.calls: list[list[Message]] = []
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            step = len(self.calls) + 1
+            self.calls.append(list(messages))
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            if step < self.total_steps:
+                yield f"click {100 + step * 20} 500 left\n"
+            else:
+                yield 'say "Checkmate!"\ndone\n'
+            self.timing.mark_done()
+
+    prov = _LongGameProvider(total_steps=18)
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _spec, _cfg: prov)
+
+    async def _run():
+        driver = _BackgroundNeedsForegroundDriver()
+        frames = FrameRingBuffer()
+        bubbles: list[str] = []
+
+        async def emit(ev, data):
+            if ev == "bubble.stream" and not data.get("streaming"):
+                bubbles.append(data.get("text", ""))
+
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=driver, frames=frames)
+        await sky.handle_utterance("play a full chess game against the bot")
+        # Ran all 18 steps without hitting any artificial 12-step timeout!
+        assert len(prov.calls) == 18
+        assert "Checkmate!" in bubbles
+        # On Step 18, context was trimmed to ONLY pinned goal + last 5 steps (never all 18 steps!)
+        last_msgs = prov.calls[-1]
+        assert len(last_msgs) <= 13  # system + pinned_goal + 5*(assistant+user) + current_user
+        joined = "\n".join(m.content for m in last_msgs)
+        assert "play a full chess game against the bot" in joined
+        assert "Step 17" in joined
+        assert "Step 1 actions:" not in joined
+        assert "Step 5 actions:" not in joined
+
+    asyncio.run(_run())
+
+
+def test_live_mid_task_steering_interrupts_and_redirects(monkeypatch):
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.capture import MonitorInfo
+    from skyfall_brain.providers.base import StreamTiming
+
+    monkeypatch.setattr(loop_mod, "STEP_SETTLE_SEC", 0.05)
+    monkeypatch.setattr(loop_mod, "STEP_SETTLE_AFTER_WAIT_SEC", 0.05)
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *_a, **_kw: None)
+    monkeypatch.setattr(loop_mod, "list_monitors", lambda: [MonitorInfo(1, 0, 0, 1920, 1080, True, "primary")])
+
+    step1_started = asyncio.Event()
+
+    class _SteerableProvider:
+        name = "scripted:steer"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+            self.calls: list[list[Message]] = []
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            idx = len(self.calls)
+            self.calls.append(list(messages))
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            if idx == 0:
+                step1_started.set()
+                yield "click 200 200 left\nwait 5000\n"
+            else:
+                yield 'say "Got it, switching to knight to f3!"\nclick 600 400 left\ndone\n'
+            self.timing.mark_done()
+
+    prov = _SteerableProvider()
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _spec, _cfg: prov)
+
+    async def _run():
+        driver = _BackgroundNeedsForegroundDriver()
+        frames = FrameRingBuffer()
+        bubbles: list[str] = []
+
+        async def emit(ev, data):
+            if ev == "bubble.stream" and not data.get("streaming"):
+                bubbles.append(data.get("text", ""))
+
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=driver, frames=frames)
+        main_task = asyncio.create_task(sky.handle_utterance("play chess"))
+        await asyncio.wait_for(step1_started.wait(), timeout=2.0)
+        await asyncio.sleep(0.05)
+        # Steer mid-task while Step 1 is waiting 5000ms — should interrupt immediately!
+        t0 = asyncio.get_running_loop().time()
+        await sky.handle_utterance("no, move the knight to f3 instead")
+        await asyncio.wait_for(main_task, timeout=2.5)
+        elapsed = asyncio.get_running_loop().time() - t0
+        assert elapsed < 2.0, f"Steering did not interrupt 5s wait immediately (took {elapsed:.2f}s)"
+        assert len(prov.calls) == 2
+        assert "LIVE USER STEERING" in prov.calls[1][-1].content
+        assert "knight to f3" in prov.calls[1][-1].content
+        assert any("knight to f3" in b for b in bubbles)
+
+    asyncio.run(_run())
+
+
+def test_multimonitor_switch_and_negative_x_click(monkeypatch):
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.capture import MonitorInfo
+    from skyfall_brain.providers.base import StreamTiming
+
+    mons = [
+        MonitorInfo(1, 0, 0, 1920, 1080, True, "primary"),
+        MonitorInfo(2, 1920, 0, 1920, 1080, False, "right"),
+        MonitorInfo(3, -1920, 0, 1920, 1080, False, "left"),
+    ]
+    captured_monitors: list[int] = []
+
+    def _fake_capture(_max=1920, monitor=None):
+        captured_monitors.append(monitor.index if monitor else 1)
+        return None
+
+    monkeypatch.setattr(loop_mod, "STEP_SETTLE_SEC", 0.0)
+    monkeypatch.setattr(loop_mod, "capture_frame_now", _fake_capture)
+    monkeypatch.setattr(loop_mod, "list_monitors", lambda: mons)
+
+    class _MultiMonProvider:
+        name = "scripted:multimon"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+            self.calls: list[list[Message]] = []
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            idx = len(self.calls)
+            self.calls.append(list(messages))
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            if idx == 0:
+                yield "monitor left\n"
+            else:
+                yield "click 500 500 left\ndone\n"
+            self.timing.mark_done()
+
+    prov = _MultiMonProvider()
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _spec, _cfg: prov)
+
+    class _CoordRecordingDriver(CuaDriverBridge):
+        def __init__(self) -> None:
+            super().__init__(dry_fallback=True)
+            self.exec_cmds: list[tuple[str, dict[str, Any]]] = []
+
+        async def execute(self, cmd, *, delivery_mode: str = "background") -> ActionResult:
+            self.exec_cmds.append((cmd.op, dict(cmd.args)))
+            return ActionResult(ok=True, route=delivery_mode, effect="confirmed")
+
+    async def _run():
+        driver = _CoordRecordingDriver()
+        frames = FrameRingBuffer()
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        async def emit(ev, data):
+            events.append((ev, data))
+
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=driver, frames=frames)
+        await sky.handle_utterance("click the middle of my left monitor")
+        assert captured_monitors == [1, 3]
+        assert any(ev == "monitor.active" and d.get("index") == 3 and d.get("left") == -1920 for ev, d in events)
+        assert driver.exec_cmds == [("click", {"x": -960, "y": 540, "button": "left", "count": 1})]
+        # Double-Esc resets active monitor back to Monitor 1
+        await sky.cancel("double_escape")
+        assert sky._active_monitor == 1
+
+    asyncio.run(_run())
+
+
+def test_warm_acp_rotates_after_5_turns():
+    from skyfall_brain.providers import antigravity as agy_mod
+
+    assert agy_mod.MAX_WARM_ACP_TURNS == 5
+    agy_mod.reset_warm_sessions()
+    assert agy_mod._WARM_TURN_COUNT == {}

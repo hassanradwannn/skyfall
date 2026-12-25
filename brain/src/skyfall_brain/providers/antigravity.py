@@ -322,8 +322,12 @@ _CLIENTS: dict[tuple[str, ...], ACPClient] = {}
 _CLIENT_START_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 # Persistent warm ACP sessions keyed by (argv, raw_model, effort) so follow-up
 # turns skip `session/new` + `session/set_model` and respond 1.5–2.5s faster!
+# Rotate cleanly after MAX_WARM_ACP_TURNS prompts so server-side image history
+# never bloats during long multi-step workflows (Skyfall re-seeds trimmed 5-step text context).
+MAX_WARM_ACP_TURNS = 5
 _WARM_SESSIONS: dict[tuple[tuple[str, ...], str, str], str] = {}
 _WARM_PROMPTED: set[tuple[tuple[str, ...], str]] = set()
+_WARM_TURN_COUNT: dict[tuple[tuple[str, ...], str], int] = {}
 
 
 async def _shared_client(
@@ -356,6 +360,7 @@ def reset_warm_sessions() -> None:
     warm subprocess alive so the next command starts a clean new session immediately."""
     _WARM_SESSIONS.clear()
     _WARM_PROMPTED.clear()
+    _WARM_TURN_COUNT.clear()
 
 
 async def _evict_client(argv: list[str]) -> None:
@@ -364,6 +369,7 @@ async def _evict_client(argv: list[str]) -> None:
         sid = _WARM_SESSIONS.pop(sk, None)
         if sid:
             _WARM_PROMPTED.discard((key, sid))
+            _WARM_TURN_COUNT.pop((key, sid), None)
     existing = _CLIENTS.pop(key, None)
     if existing:
         try:
@@ -517,11 +523,19 @@ class AntigravityProvider:
         client: ACPClient,
         argv: list[str],
     ) -> tuple[str, bool]:
-        """Return `(session_id, is_new_session)`, reusing one warm ACP session across turns."""
+        """Return `(session_id, is_new_session)`, reusing one warm ACP session across turns
+        and cleanly rotating every MAX_WARM_ACP_TURNS prompts so server-side image history
+        never bloats during long workflows."""
         sess_key = (tuple(argv), self.raw_model, self.effort)
         existing_sid = _WARM_SESSIONS.get(sess_key)
         if existing_sid and not client.closed:
-            return existing_sid, False
+            turns = _WARM_TURN_COUNT.get((tuple(argv), existing_sid), 0)
+            if turns < MAX_WARM_ACP_TURNS:
+                return existing_sid, False
+            # Rotate cleanly to a fresh session on the same warm subprocess (drops old base64 frames)
+            _WARM_SESSIONS.pop(sess_key, None)
+            _WARM_PROMPTED.discard((tuple(argv), existing_sid))
+            _WARM_TURN_COUNT.pop((tuple(argv), existing_sid), None)
 
         try:
             sess = await client.request(
@@ -607,6 +621,7 @@ class AntigravityProvider:
             prompt_text = latest_user.strip() or "\n\n".join(m.content for m in non_sys).strip()
         if self._transport_factory is None:
             _WARM_PROMPTED.add(prompt_key)
+            _WARM_TURN_COUNT[prompt_key] = _WARM_TURN_COUNT.get(prompt_key, 0) + 1
 
         prompt_blocks: list[dict[str, Any]] = []
         if images:
@@ -622,7 +637,7 @@ class AntigravityProvider:
             client.request(
                 "session/prompt",
                 {"sessionId": session_id, "prompt": prompt_blocks},
-                timeout=90.0,
+                timeout=300.0,
             )
         )
 

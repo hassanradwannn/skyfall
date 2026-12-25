@@ -35,6 +35,9 @@ _SHELL_APP_NAMES = {
     "gnome-shell",
     "skyfall",
     "skyfall-desktop",
+    "cua-driver",
+    "cua-driver.exe",
+    "cua-driver-uia.exe",
     "explorer",
     "program manager",
     "dock",
@@ -204,8 +207,16 @@ class CuaDriverBridge:
         self.windows: list[dict[str, Any]] = []
         self.screen_width: int = 1920
         self.screen_height: int = 1080
+        self.primary_left: int = 0
+        self.primary_top: int = 0
         self.active_pid: int | None = None
         self.active_window_id: int | None = None
+
+    def _is_on_primary(self, x: int, y: int) -> bool:
+        return (
+            self.primary_left <= x < self.primary_left + self.screen_width
+            and self.primary_top <= y < self.primary_top + self.screen_height
+        )
 
     def _hotkey_call(self, keys: list[str], base_args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """Map a key or modifier chord onto `hotkey` (0.73.x) or `press_key` + `modifiers` (0.86.0+)."""
@@ -636,7 +647,10 @@ class CuaDriverBridge:
             })
             sx = int(cmd.args["x"])
             sy = int(cmd.args["y"])
-            hit_win = self._window_at(sx, sy) if delivery_mode == "background" else None
+            on_primary = self._is_on_primary(sx, sy)
+            # On secondary monitors (which may have x < 0 or x >= primary_width), ALWAYS resolve
+            # the window under (sx, sy) so window-local positive coords hit accurately across OSes!
+            hit_win = self._window_at(sx, sy) if (delivery_mode == "background" or not on_primary) else None
             if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
                 b = hit_win.get("bounds") or hit_win
                 args.update({
@@ -649,6 +663,9 @@ class CuaDriverBridge:
                     "y": max(0, sy - int(b.get("y") or 0)),
                     "delivery_mode": delivery_mode,
                 })
+            elif not on_primary and sys.platform == "win32":
+                # Secondary monitor bare desktop / taskbar on Windows: Win32 SetCursorPos supports full virtual desktop
+                return await asyncio.to_thread(_win32_fallback_execute, cmd)
             else:
                 args.update({
                     "x": sx,
@@ -658,12 +675,12 @@ class CuaDriverBridge:
                 })
         elif cmd.op == "scroll":
             tool_name = "scroll"
-            raw_x = int(cmd.args.get("x", -1))
-            raw_y = int(cmd.args.get("y", -1))
-            if raw_x < 0 or raw_y < 0:
-                sx, sy = self.screen_width // 2, self.screen_height // 2
+            raw_x = cmd.args.get("x")
+            raw_y = cmd.args.get("y")
+            if raw_x is None or raw_y is None:
+                sx, sy = self.primary_left + self.screen_width // 2, self.primary_top + self.screen_height // 2
             else:
-                sx, sy = raw_x, raw_y
+                sx, sy = int(raw_x), int(raw_y)
             dx = int(cmd.args.get("dx") or 0)
             dy = int(cmd.args.get("dy") or 0)
             if abs(dy) >= abs(dx):
@@ -673,7 +690,8 @@ class CuaDriverBridge:
                 direction = "left" if dx >= 0 else "right"
                 mag = abs(dx)
             amount = max(1, min(50, int(round(mag / 120.0)) if mag >= 60 else (mag or 3)))
-            hit_win = self._window_at(sx, sy) if delivery_mode == "background" else None
+            on_primary = self._is_on_primary(sx, sy)
+            hit_win = self._window_at(sx, sy) if (delivery_mode == "background" or not on_primary) else None
             args.update({
                 "direction": direction,
                 "amount": amount,
@@ -689,6 +707,8 @@ class CuaDriverBridge:
                 args["x"] = max(0, sx - int(b.get("x") or 0))
                 args["y"] = max(0, sy - int(b.get("y") or 0))
                 args["delivery_mode"] = delivery_mode
+            elif not on_primary and sys.platform == "win32":
+                return await asyncio.to_thread(_win32_fallback_execute, cmd)
             else:
                 args["x"] = sx
                 args["y"] = sy
@@ -702,7 +722,7 @@ class CuaDriverBridge:
             z_base: dict[str, Any] = {"session": self.session_label}
             raw_x = cmd.args.get("x")
             raw_y = cmd.args.get("y")
-            has_xy = isinstance(raw_x, int) and isinstance(raw_y, int) and raw_x >= 0 and raw_y >= 0
+            has_xy = isinstance(raw_x, int) and isinstance(raw_y, int)
             hit_win = self._window_at(raw_x, raw_y) if has_xy else None
             if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
                 z_base["target"] = {
@@ -787,15 +807,38 @@ class CuaDriverBridge:
                 args["delivery_mode"] = "foreground"
             tool_name, args = self._hotkey_call(keys, args)
         elif cmd.op == "drag":
-            tool_name = "drag"
-            args.update({
-                "from_x": cmd.args["x1"],
-                "from_y": cmd.args["y1"],
-                "to_x": cmd.args["x2"],
-                "to_y": cmd.args["y2"],
-                "delivery_mode": "foreground",
-                "target": {"kind": "desktop", "display_id": "primary"},
-            })
+            x1, y1 = int(cmd.args["x1"]), int(cmd.args["y1"])
+            x2, y2 = int(cmd.args["x2"]), int(cmd.args["y2"])
+            on_primary = self._is_on_primary(x1, y1) and self._is_on_primary(x2, y2)
+            hit_win = self._window_at(x1, y1) if not on_primary else None
+            if not on_primary and hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
+                b = hit_win.get("bounds") or hit_win
+                wx, wy = int(b.get("x") or 0), int(b.get("y") or 0)
+                tool_name = "drag"
+                args.update({
+                    "from_x": max(0, x1 - wx),
+                    "from_y": max(0, y1 - wy),
+                    "to_x": max(0, x2 - wx),
+                    "to_y": max(0, y2 - wy),
+                    "delivery_mode": "foreground",
+                    "target": {
+                        "kind": "window",
+                        "pid": int(hit_win["pid"]),
+                        "window_id": int(hit_win["window_id"]),
+                    },
+                })
+            elif not on_primary and sys.platform == "win32":
+                return await asyncio.to_thread(_win32_fallback_execute, cmd)
+            else:
+                tool_name = "drag"
+                args.update({
+                    "from_x": x1,
+                    "from_y": y1,
+                    "to_x": x2,
+                    "to_y": y2,
+                    "delivery_mode": "foreground",
+                    "target": {"kind": "desktop", "display_id": "primary"},
+                })
         else:
             return ActionResult(ok=True, route="noop", effect="confirmed")
 
@@ -901,9 +944,9 @@ def _win32_fallback_execute(cmd: Command) -> ActionResult:
                 time.sleep(0.04)
             return ActionResult(ok=True, route="win32_fallback", effect="confirmed", target_x=sx, target_y=sy)
         if cmd.op == "scroll":
-            raw_x, raw_y = int(cmd.args.get("x", -1)), int(cmd.args.get("y", -1))
-            sx = raw_x if raw_x >= 0 else (user32.GetSystemMetrics(0) // 2)
-            sy = raw_y if raw_y >= 0 else (user32.GetSystemMetrics(1) // 2)
+            raw_x, raw_y = cmd.args.get("x"), cmd.args.get("y")
+            sx = int(raw_x) if isinstance(raw_x, int) else (user32.GetSystemMetrics(0) // 2)
+            sy = int(raw_y) if isinstance(raw_y, int) else (user32.GetSystemMetrics(1) // 2)
             dx = int(cmd.args.get("dx") or 0)
             dy = int(cmd.args.get("dy") or 0)
             user32.SetCursorPos(sx, sy)

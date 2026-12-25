@@ -80,35 +80,75 @@ fn set_overlay_interactive(app: AppHandle, interactive: bool) {
     }
 }
 
-fn ensure_overlay_visible_sized(app: &AppHandle) {
+fn find_monitor_for_point(
+    win: &tauri::WebviewWindow,
+    target_pt: Option<(i32, i32)>,
+) -> Option<tauri::Monitor> {
+    if let Some((px, py)) = target_pt {
+        if let Ok(mons) = win.available_monitors() {
+            for mon in mons {
+                let pos = mon.position();
+                let sz = mon.size();
+                if px >= pos.x
+                    && px < pos.x + sz.width as i32
+                    && py >= pos.y
+                    && py < pos.y + sz.height as i32
+                {
+                    return Some(mon);
+                }
+            }
+        }
+    }
+    win.primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.current_monitor().ok().flatten())
+}
+
+fn ensure_overlay_visible_sized(app: &AppHandle, target_pt: Option<(i32, i32)>) {
     if let Some(win) = app.get_webview_window("overlay") {
         let already_visible = win.is_visible().unwrap_or(false);
-        let mon_opt = win
-            .primary_monitor()
-            .ok()
-            .flatten()
-            .or_else(|| win.current_monitor().ok().flatten());
-        if !already_visible {
+        let mon_opt = find_monitor_for_point(&win, target_pt);
+        let needs_move = if let Some(ref mon) = mon_opt {
+            if let (Ok(cur_pos), Ok(cur_sz)) = (win.outer_position(), win.outer_size()) {
+                let mp = mon.position();
+                let ms = mon.size();
+                // Reposition whenever switching to a different monitor
+                (cur_pos.x - mp.x).abs() > 40
+                    || (cur_pos.y - mp.y).abs() > 80
+                    || (cur_sz.width as i32 - ms.width as i32).abs() > 40
+                    || (cur_sz.height as i32 - ms.height as i32).abs() > 80
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if !already_visible || (target_pt.is_some() && needs_move) {
             if let Some(ref mon) = mon_opt {
                 let _ = win.set_position(*mon.position());
                 let _ = win.set_size(*mon.size());
             }
-            let _ = win.show();
-            if let Some(ref mon) = mon_opt {
-                let _ = win.set_position(*mon.position());
-                let _ = win.set_size(*mon.size());
-            }
-            let _ = win.set_always_on_top(true);
-            // Apply click-through after GTK maps the window (short async delay on Linux avoids tao's hidden-window unwrap panic)
-            let app_clone = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(60)).await;
-                if let Some(w) = app_clone.get_webview_window("overlay") {
-                    if w.is_visible().unwrap_or(false) {
-                        overlay_platform::configure_overlay_window(&w);
-                    }
+            if !already_visible {
+                let _ = win.show();
+                if let Some(ref mon) = mon_opt {
+                    let _ = win.set_position(*mon.position());
+                    let _ = win.set_size(*mon.size());
                 }
-            });
+                let _ = win.set_always_on_top(true);
+                // Apply click-through after GTK maps the window (short async delay on Linux avoids tao's hidden-window unwrap panic)
+                let app_clone = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    if let Some(w) = app_clone.get_webview_window("overlay") {
+                        if w.is_visible().unwrap_or(false) {
+                            overlay_platform::configure_overlay_window(&w);
+                        }
+                    }
+                });
+            } else {
+                let _ = win.set_always_on_top(true);
+            }
         }
     }
 }
@@ -116,7 +156,7 @@ fn ensure_overlay_visible_sized(app: &AppHandle) {
 #[tauri::command]
 fn set_overlay_visible(app: AppHandle, visible: bool) {
     if visible {
-        ensure_overlay_visible_sized(&app);
+        ensure_overlay_visible_sized(&app, None);
     } else if let Some(win) = app.get_webview_window("overlay") {
         if win.is_visible().unwrap_or(false) {
             let _ = win.hide();
@@ -127,12 +167,10 @@ fn set_overlay_visible(app: AppHandle, visible: bool) {
 #[tauri::command]
 fn cursor_overlay_offset(app: AppHandle) -> Result<(i32, i32), String> {
     let win = app.get_webview_window("overlay").ok_or("Overlay is closed")?;
-    let monitor = win
-        .primary_monitor()
-        .map_err(|e| e.to_string())?
-        .ok_or("Primary monitor is unavailable")?;
     let origin = win.inner_position().map_err(|e| e.to_string())?;
-    Ok((monitor.position().x - origin.x, monitor.position().y - origin.y))
+    // Maps global physical desktop coordinates (including negative-X left monitors and
+    // positive-X right monitors) into overlay-window-local physical pixels!
+    Ok((-origin.x, -origin.y))
 }
 
 #[tauri::command]
@@ -473,23 +511,42 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                                 // Show & size the fullscreen overlay directly from Rust on active visual events
                                 // so hidden Linux WebKit2GTK windows wake up immediately with full monitor bounds!
                                 if let Some(ev_type) = val.get("type").and_then(|t| t.as_str()) {
+                                    let data = val.get("data");
+                                    let pt = data.and_then(|d| {
+                                        let x = d
+                                            .get("x")
+                                            .or_else(|| d.get("x1"))
+                                            .or_else(|| d.get("center_x"))
+                                            .and_then(|v| v.as_f64());
+                                        let y = d
+                                            .get("y")
+                                            .or_else(|| d.get("y1"))
+                                            .or_else(|| d.get("center_y"))
+                                            .and_then(|v| v.as_f64());
+                                        match (x, y) {
+                                            (Some(xv), Some(yv)) => Some((xv.round() as i32, yv.round() as i32)),
+                                            _ => None,
+                                        }
+                                    });
                                     match ev_type {
                                         "cursor.move"
                                         | "cursor.click_fx"
-                                        | "bubble.stream"
-                                        | "bubble.transcript"
                                         | "guide.draw"
+                                        | "monitor.active" => {
+                                            ensure_overlay_visible_sized(&app, pt);
+                                        }
+                                        "bubble.stream"
+                                        | "bubble.transcript"
                                         | "som.numbers" => {
-                                            ensure_overlay_visible_sized(&app);
+                                            ensure_overlay_visible_sized(&app, None);
                                         }
                                         "cursor.state" => {
-                                            let st = val
-                                                .get("data")
+                                            let st = data
                                                 .and_then(|d| d.get("state"))
                                                 .and_then(|s| s.as_str())
                                                 .unwrap_or("idle");
                                             if st != "idle" {
-                                                ensure_overlay_visible_sized(&app);
+                                                ensure_overlay_visible_sized(&app, None);
                                             }
                                         }
                                         "voice.level" => {

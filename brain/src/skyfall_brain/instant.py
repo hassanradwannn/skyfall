@@ -64,7 +64,11 @@ class InstantMatcher:
                 if "little" in low or "bit" in low:
                     dx, dy = int(dx * 0.5), int(dy * 0.5)
                 self._last_scroll = (dx, dy, time.monotonic())
-                return InstantMatch([f"scroll {px} {py} {dx} {dy}"], "Scrolling again")
+                if pointer_x is not None and pointer_y is not None:
+                    return InstantMatch([f"scroll {pointer_x} {pointer_y} {dx} {dy}"], "Scrolling again")
+                direction = ("down" if dy <= 0 else "up") if abs(dy) >= abs(dx) else ("left" if dx >= 0 else "right")
+                mag = abs(dy) if abs(dy) >= abs(dx) else abs(dx)
+                return InstantMatch([f"scroll {direction} {mag}"], "Scrolling again")
             return None
 
         # Scroll
@@ -84,7 +88,9 @@ class InstantMatcher:
                 "right": (-step, 0),
             }[direction]
             self._last_scroll = (dx, dy, time.monotonic())
-            return InstantMatch([f"scroll {px} {py} {dx} {dy}"], f"Scrolled {direction}")
+            if pointer_x is not None and pointer_y is not None:
+                return InstantMatch([f"scroll {pointer_x} {pointer_y} {dx} {dy}"], f"Scrolled {direction}")
+            return InstantMatch([f"scroll {direction} {step}"], f"Scrolled {direction}")
 
         # Tabs, zoom, common navigation
         fixed_map: dict[str, tuple[list[str], str]] = {

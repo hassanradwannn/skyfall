@@ -130,7 +130,17 @@ def parse_line(raw_line: str) -> Command | None:
                 "left": (mag, 0),
                 "right": (-mag, 0),
             }[rest[0].lower()]
-            return Command("scroll", {"x": -1, "y": -1, "dx": dx, "dy": dy}, raw=line)
+            return Command("scroll", {"x": None, "y": None, "dx": dx, "dy": dy}, raw=line)
+
+    elif op in ("monitor", "screen", "display") and len(rest) >= 1:
+        tok = rest[0].lower().lstrip("#")
+        if tok in ("primary", "main"):
+            return Command("monitor", {"index": 1}, raw=line)
+        idx = _parse_int(tok)
+        if idx is not None and idx >= 1:
+            return Command("monitor", {"index": idx}, raw=line)
+        if tok in ("left", "right", "above", "below"):
+            return Command("monitor", {"hint": tok}, raw=line)
 
     elif op == "zoom" and len(rest) >= 1:
         direction = rest[0].lower()

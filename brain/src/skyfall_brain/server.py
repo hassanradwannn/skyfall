@@ -22,7 +22,7 @@ import websockets
 from .audio.mic import MicRecorder, detect_mic_backend
 from .audio.models import download_all_voice_models, voice_models_status
 from .audio.stt import SpeechRecognizer
-from .capture import BackgroundCapturer
+from .capture import BackgroundCapturer, list_monitors
 from .capture_gate import FrameRingBuffer
 from .config import Config
 from .driver.cua_bridge import CuaDriverBridge, find_cua_driver
@@ -172,12 +172,25 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
 
     async def build_diagnostics() -> dict[str, Any]:
         providers_map = await discover_all_providers(config)
+        monitors = await asyncio.to_thread(list_monitors)
         return {
             "platform": config.platform,
             "provider": loop.provider_spec,
             "effort": config.effort,
             "mode": loop.mode.value,
             "driver_connected": driver_ok,
+            "monitors": [
+                {
+                    "index": m.index,
+                    "left": m.left,
+                    "top": m.top,
+                    "width": m.width,
+                    "height": m.height,
+                    "is_primary": m.is_primary,
+                    "position_hint": m.position_hint,
+                }
+                for m in monitors
+            ],
             "cua_driver_path": find_cua_driver(config.cua_driver_bin) or "",
             "agy_cli_path": find_agy(config.agy_bin) or "",
             "codex_cli_path": find_codex(config.codex_bin) or "",
@@ -250,36 +263,37 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 )
             elif mtype == "input.voice.start":
                 listen_reason = str(data.get("reason") or "").strip().lower()
-                if listen_reason in ("confirm", "foreground") and mic_task and not mic_task.done() and not mic.active:
-                    # One-shot hands-free voice approval while the main voice turn awaits confirmation
-                    if approval_mic_task and not approval_mic_task.done():
-                        approval_mic.request_stop()
+                if listen_reason in ("confirm", "foreground") and mic_task and not mic_task.done():
+                    # Concurrent steering mic is already listening (or will pick up the reply) when active!
+                    if not mic.active:
+                        if approval_mic_task and not approval_mic_task.done():
+                            approval_mic.request_stop()
 
-                    async def _run_approval_mic() -> None:
-                        await emit("voice.listening", {"active": True, "status": "Say Allow or Cancel…", "followup": True})
-                        try:
-                            async def _on_lvl(lvl: float) -> None:
-                                await emit("voice.level", {"level": round(lvl, 3)})
+                        async def _run_approval_mic() -> None:
+                            await emit("voice.listening", {"active": True, "status": "Say Allow or Cancel…", "followup": True})
+                            try:
+                                async def _on_lvl(lvl: float) -> None:
+                                    await emit("voice.level", {"level": round(lvl, 3)})
 
-                            pcm = await approval_mic.record(
-                                on_level=_on_lvl,
-                                max_seconds=8.0,
-                                silence_seconds=0.9,
-                                no_speech_timeout=6.0,
-                                speech_threshold=0.022,
-                                require_speech=True,
-                            )
-                            if pcm and len(pcm) >= 3200:
-                                heard = await stt.transcribe(pcm)
-                                if heard:
-                                    await emit("bubble.transcript", {"text": heard, "final": True})
-                                    await loop.handle_utterance(heard)
-                        except Exception:
-                            pass
-                        finally:
-                            await emit("voice.listening", {"active": False, "status": ""})
+                                pcm = await approval_mic.record(
+                                    on_level=_on_lvl,
+                                    max_seconds=8.0,
+                                    silence_seconds=0.9,
+                                    no_speech_timeout=6.0,
+                                    speech_threshold=0.022,
+                                    require_speech=True,
+                                )
+                                if pcm and len(pcm) >= 3200:
+                                    heard = await stt.transcribe(pcm)
+                                    if heard:
+                                        await emit("bubble.transcript", {"text": heard, "final": True})
+                                        await loop.handle_utterance(heard)
+                            except Exception:
+                                pass
+                            finally:
+                                await emit("voice.listening", {"active": False, "status": ""})
 
-                    approval_mic_task = asyncio.create_task(_run_approval_mic())
+                        approval_mic_task = asyncio.create_task(_run_approval_mic())
                 elif mic_task and not mic_task.done():
                     voice_session_active = False
                     mic.request_stop()
@@ -292,9 +306,76 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                         turn = 0
                         try:
                             while voice_session_active:
+                                active_task = loop.active_task
+                                if active_task is not None and not active_task.done():
+                                    # CONCURRENT STEERING MODE: stay listening while Skyfall works!
+                                    await loop.tts.wait_until_done()
+                                    if not voice_session_active:
+                                        break
+                                    if active_task.done():
+                                        continue
+                                    await emit(
+                                        "voice.listening",
+                                        {"active": True, "status": "Listening to steer…", "steering": True},
+                                    )
+
+                                    def _wake_on_task_done(_t: asyncio.Task[None]) -> None:
+                                        mic.request_stop()
+
+                                    active_task.add_done_callback(_wake_on_task_done)
+                                    try:
+                                        async def _on_lvl_steer(lvl: float) -> None:
+                                            await emit("voice.level", {"level": round(lvl, 3)})
+
+                                        pcm = await mic.record(
+                                            on_level=_on_lvl_steer,
+                                            max_seconds=45.0,
+                                            silence_seconds=1.0,
+                                            no_speech_timeout=0.0,
+                                            speech_threshold=0.025,
+                                            require_speech=True,
+                                        )
+                                    except Exception:
+                                        pcm = b""
+                                    finally:
+                                        active_task.remove_done_callback(_wake_on_task_done)
+
+                                    if not voice_session_active:
+                                        break
+                                    if pcm and len(pcm) >= 3200:
+                                        await emit(
+                                            "voice.listening",
+                                            {"active": False, "status": "Transcribing steer…", "steering": True},
+                                        )
+                                        try:
+                                            heard = await stt.transcribe(pcm)
+                                        except Exception:
+                                            heard = ""
+                                        if voice_session_active and heard:
+                                            await emit("bubble.transcript", {"text": heard, "final": True})
+                                            if loop.is_busy or loop.has_pending_prompt:
+                                                await loop.handle_utterance(heard)
+                                            else:
+                                                loop.start_utterance_background(heard)
+                                                await asyncio.sleep(0.08)
+                                                turn += 1
+                                                continue
+                                    if active_task.done():
+                                        # Task finished -> wait for TTS, then open 3s follow-up listening!
+                                        await loop.tts.wait_until_done()
+                                        if not voice_session_active:
+                                            break
+                                        await asyncio.sleep(0.2)
+                                        turn += 1
+                                    continue
+
+                                # IDLE / FOLLOW-UP MODE (8s initial wait, 3.0s follow-up silence timeout)
                                 is_followup = turn > 0
                                 status_label = "Listening for follow-up…" if is_followup else "Listening…"
-                                await emit("voice.listening", {"active": True, "status": status_label, "followup": is_followup})
+                                await emit(
+                                    "voice.listening",
+                                    {"active": True, "status": status_label, "followup": is_followup},
+                                )
                                 await emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
                                 try:
                                     async def _on_lvl(lvl: float) -> None:
@@ -313,7 +394,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                                     break
 
                                 if not voice_session_active or not pcm or len(pcm) < 3200:
-                                    # Went silent > 3s on follow-up or user cancelled — stop listening cleanly
+                                    # Silent > 3s on follow-up or user cancelled — stop listening cleanly
                                     break
 
                                 await emit("voice.listening", {"active": False, "status": "Transcribing…"})
@@ -336,19 +417,15 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
 
                                 await emit("voice.listening", {"active": False, "status": ""})
                                 await emit("bubble.transcript", {"text": heard, "final": True})
-                                await loop.handle_utterance(heard)
-                                if not voice_session_active:
-                                    break
-                                # Wait for spoken TTS reply before re-opening mic for follow-ups
-                                await loop.tts.wait_until_done()
-                                if not voice_session_active:
-                                    break
-                                await asyncio.sleep(0.2)
+                                # Start utterance non-blocking so we immediately listen for live mid-task steers!
+                                loop.start_utterance_background(heard)
+                                await asyncio.sleep(0.08)
                                 turn += 1
                         finally:
                             voice_session_active = False
                             await emit("voice.listening", {"active": False, "status": ""})
-                            await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
+                            if not loop.is_busy:
+                                await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
 
                     mic_task = asyncio.create_task(_run_native_mic())
             elif mtype == "input.voice.stop":

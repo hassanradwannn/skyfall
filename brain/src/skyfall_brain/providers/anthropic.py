@@ -66,7 +66,7 @@ class AnthropicProvider:
         }
         url = f"{self._base_url}/messages"
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(180.0, connect=15.0)) as client:
             async with client.stream("POST", url, headers=headers, json=payload) as resp:
                 self.timing.mark_headers()
                 if resp.status_code >= 400:
