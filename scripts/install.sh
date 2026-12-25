@@ -68,12 +68,12 @@ fi
 echo "==> Installing offline STT & TTS voice models..."
 .venv/bin/python -m skyfall_brain download-models || echo "--> Warning: voice model download failed (can retry from Settings -> Voice)"
 
-# 2. Check cua-driver
+# 2. Ensure cua-driver is installed (reuse if already present)
 if command -v cua-driver >/dev/null 2>&1; then
   echo "--> Found cua-driver: $(cua-driver --version)"
 else
-  echo "--> Note: cua-driver not found on PATH. Install for native background control:"
-  echo '    /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"'
+  echo "==> Installing native cua-driver for background & foreground desktop control..."
+  curl -fsSL https://cua.ai/driver/install.sh | bash || echo "--> Warning: cua-driver install failed; retry later from Settings"
 fi
 
 # 3. Desktop Frontend

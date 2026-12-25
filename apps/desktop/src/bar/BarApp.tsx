@@ -180,7 +180,11 @@ export const BarApp: React.FC = () => {
         const active = Boolean(d.active);
         setListening(active);
         setVoiceStatus(String(d.status || ""));
-        if (!active) setMicLevel(0);
+        if (active) {
+          setHeardText("");
+        } else {
+          setMicLevel(0);
+        }
       } else if (msg.type === "voice.level") {
         setMicLevel(Math.max(0, Math.min(1, Number(d.level || 0))));
       } else if (msg.type === "bubble.transcript") {
@@ -549,7 +553,7 @@ export const BarApp: React.FC = () => {
       ) : listening ? (
         <span className="sf-bar-pill sf-bar-pill-listening" data-tauri-drag-region>
           <span className="sf-pulse-dot" />
-          <span>Listening</span>
+          <span>{voiceStatus.toLowerCase().includes("follow") ? "Follow-up" : "Listening"}</span>
         </span>
       ) : updater?.state === "available" || updater?.state === "ready_to_restart" || updater?.state === "ready_to_install" ? (
         <button

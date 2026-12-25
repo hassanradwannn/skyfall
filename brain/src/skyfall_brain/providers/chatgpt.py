@@ -157,6 +157,7 @@ class ChatGPTCodexProvider:
                 (Path(directory) / filename).write_bytes(frame.jpeg)
                 image_files.append(filename)
             argv = self._build_argv(resolved_exe, image_files)
+            extra_kw: dict[str, Any] = {"creationflags": 0x08000000} if os.name == "nt" else {}
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 "--",
@@ -167,6 +168,7 @@ class ChatGPTCodexProvider:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=2 * 1024 * 1024,
+                **extra_kw,
             )
             self.timing.mark_headers()
             assert proc.stdin and proc.stdout and proc.stderr

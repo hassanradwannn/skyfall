@@ -6,6 +6,8 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -292,6 +294,25 @@ fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Shor
     }
 }
 
+fn focus_main_window(app: &AppHandle, focus: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_always_on_top(true);
+        if focus {
+            let _ = win.set_focus();
+        }
+    }
+}
+
+fn emit_to_main(app: &AppHandle, event: &str) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.emit(event, ());
+    } else {
+        let _ = app.emit(event, ());
+    }
+}
+
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "show", "Open Skyfall Bar", true, None::<&str>)?;
     let listen_item =
@@ -362,11 +383,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             } = event
             {
                 let h = tray.app_handle();
-                if let Some(win) = h.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                    let _ = h.emit("skyfall://focus-bar", ());
-                }
+                focus_main_window(h, true);
+                emit_to_main(h, "skyfall://focus-bar");
             }
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -374,47 +392,33 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 if let Some(ov) = app.get_webview_window("overlay") {
                     overlay_platform::configure_overlay_window(&ov);
                 }
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                    let _ = app.emit("skyfall://focus-bar", ());
-                }
+                focus_main_window(app, true);
+                emit_to_main(app, "skyfall://focus-bar");
             }
             "listen" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                }
-                let _ = app.emit("skyfall://toggle-listen", ());
+                focus_main_window(app, false);
+                emit_to_main(app, "skyfall://toggle-listen");
             }
             "settings" => {
                 if let Some(ov) = app.get_webview_window("overlay") {
                     let _ = ov.hide();
                 }
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-                let _ = app.emit("skyfall://open-settings", ());
+                focus_main_window(app, true);
+                emit_to_main(app, "skyfall://open-settings");
             }
             "onboarding" => {
                 if let Some(ov) = app.get_webview_window("overlay") {
                     let _ = ov.hide();
                 }
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-                let _ = app.emit("skyfall://open-onboarding", ());
+                focus_main_window(app, true);
+                emit_to_main(app, "skyfall://open-onboarding");
             }
             "updates" => {
                 if let Some(ov) = app.get_webview_window("overlay") {
                     let _ = ov.hide();
                 }
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-                let _ = app.emit("skyfall://check-updates", ());
+                focus_main_window(app, true);
+                emit_to_main(app, "skyfall://check-updates");
             }
             "mode_bg" => {
                 let _ = dispatch_brain_json(app, "mode.set", json!({ "mode": "background" }));
@@ -429,6 +433,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 let _ = dispatch_brain_json(app, "input.cancel", json!({ "reason": "tray_stop" }));
             }
             "quit" => {
+                if let Ok(mut sidecar) = app.state::<BrainState>()._sidecar.lock() {
+                    sidecar.take();
+                }
                 app.exit(0);
             }
             _ => {}
@@ -522,12 +529,42 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
     });
 }
 
+fn spawn_single_instance_listener(app: AppHandle, listener: TcpListener) {
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if let Ok(mut conn) = stream {
+                let mut buf = [0u8; 32];
+                let _ = conn.read(&mut buf);
+                focus_main_window(&app, true);
+                emit_to_main(&app, "skyfall://focus-bar");
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let port: u16 = std::env::var("SKYFALL_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8765);
+
+    // Single-instance guard: if Skyfall is already running, focus the existing bar and exit cleanly.
+    let instance_port = port.saturating_add(1);
+    let instance_listener = match TcpListener::bind(("127.0.0.1", instance_port)) {
+        Ok(l) => Some(l),
+        Err(_) => {
+            if let Ok(mut stream) = TcpStream::connect_timeout(
+                &format!("127.0.0.1:{}", instance_port).parse().unwrap(),
+                Duration::from_millis(400),
+            ) {
+                let _ = stream.write_all(b"SHOW\n");
+                return;
+            }
+            None
+        }
+    };
+    let listener_slot = Mutex::new(instance_listener);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -537,6 +574,12 @@ pub fn run() {
             current_mode: Mutex::new("drive".into()),
         })
         .setup(move |app| {
+            if let Ok(mut guard) = listener_slot.lock() {
+                if let Some(listener) = guard.take() {
+                    spawn_single_instance_listener(app.handle().clone(), listener);
+                }
+            }
+
             if let Some(overlay) = app.get_webview_window("overlay") {
                 #[cfg(target_os = "linux")]
                 overlay_platform::prepare_overlay_window(&overlay);

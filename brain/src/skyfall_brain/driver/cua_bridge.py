@@ -42,29 +42,31 @@ _SHELL_APP_NAMES = {
 }
 
 
+def _cua_version_tuple(exe: str) -> tuple[int, ...]:
+    try:
+        kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 3.0, "check": False}
+        if os.name == "nt":
+            kwargs["creationflags"] = 0x08000000
+        out = subprocess.run([exe, "--version"], **kwargs).stdout or ""
+        parts = [int(p) for p in out.strip().split()[-1].lstrip("v").split(".")[:3]]
+        return tuple(parts)
+    except Exception:
+        return (0, 0, 0)
+
+
 def find_cua_driver(explicit: str = "") -> str | None:
+    """Locate `cua-driver`, preferring the newest installed/updated binary over an older bundled one."""
     if explicit:
         p = Path(os.path.expanduser(explicit))
         if p.is_file():
             return str(p)
         return None
 
-    if env_bin := os.environ.get("SKYFALL_CUA_DRIVER_BIN", "").strip():
-        p = Path(os.path.expanduser(env_bin))
-        if p.is_file():
-            return str(p)
-
     home = Path.home()
     candidates: list[Path] = []
     bin_name = "cua-driver.exe" if os.name == "nt" else "cua-driver"
-    # Bundled installer layout (`<resources>/brain/skyfall-brain` -> `<resources>/bin/cua-driver`)
-    if getattr(sys, "frozen", False):
-        exe_parent = Path(sys.executable).resolve().parent
-        candidates.extend([
-            exe_parent.parent / "bin" / bin_name,
-            exe_parent / bin_name,
-        ])
 
+    # System/canonical cua-driver locations (auto-updated by `cua-driver update --apply`)
     if os.name == "nt":
         local_app = Path(os.environ.get("LOCALAPPDATA", home / "AppData" / "Local"))
         candidates.extend([
@@ -81,11 +83,32 @@ def find_cua_driver(explicit: str = "") -> str | None:
             Path("/usr/local/bin/cua-driver"),
         ])
 
+    # Bundled installer binary (`<resources>/bin/cua-driver(.exe)` or SKYFALL_BUNDLED_CUA_DRIVER_BIN)
+    for env_name in ("SKYFALL_CUA_DRIVER_BIN", "SKYFALL_BUNDLED_CUA_DRIVER_BIN"):
+        if env_bin := os.environ.get(env_name, "").strip():
+            candidates.append(Path(os.path.expanduser(env_bin)))
+    if getattr(sys, "frozen", False):
+        exe_parent = Path(sys.executable).resolve().parent
+        candidates.extend([exe_parent.parent / "bin" / bin_name, exe_parent / bin_name])
+    if which := shutil.which("cua-driver"):
+        candidates.append(Path(which))
+
+    existing: list[str] = []
+    seen: set[str] = set()
     for c in candidates:
         if c.is_file():
-            return str(c)
+            resolved = str(c.resolve())
+            key = resolved.lower() if os.name == "nt" else resolved
+            if key not in seen:
+                seen.add(key)
+                existing.append(resolved)
 
-    return shutil.which("cua-driver")
+    if not existing:
+        return None
+    if len(existing) == 1:
+        return existing[0]
+    # Pick the newest version so `cua-driver update --apply` immediately supersedes an older bundled copy
+    return max(existing, key=_cua_version_tuple)
 
 
 class CuaDriverBridge:
@@ -130,6 +153,7 @@ class CuaDriverBridge:
         if self.socket_path:
             env["CUA_DRIVER_EMBEDDED"] = "1"
         try:
+            extra_kw: dict[str, Any] = {"creationflags": 0x08000000} if os.name == "nt" else {}
             self._proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE,
@@ -137,6 +161,7 @@ class CuaDriverBridge:
                 stderr=asyncio.subprocess.DEVNULL,
                 env=env,
                 limit=32 * 1024 * 1024,
+                **extra_kw,
             )
         except OSError:
             return False
@@ -420,8 +445,10 @@ class CuaDriverBridge:
         *,
         delivery_mode: str = "background",
     ) -> ActionResult:
-        """Execute one parsed Skyfall Command through cua-driver."""
+        """Execute one parsed Skyfall Command through cua-driver (with Win32 fallback if disconnected)."""
         if not self.connected:
+            if sys.platform == "win32" and not self.dry_fallback and delivery_mode != "background":
+                return await asyncio.to_thread(_win32_fallback_execute, cmd)
             # Offline/simulated execution when cua-driver isn't running
             return ActionResult(
                 ok=True,
@@ -495,17 +522,26 @@ class CuaDriverBridge:
                     "x": sx,
                     "y": sy,
                     "target": {"kind": "desktop", "display_id": "primary"},
-                    "delivery_mode": delivery_mode,
+                    "delivery_mode": "foreground",
                 })
         elif cmd.op == "scroll":
             tool_name = "scroll"
             sx = max(0, int(cmd.args["x"]))
             sy = max(0, int(cmd.args["y"]))
+            dx = int(cmd.args.get("dx") or 0)
+            dy = int(cmd.args.get("dy") or 0)
+            if abs(dy) >= abs(dx):
+                direction = "down" if dy <= 0 else "up"
+                mag = abs(dy)
+            else:
+                direction = "left" if dx >= 0 else "right"
+                mag = abs(dx)
+            amount = max(1, min(50, int(round(mag / 120.0)) if mag >= 60 else (mag or 3)))
             hit_win = self._window_at(sx, sy) if delivery_mode == "background" else None
             args.update({
-                "delta_x": int(cmd.args["dx"]),
-                "delta_y": int(cmd.args["dy"]),
-                "delivery_mode": delivery_mode,
+                "direction": direction,
+                "amount": amount,
+                "by": "line",
             })
             if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
                 b = hit_win.get("bounds") or hit_win
@@ -516,21 +552,25 @@ class CuaDriverBridge:
                 }
                 args["x"] = max(0, sx - int(b.get("x") or 0))
                 args["y"] = max(0, sy - int(b.get("y") or 0))
+                args["delivery_mode"] = delivery_mode
             else:
                 args["x"] = sx
                 args["y"] = sy
                 args["target"] = {"kind": "desktop", "display_id": "primary"}
+                args["delivery_mode"] = "foreground"
         elif cmd.op == "type":
             tool_name = "type_text"
-            args.update({"text": cmd.args["text"], "delivery_mode": delivery_mode})
+            args.update({"text": cmd.args["text"]})
             if delivery_mode == "background" and self.active_pid and self.active_window_id:
                 args["target"] = {
                     "kind": "window",
                     "pid": int(self.active_pid),
                     "window_id": int(self.active_window_id),
                 }
+                args["delivery_mode"] = delivery_mode
             else:
                 args["target"] = {"kind": "desktop", "display_id": "primary"}
+                args["delivery_mode"] = "foreground"
         elif cmd.op == "press":
             keys = [k.strip() for k in str(cmd.args["keys"]).split("+") if k.strip()]
             tool_name = "hotkey" if len(keys) > 1 else "press_key"
@@ -538,15 +578,16 @@ class CuaDriverBridge:
                 args["keys"] = keys
             else:
                 args["key"] = keys[0]
-            args["delivery_mode"] = delivery_mode
             if delivery_mode == "background" and self.active_pid and self.active_window_id:
                 args["target"] = {
                     "kind": "window",
                     "pid": int(self.active_pid),
                     "window_id": int(self.active_window_id),
                 }
+                args["delivery_mode"] = delivery_mode
             else:
                 args["target"] = {"kind": "desktop", "display_id": "primary"}
+                args["delivery_mode"] = "foreground"
         elif cmd.op == "drag":
             tool_name = "drag"
             args.update({
@@ -554,7 +595,7 @@ class CuaDriverBridge:
                 "from_y": cmd.args["y1"],
                 "to_x": cmd.args["x2"],
                 "to_y": cmd.args["y2"],
-                "delivery_mode": delivery_mode,
+                "delivery_mode": "foreground",
                 "target": {"kind": "desktop", "display_id": "primary"},
             })
         else:
@@ -618,3 +659,65 @@ class CuaDriverBridge:
                     pass
         if self._reader:
             self._reader.cancel()
+
+
+def _win32_fallback_execute(cmd: Command) -> ActionResult:
+    """Zero-dependency native Win32 input fallback used only if cua-driver is unavailable."""
+    if sys.platform != "win32":
+        return ActionResult(ok=False, route="win32_fallback", effect="error", message="Not on Windows")
+    import ctypes
+    import time
+
+    user32 = ctypes.windll.user32
+    MOUSEEVENTF_LEFTDOWN = 0x0002
+    MOUSEEVENTF_LEFTUP = 0x0004
+    MOUSEEVENTF_RIGHTDOWN = 0x0008
+    MOUSEEVENTF_RIGHTUP = 0x0010
+    MOUSEEVENTF_MIDDLEDOWN = 0x0020
+    MOUSEEVENTF_MIDDLEUP = 0x0040
+    MOUSEEVENTF_WHEEL = 0x0800
+
+    try:
+        if cmd.op in ("click", "double"):
+            sx, sy = int(cmd.args["x"]), int(cmd.args["y"])
+            btn = str(cmd.args.get("button", "left")).lower()
+            count = 2 if cmd.op == "double" else int(cmd.args.get("count", 1))
+            down, up = {
+                "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            }.get(btn, (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP))
+            user32.SetCursorPos(sx, sy)
+            time.sleep(0.02)
+            for _ in range(max(1, count)):
+                user32.mouse_event(down, 0, 0, 0, 0)
+                time.sleep(0.015)
+                user32.mouse_event(up, 0, 0, 0, 0)
+                time.sleep(0.04)
+            return ActionResult(ok=True, route="win32_fallback", effect="confirmed", target_x=sx, target_y=sy)
+        if cmd.op == "scroll":
+            sx, sy = int(cmd.args["x"]), int(cmd.args["y"])
+            dy = int(cmd.args.get("dy") or 0)
+            user32.SetCursorPos(sx, sy)
+            user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, int(dy), 0)
+            return ActionResult(ok=True, route="win32_fallback", effect="confirmed", target_x=sx, target_y=sy)
+        if cmd.op == "drag":
+            x1, y1, x2, y2 = int(cmd.args["x1"]), int(cmd.args["y1"]), int(cmd.args["x2"]), int(cmd.args["y2"])
+            user32.SetCursorPos(x1, y1)
+            time.sleep(0.02)
+            user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+            steps = 12
+            for i in range(1, steps + 1):
+                nx = int(x1 + (x2 - x1) * i / steps)
+                ny = int(y1 + (y2 - y1) * i / steps)
+                user32.SetCursorPos(nx, ny)
+                time.sleep(0.015)
+            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            return ActionResult(ok=True, route="win32_fallback", effect="confirmed", target_x=x2, target_y=y2)
+        if cmd.op == "open":
+            target = str(cmd.args.get("target") or "").strip()
+            if target:
+                os.startfile(target)  # type: ignore[attr-defined]
+                return ActionResult(ok=True, route="win32_startfile", effect="confirmed")
+    except Exception as exc:
+        return ActionResult(ok=False, route="win32_fallback", effect="error", message=str(exc))
+    return ActionResult(ok=False, route="win32_fallback", effect="error", message=f"cua-driver required for {cmd.op}")

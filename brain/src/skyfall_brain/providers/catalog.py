@@ -122,7 +122,8 @@ def _run_cli(argv: list[str], timeout: float = 8.0) -> tuple[int, str]:
             for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
                 env.pop(k, None)
     try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+        extra: dict[str, Any] = {"creationflags": 0x08000000} if os.name == "nt" else {}
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env, **extra)
         return r.returncode, (r.stdout or "").strip()
     except Exception:
         return 1, ""

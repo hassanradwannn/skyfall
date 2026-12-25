@@ -140,6 +140,7 @@ class ProcessACPTransport(ACPTransport):
                 for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"):
                     env.pop(k, None)
         try:
+            extra_kw: dict[str, Any] = {"creationflags": 0x08000000} if os.name == "nt" else {}
             self.proc = await asyncio.create_subprocess_exec(
                 *self.argv,
                 cwd=self.cwd,
@@ -148,6 +149,7 @@ class ProcessACPTransport(ACPTransport):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=32 * 1024 * 1024,
+                **extra_kw,
             )
         except OSError as exc:
             raise ProviderError(f"Could not start the ACP agent: {exc}") from exc

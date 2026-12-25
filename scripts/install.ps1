@@ -48,6 +48,19 @@ Write-Host "==> Installing offline STT & TTS voice models..." -ForegroundColor C
 .\.venv\Scripts\python.exe -m skyfall_brain download-models
 Pop-Location
 
+# 1c. Ensure native cua-driver is installed (reuse if already present)
+$CuaExe = Join-Path $env:LOCALAPPDATA "Programs\Cua\cua-driver\bin\cua-driver.exe"
+if ((Get-Command cua-driver -ErrorAction SilentlyContinue) -or (Test-Path $CuaExe)) {
+    Write-Host "--> Found cua-driver (reusing existing install)" -ForegroundColor DarkGray
+} else {
+    Write-Host "==> Installing native cua-driver for desktop clicks & background control..." -ForegroundColor Cyan
+    try {
+        irm https://cua.ai/driver/install.ps1 | iex
+    } catch {
+        Write-Host "--> Warning: could not auto-install cua-driver; Skyfall will retry on update." -ForegroundColor Yellow
+    }
+}
+
 # 2. Register SKYFALL_BRAIN_DIR and install CLI wrappers on User PATH
 $BrainDir = (Resolve-Path (Join-Path $Root "brain")).Path
 [Environment]::SetEnvironmentVariable("SKYFALL_BRAIN_DIR", $BrainDir, "User")

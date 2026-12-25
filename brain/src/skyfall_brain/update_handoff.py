@@ -44,7 +44,7 @@ def write_pending(plan: PendingUpdate) -> None:
 def read_pending(executable: str) -> PendingUpdate | None:
     try:
         plan = PendingUpdate(**json.loads((update_dir() / "pending.json").read_text(encoding="utf-8")))
-        if executable and plan.executable == executable and Path(plan.payload).is_file():
+        if executable and plan.executable == executable and Path(plan.payload).exists():
             return plan
     except (OSError, ValueError, TypeError):
         pass
@@ -144,6 +144,62 @@ def _install_macos_dmg_and_relaunch(payload: Path, executable: Path, env: dict[s
         shutil.rmtree(mount_dir, ignore_errors=True)
 
 
+def _apply_macos_capsule(staged_dir: Path, executable: Path, env: dict[str, str]) -> None:
+    """Replace Skyfall.app in-place from extracted capsule while preserving models & cua-driver."""
+    src_app = staged_dir / "Skyfall.app"
+    app_bundle = next((p for p in executable.parents if p.suffix == ".app"), None)
+    if not src_app.is_dir() or app_bundle is None:
+        raise RuntimeError("Invalid macOS update capsule or target bundle.")
+    for keep in ("models", "bin"):
+        existing_sub = app_bundle / "Contents" / "Resources" / keep
+        staged_sub = src_app / "Contents" / "Resources" / keep
+        if existing_sub.is_dir() and not staged_sub.exists():
+            staged_sub.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(existing_sub, staged_sub)
+    backup_app = app_bundle.parent / f".{app_bundle.name}.bak"
+    if backup_app.exists():
+        shutil.rmtree(backup_app, ignore_errors=True)
+    os.replace(app_bundle, backup_app)
+    try:
+        shutil.move(str(src_app), str(app_bundle))
+        shutil.rmtree(backup_app, ignore_errors=True)
+    except OSError:
+        if not app_bundle.exists() and backup_app.exists():
+            os.replace(backup_app, app_bundle)
+        raise
+    shutil.rmtree(staged_dir, ignore_errors=True)
+    subprocess.Popen(["/usr/bin/open", "-a", str(app_bundle)], env=env, **_relaunch_kwargs())
+
+
+def _apply_linux_capsule(staged_dir: Path, executable: Path, env: dict[str, str]) -> None:
+    """Replace skyfall-desktop, brain/, and bin/ in-place on Linux while preserving models/."""
+    new_bin = staged_dir / executable.name
+    if not new_bin.is_file():
+        new_bin = staged_dir / "skyfall-desktop"
+    if not new_bin.is_file():
+        raise RuntimeError("Linux update capsule is missing skyfall-desktop.")
+    install_dir = executable.parent
+    replace_executable(new_bin, executable)
+    for sub in ("brain", "bin"):
+        src_sub = staged_dir / sub
+        if src_sub.is_dir():
+            dst_sub = install_dir / sub
+            bak_sub = install_dir / f".{sub}.bak"
+            if bak_sub.exists():
+                shutil.rmtree(bak_sub, ignore_errors=True)
+            if dst_sub.exists():
+                os.replace(dst_sub, bak_sub)
+            try:
+                shutil.move(str(src_sub), str(dst_sub))
+                shutil.rmtree(bak_sub, ignore_errors=True)
+            except OSError:
+                if not dst_sub.exists() and bak_sub.exists():
+                    os.replace(bak_sub, dst_sub)
+                raise
+    shutil.rmtree(staged_dir, ignore_errors=True)
+    subprocess.Popen([str(executable)], env=env, **_relaunch_kwargs())
+
+
 def activate(plan: PendingUpdate) -> None:
     payload = Path(plan.payload)
     executable = Path(plan.executable)
@@ -164,6 +220,10 @@ def activate(plan: PendingUpdate) -> None:
             except OSError:
                 os.replace(backup, executable)
                 raise
+    elif plan.kind == "capsule_macos":
+        _apply_macos_capsule(payload, executable, env)
+    elif plan.kind == "capsule_linux":
+        _apply_linux_capsule(payload, executable, env)
     elif plan.kind == "nsis":
         subprocess.Popen([str(payload), "/S"], env=env, **_relaunch_kwargs())
     elif plan.kind == "msi":

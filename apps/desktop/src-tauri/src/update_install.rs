@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{env, fs, path::{Path, PathBuf}, process::Command};
 
 #[derive(Deserialize)]
 struct PendingUpdate {
@@ -10,6 +10,95 @@ struct PendingUpdate {
     #[serde(default)]
     frozen: bool,
 }
+
+#[cfg(windows)]
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(".skyfall-write-test");
+    if fs::write(&probe, b"ok").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(windows)]
+const WIN_CAPSULE_SCRIPT: &str = r#"param(
+    [int]$ParentPid,
+    [string]$StageDir,
+    [string]$InstallDir,
+    [string]$ExePath,
+    [string]$UpdateDir
+)
+$ErrorActionPreference = "Stop"
+$LogFile = Join-Path $UpdateDir "capsule-apply.log"
+function Log($msg) { Add-Content -Path $LogFile -Value ("[" + (Get-Date -Format "HH:mm:ss") + "] " + $msg) }
+
+try {
+    Log "Applying capsule from $StageDir -> $InstallDir (waiting for PID $ParentPid)"
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {
+        $alive = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
+        if (-not $alive) { break }
+        Start-Sleep -Milliseconds 150
+    }
+    # Ensure any child skyfall-brain.exe or cua-driver.exe inside InstallDir releases file locks
+    Start-Sleep -Milliseconds 350
+    Get-Process -Name "skyfall-brain","cua-driver" -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            if ($_.Path -and $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                Log "Stopping lingering helper PID $($_.Id) ($($_.Path))"
+                Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+            }
+        } catch {}
+    }
+    Start-Sleep -Milliseconds 350
+
+    $newExe = Join-Path $StageDir "skyfall-desktop.exe"
+    if (-not (Test-Path $newExe)) { throw "Staged capsule missing skyfall-desktop.exe" }
+
+    # 1. Atomically replace skyfall-desktop.exe (preserving models/, uninstall.exe, settings)
+    $bakExe = Join-Path $InstallDir "skyfall-desktop.exe.bak"
+    if (Test-Path $bakExe) { Remove-Item -Force $bakExe -ErrorAction SilentlyContinue }
+    if (Test-Path $ExePath) { Move-Item -Force $ExePath $bakExe }
+    try {
+        Copy-Item -Force $newExe $ExePath
+    } catch {
+        if ((Test-Path $bakExe) -and -not (Test-Path $ExePath)) { Move-Item -Force $bakExe $ExePath }
+        throw
+    }
+
+    # 2. Replace brain/ and bin/ directories in-place; NEVER touch models/!
+    foreach ($sub in @("brain", "bin")) {
+        $srcSub = Join-Path $StageDir $sub
+        if (Test-Path $srcSub) {
+            $dstSub = Join-Path $InstallDir $sub
+            $bakSub = Join-Path $InstallDir (".$sub.bak")
+            if (Test-Path $bakSub) { Remove-Item -Recurse -Force $bakSub -ErrorAction SilentlyContinue }
+            if (Test-Path $dstSub) { Move-Item -Force $dstSub $bakSub }
+            try {
+                Copy-Item -Recurse -Force $srcSub $dstSub
+                if (Test-Path $bakSub) { Remove-Item -Recurse -Force $bakSub -ErrorAction SilentlyContinue }
+            } catch {
+                if ((Test-Path $bakSub) -and -not (Test-Path $dstSub)) { Move-Item -Force $bakSub $dstSub }
+                throw
+            }
+        }
+    }
+
+    if (Test-Path $bakExe) { Remove-Item -Force $bakExe -ErrorAction SilentlyContinue }
+    Remove-Item -Force (Join-Path $UpdateDir "pending.json") -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $StageDir -ErrorAction SilentlyContinue
+    Log "Capsule applied successfully! Relaunching $ExePath"
+    Start-Process -FilePath $ExePath
+} catch {
+    Log ("Capsule apply failed: " + $_.Exception.Message)
+    Set-Content -Path (Join-Path $UpdateDir "handoff-error.txt") -Value $_.Exception.Message
+    if (Test-Path $ExePath) {
+        Start-Process -FilePath $ExePath
+    }
+}
+"#;
 
 pub fn start() -> Result<bool, String> {
     let dir = if let Some(path) = env::var_os("SKYFALL_UPDATE_DIR") {
@@ -29,13 +118,79 @@ pub fn start() -> Result<bool, String> {
     if executable != pending.executable {
         return Err("This update belongs to a different installation of Skyfall.".into());
     }
-    if !pending.payload.is_file() {
-        return Err("The downloaded Skyfall installer is missing.".into());
+    if !pending.payload.exists() {
+        return Err("The downloaded Skyfall update payload is missing.".into());
     }
 
     match pending.kind.as_str() {
-        // Windows NSIS: exit Skyfall + frozen Brain, run installer silently (/S) to overwrite
-        // skyfall-desktop.exe, brain/, bin/, and models/, then automatically relaunch Skyfall.
+        // Windows in-place update capsule: replaces skyfall-desktop.exe, brain/, and bin/
+        // in-place without uninstalling, without touching models/ or settings, and relaunches!
+        "capsule_win" => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let install_dir = executable
+                    .parent()
+                    .ok_or("Could not determine Skyfall installation folder.")?;
+                let script_path = dir.join("apply-capsule.ps1");
+                fs::write(&script_path, WIN_CAPSULE_SCRIPT).map_err(|e| e.to_string())?;
+                let pid_str = std::process::id().to_string();
+
+                if dir_is_writable(install_dir) {
+                    let mut cmd = Command::new("powershell.exe");
+                    cmd.args([
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-File",
+                        &script_path.to_string_lossy(),
+                        "-ParentPid",
+                        &pid_str,
+                        "-StageDir",
+                        &pending.payload.to_string_lossy(),
+                        "-InstallDir",
+                        &install_dir.to_string_lossy(),
+                        "-ExePath",
+                        &executable.to_string_lossy(),
+                        "-UpdateDir",
+                        &dir.to_string_lossy(),
+                    ]);
+                    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                    cmd.spawn().map_err(|e| e.to_string())?;
+                } else {
+                    // Program Files install: request single UAC elevation for the in-place swap
+                    let arg_list = format!(
+                        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\" -ParentPid {} -StageDir \"{}\" -InstallDir \"{}\" -ExePath \"{}\" -UpdateDir \"{}\"",
+                        script_path.to_string_lossy(),
+                        pid_str,
+                        pending.payload.to_string_lossy(),
+                        install_dir.to_string_lossy(),
+                        executable.to_string_lossy(),
+                        dir.to_string_lossy(),
+                    );
+                    let mut cmd = Command::new("powershell.exe");
+                    cmd.args([
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        &format!(
+                            "Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList '{}'",
+                            arg_list.replace('\'', "''")
+                        ),
+                    ]);
+                    cmd.creation_flags(0x08000000);
+                    cmd.spawn().map_err(|e| e.to_string())?;
+                }
+                return Ok(true);
+            }
+            #[cfg(not(windows))]
+            return Err("Windows capsule updates are only supported on Windows.".into());
+        }
         "nsis" => {
             #[cfg(windows)]
             {
@@ -80,47 +235,7 @@ pub fn start() -> Result<bool, String> {
             #[cfg(not(windows))]
             return Err("MSI installers are only supported on Windows.".into());
         }
-        // macOS DMG: hand off to helper which mounts DMG, replaces Skyfall.app when writable,
-        // and relaunches the updated app (falling back to opening the DMG if elevation is needed).
-        "dmg" => {
-            let mut command = Command::new(&pending.python);
-            if pending.frozen {
-                command
-                    .arg("apply-update")
-                    .arg(std::process::id().to_string())
-                    .arg(&executable);
-            } else {
-                command
-                    .arg("-m")
-                    .arg("skyfall_brain.update_handoff")
-                    .arg(std::process::id().to_string())
-                    .arg(&executable);
-            }
-            command.env("SKYFALL_UPDATE_DIR", dir);
-            command.spawn().map_err(|e| e.to_string())?;
-            return Ok(true);
-        }
-        // Linux .deb: install via graphical pkexec apt-get if available and relaunch Skyfall,
-        // or open in the system software installer.
-        "deb" => {
-            let mut command = Command::new(&pending.python);
-            if pending.frozen {
-                command
-                    .arg("apply-update")
-                    .arg(std::process::id().to_string())
-                    .arg(&executable);
-            } else {
-                command
-                    .arg("-m")
-                    .arg("skyfall_brain.update_handoff")
-                    .arg(std::process::id().to_string())
-                    .arg(&executable);
-            }
-            command.env("SKYFALL_UPDATE_DIR", dir);
-            command.spawn().map_err(|e| e.to_string())?;
-            return Ok(true);
-        }
-        "source" | "appimage" => {
+        "source" | "appimage" | "capsule_macos" | "capsule_linux" | "dmg" | "deb" => {
             let mut command = Command::new(&pending.python);
             if pending.frozen {
                 command

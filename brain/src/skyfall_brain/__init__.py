@@ -1,3 +1,3 @@
 """Skyfall Brain — cross-platform Skydive-class desktop agent brain."""
 
-__version__ = "0.2.18"
+__version__ = "0.2.19"

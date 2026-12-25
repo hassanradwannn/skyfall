@@ -231,7 +231,7 @@ fn configure_cmd(cmd: &mut Command, desktop_version: &str, resource_dir: Option<
         cmd.env("SKYFALL_MODELS_DIR", models_dir);
     }
     if let Some(cua_bin) = locate_bundled_cua_driver(resource_dir) {
-        cmd.env("SKYFALL_CUA_DRIVER_BIN", cua_bin);
+        cmd.env("SKYFALL_BUNDLED_CUA_DRIVER_BIN", cua_bin);
     }
     #[cfg(target_os = "linux")]
     {

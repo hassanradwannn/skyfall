@@ -18,8 +18,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
+import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -57,12 +59,26 @@ def _parse_semver(tag: str) -> tuple[int, ...]:
     return tuple(parts) or (0, 0, 0)
 
 
-def _release_asset(assets: list[dict[str, Any]], system: str, machine: str, appimage: bool) -> tuple[str, dict[str, Any]]:
-    formats = {
-        "windows": (("nsis", ".exe"), ("msi", ".msi")),
-        "darwin": (("dmg", ".dmg"),),
-        "linux": (("appimage", ".appimage"),) if appimage else (("deb", ".deb"),),
-    }
+def _release_asset(
+    assets: list[dict[str, Any]],
+    system: str,
+    machine: str,
+    appimage: bool,
+    *,
+    prefer_capsule: bool = True,
+) -> tuple[str, dict[str, Any]]:
+    if prefer_capsule:
+        formats = {
+            "windows": (("capsule_win", "-capsule.zip"), ("nsis", ".exe"), ("msi", ".msi")),
+            "darwin": (("capsule_macos", "-capsule.tar.gz"), ("dmg", ".dmg")),
+            "linux": (("appimage", ".appimage"),) if appimage else (("capsule_linux", "-capsule.tar.gz"), ("deb", ".deb")),
+        }
+    else:
+        formats = {
+            "windows": (("nsis", ".exe"), ("msi", ".msi")),
+            "darwin": (("dmg", ".dmg"),),
+            "linux": (("appimage", ".appimage"),) if appimage else (("deb", ".deb"),),
+        }
     machine = machine.lower()
     supported = {
         "amd64": {"x64", "amd64", "x86_64"}, "x86_64": {"x64", "amd64", "x86_64"},
@@ -162,6 +178,7 @@ async def _fetch_compatible_release(client: httpx.AsyncClient) -> dict[str, Any]
 
 def _run_git(repo: Path, args: list[str], timeout: float = 15.0) -> tuple[int, str, str]:
     try:
+        extra: dict[str, Any] = {"creationflags": 0x08000000} if os.name == "nt" else {}
         r = subprocess.run(
             ["git", *args],
             cwd=str(repo),
@@ -169,6 +186,7 @@ def _run_git(repo: Path, args: list[str], timeout: float = 15.0) -> tuple[int, s
             text=True,
             timeout=timeout,
             env=_command_env(),
+            **extra,
         )
         return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
     except Exception as exc:
@@ -242,10 +260,10 @@ class SkyfallUpdater:
     def _show_pending(self, plan: PendingUpdate) -> None:
         self.status.latest_version = plan.version
         self.status.commits_behind = 0
-        if plan.kind in {"source", "appimage"}:
+        if plan.kind in {"source", "appimage", "capsule_win", "capsule_macos", "capsule_linux"}:
             self.status.state = "ready_to_restart"
             self.status.summary = "Update ready to activate."
-            self.status.progress_text = "Restart Skyfall to finish the update."
+            self.status.progress_text = "Restarting Skyfall to finish the update…"
         else:
             self.status.state = "ready_to_install"
             self.status.summary = "Installer ready."
@@ -339,6 +357,7 @@ class SkyfallUpdater:
                     plan = await self._apply_source_update(self.repo_root, step)
                 else:
                     plan = await self._apply_release_update(step)
+                await self._ensure_or_update_cua_driver(step)
                 write_pending(plan)
                 (update_dir() / "handoff-error.txt").unlink(missing_ok=True)
                 if self.repo_root:
@@ -354,13 +373,63 @@ class SkyfallUpdater:
                 await on_progress(self.status.to_dict())
             return self.status
 
+    async def _ensure_or_update_cua_driver(self, step: Callable[[str], Awaitable[None]]) -> None:
+        """Install cua-driver if missing, or update it via `cua-driver update --apply` if outdated."""
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        try:
+            from .driver.cua_bridge import find_cua_driver
+
+            exe = find_cua_driver()
+            if not exe:
+                await step("Installing native cua-driver for desktop clicks…")
+                if os.name == "nt":
+                    await self._run_step_cmd(
+                        [
+                            "powershell.exe",
+                            "-NoProfile",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                            "-Command",
+                            "irm https://cua.ai/driver/install.ps1 | iex",
+                        ],
+                        Path.home(),
+                        timeout=120.0,
+                    )
+                else:
+                    await self._run_step_cmd(
+                        ["bash", "-lc", "curl -fsSL https://cua.ai/driver/install.sh | bash"],
+                        Path.home(),
+                        timeout=120.0,
+                    )
+                return
+
+            # Check if a newer cua-driver release exists before touching it
+            kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 12.0, "check": False}
+            if os.name == "nt":
+                kwargs["creationflags"] = 0x08000000
+            res = await asyncio.to_thread(subprocess.run, [exe, "check-update", "--json"], **kwargs)
+            if res.returncode == 0 and res.stdout:
+                import json
+
+                info = json.loads(res.stdout)
+                if isinstance(info, dict) and info.get("update_available"):
+                    latest = info.get("latest_version") or "latest"
+                    await step(f"Updating cua-driver to v{latest}…")
+                    await self._run_step_cmd([exe, "update", "--apply"], Path.home(), timeout=120.0)
+        except Exception:
+            # Never fail a Skyfall app update if optional cua-driver check is offline
+            pass
+
     async def _run_step_cmd(self, argv: list[str], cwd: Path, timeout: float = 300.0) -> None:
+        extra: dict[str, Any] = {"creationflags": 0x08000000} if os.name == "nt" else {}
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
             env=_command_env(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **extra,
         )
         try:
             async with asyncio.timeout(timeout):
@@ -438,7 +507,16 @@ class SkyfallUpdater:
             version = str(rel.get("tag_name") or "").lstrip("vV")
             if _parse_semver(version) <= _parse_semver(self.status.current_version):
                 raise RuntimeError("GitHub no longer lists a newer release.")
-            kind, asset = _release_asset(assets, platform.system().lower(), platform.machine(), bool(os.environ.get("APPIMAGE")))
+            prefer_capsule = True
+            if platform.system().lower() == "linux" and not os.environ.get("APPIMAGE"):
+                prefer_capsule = os.access(Path(executable).parent, os.W_OK)
+            kind, asset = _release_asset(
+                assets,
+                platform.system().lower(),
+                platform.machine(),
+                bool(os.environ.get("APPIMAGE")),
+                prefer_capsule=prefer_capsule,
+            )
             filename = str(asset["name"])
             expected = str(asset.get("digest") or "").removeprefix("sha256:").lower()
             if not re.fullmatch(r"[0-9a-f]{64}", expected):
@@ -486,4 +564,35 @@ class SkyfallUpdater:
             finally:
                 if temp is not None:
                     temp.unlink(missing_ok=True)
+            if kind in {"capsule_win", "capsule_macos", "capsule_linux"}:
+                await step(f"Unpacking update capsule v{version} (preserving models & settings)…")
+                staged_dir = await asyncio.to_thread(_extract_capsule, dest, directory / f"staged-{version}")
+                dest.unlink(missing_ok=True)
+                return PendingUpdate(kind, str(staged_dir), executable, version)
             return PendingUpdate(kind, str(dest), executable, version)
+
+
+def _extract_capsule(archive_path: Path, staged_dir: Path) -> Path:
+    """Safely extract a verified capsule archive into `staged_dir` (blocking path traversal)."""
+    if staged_dir.exists():
+        shutil.rmtree(staged_dir)
+    staged_dir.mkdir(parents=True, exist_ok=True)
+    root_resolved = staged_dir.resolve()
+    name = archive_path.name.lower()
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for member in zf.infolist():
+                target = (staged_dir / member.filename).resolve()
+                if not target.is_relative_to(root_resolved):
+                    raise RuntimeError("Capsule archive contained an invalid path.")
+            zf.extractall(staged_dir)
+    elif name.endswith(".tar.gz") or name.endswith(".tgz"):
+        with tarfile.open(archive_path, "r:gz") as tf:
+            for member in tf.getmembers():
+                target = (staged_dir / member.name).resolve()
+                if not target.is_relative_to(root_resolved):
+                    raise RuntimeError("Capsule archive contained an invalid path.")
+            tf.extractall(staged_dir)
+    else:
+        raise RuntimeError(f"Unsupported capsule archive format: {archive_path.name}")
+    return staged_dir

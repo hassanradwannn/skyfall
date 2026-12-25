@@ -165,7 +165,10 @@ class MicRecorder:
         buf = bytearray()
         started_at = time.monotonic()
         heard_speech = False
-        speech_ms = 0
+        speech_ms = 0.0
+        elapsed_audio_ms = 0.0
+        calib_samples: list[float] = []
+        noise_floor = speech_threshold * 0.5
         last_voice_at = started_at
 
         while not self._stop_event.is_set():
@@ -181,18 +184,30 @@ class MicRecorder:
             if not chunk:
                 break
             buf.extend(chunk)
+            chunk_ms = (len(chunk) * 1000.0) / (SAMPLE_RATE * BYTES_PER_SAMPLE)
+            elapsed_audio_ms += chunk_ms
 
             rms = _pcm_rms(chunk)
             if on_level is not None:
                 await on_level(rms)
 
-            if rms >= speech_threshold:
-                speech_ms += CHUNK_MS
+            if elapsed_audio_ms <= 280.0:
+                calib_samples.append(rms)
+                ordered = sorted(calib_samples)
+                noise_floor = min(0.08, ordered[len(ordered) // 2])
+                continue
+
+            adaptive_thresh = max(speech_threshold, min(0.14, noise_floor * 2.1 + 0.012))
+            if rms >= adaptive_thresh:
+                speech_ms += chunk_ms
                 last_voice_at = now
-                if speech_ms >= 160:
+                if speech_ms >= 200.0:
                     heard_speech = True
-            elif heard_speech and (now - last_voice_at >= silence_seconds):
-                break
+            else:
+                if not heard_speech:
+                    noise_floor = min(0.08, noise_floor * 0.92 + rms * 0.08)
+                elif now - last_voice_at >= silence_seconds:
+                    break
 
         if require_speech and not heard_speech:
             return b""
@@ -219,7 +234,10 @@ class MicRecorder:
         buf = bytearray()
         started_at = time.monotonic()
         heard_speech = False
-        speech_ms = 0
+        speech_ms = 0.0
+        elapsed_audio_ms = 0.0
+        calib_samples: list[float] = []
+        noise_floor = speech_threshold * 0.5
         last_voice_at = started_at
 
         with sd.RawInputStream(
@@ -240,16 +258,27 @@ class MicRecorder:
                 except TimeoutError:
                     continue
                 buf.extend(chunk)
+                chunk_ms = (len(chunk) * 1000.0) / (SAMPLE_RATE * BYTES_PER_SAMPLE)
+                elapsed_audio_ms += chunk_ms
                 rms = _pcm_rms(chunk)
                 if on_level is not None:
                     await on_level(rms)
-                if rms >= speech_threshold:
-                    speech_ms += CHUNK_MS
+                if elapsed_audio_ms <= 280.0:
+                    calib_samples.append(rms)
+                    ordered = sorted(calib_samples)
+                    noise_floor = min(0.08, ordered[len(ordered) // 2])
+                    continue
+                adaptive_thresh = max(speech_threshold, min(0.14, noise_floor * 2.1 + 0.012))
+                if rms >= adaptive_thresh:
+                    speech_ms += chunk_ms
                     last_voice_at = now
-                    if speech_ms >= 160:
+                    if speech_ms >= 200.0:
                         heard_speech = True
-                elif heard_speech and (now - last_voice_at >= silence_seconds):
-                    break
+                else:
+                    if not heard_speech:
+                        noise_floor = min(0.08, noise_floor * 0.92 + rms * 0.08)
+                    elif now - last_voice_at >= silence_seconds:
+                        break
 
         if require_speech and not heard_speech:
             return b""
