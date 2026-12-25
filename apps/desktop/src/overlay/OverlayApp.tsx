@@ -39,7 +39,44 @@ export const OverlayApp: React.FC = () => {
 
   const posRef = useRef<Point>(pos);
   const flightRef = useRef<{ path: FlightPath; moveId: string | null } | null>(null);
+  const rafIdRef = useRef<number>(0);
+  const cursorStateRef = useRef<CursorState>(cursorState);
   const bubbleFadeTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    cursorStateRef.current = cursorState;
+  }, [cursorState]);
+
+  const stopFlightLoop = () => {
+    if (rafIdRef.current) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = 0;
+    }
+  };
+
+  const startFlightLoop = () => {
+    if (rafIdRef.current) return;
+    const tick = () => {
+      const flight = flightRef.current;
+      if (!flight) {
+        rafIdRef.current = 0;
+        return;
+      }
+      const sample = sampleFlight(flight.path, performance.now());
+      posRef.current = sample.point;
+      setPos(sample.point);
+      setAngleDeg(sample.angleDeg);
+      if (sample.done) {
+        flightRef.current = null;
+        rafIdRef.current = 0;
+        setAngleDeg(0);
+        setArrived(flight.moveId);
+        return;
+      }
+      rafIdRef.current = requestAnimationFrame(tick);
+    };
+    rafIdRef.current = requestAnimationFrame(tick);
+  };
 
   useEffect(() => {
     if (cursorState !== "done" && cursorState !== "error") return;
@@ -50,27 +87,7 @@ export const OverlayApp: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [cursorState]);
 
-  // WebKitGTK's animation-frame timestamp can use a different time origin.
-  useEffect(() => {
-    let rafId = 0;
-    const tick = () => {
-      const flight = flightRef.current;
-      if (flight) {
-        const sample = sampleFlight(flight.path, performance.now());
-        posRef.current = sample.point;
-        setPos(sample.point);
-        setAngleDeg(sample.angleDeg);
-        if (sample.done) {
-          flightRef.current = null;
-          setAngleDeg(0);
-          setArrived(flight.moveId);
-        }
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, []);
+  useEffect(() => stopFlightLoop, []);
 
   useLayoutEffect(() => {
     if (!arrived || !offset) return;
@@ -148,6 +165,7 @@ export const OverlayApp: React.FC = () => {
           const st = (d.state as CursorState) || "idle";
           if (st === "idle") {
             flightRef.current = null;
+            stopFlightLoop();
             setArrived(null);
             setAngleDeg(0);
             setParked(false);
@@ -183,12 +201,14 @@ export const OverlayApp: React.FC = () => {
               moveId,
             };
           }
+          startFlightLoop();
           break;
         }
         case "cursor.click_fx": {
           const x = Number(d.x ?? posRef.current.x);
           const y = Number(d.y ?? posRef.current.y);
           flightRef.current = null;
+          stopFlightLoop();
           posRef.current = { x, y };
           setPos(posRef.current);
           setAngleDeg(0);
@@ -278,13 +298,30 @@ export const OverlayApp: React.FC = () => {
       setMicLevel(Math.max(0, Math.min(1, ev.payload || 0)));
     });
 
+    // Instant <20ms listening cursor wake straight from the Rust global hotkey
+    const unlistenVoiceIntent = listen<boolean>("skyfall://voice-intent", (ev) => {
+      const wantListen = Boolean(ev.payload);
+      if (wantListen) {
+        if (cursorStateRef.current === "idle" || cursorStateRef.current === "done" || cursorStateRef.current === "error") {
+          setCursorState("listening");
+          setStatusLabel("Listening");
+        }
+      } else if (cursorStateRef.current === "listening") {
+        setCursorState("idle");
+        setStatusLabel("");
+        setMicLevel(0);
+      }
+    });
+
     return () => {
       disposed = true;
+      stopFlightLoop();
       unlistenBrain.then((fn) => fn());
       for (const unlisten of unlistenGeometry) {
         unlisten.then((fn) => fn());
       }
       unlistenMicPromise.then((fn) => fn());
+      unlistenVoiceIntent.then((fn) => fn());
     };
   }, []);
 

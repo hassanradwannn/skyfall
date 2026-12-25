@@ -22,7 +22,7 @@ import websockets
 from .audio.mic import MicRecorder, detect_mic_backend, list_audio_inputs
 from .audio.models import download_all_voice_models, voice_models_status
 from .audio.stt import SpeechRecognizer
-from .capture import BackgroundCapturer, list_monitors
+from .capture import list_monitors
 from .capture_gate import FrameRingBuffer
 from .config import Config
 from .driver.cua_bridge import CuaDriverBridge, find_cua_driver
@@ -95,8 +95,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
         config.tts = ui_settings["tts"]
 
     frames = FrameRingBuffer(maxlen=6)
-    capturer = BackgroundCapturer(frames, fps=1.5)
-    capturer.start()
+    # Screen frames are captured fresh on demand per turn (`capture_frame_now`), avoiding
+    # continuous idle screen grabbing (which burned ~15-25% CPU + Windows DWM locks at 1.5 FPS).
 
     driver = CuaDriverBridge(
         binary=config.cua_driver_bin,
@@ -187,10 +187,15 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
 
     update_task = asyncio.create_task(auto_update_worker())
 
+    diag_cache: dict[str, Any] | None = None
+    diag_cache_ts: float = 0.0
+    diag_task: asyncio.Task[None] | None = None
+
     async def build_diagnostics() -> dict[str, Any]:
+        nonlocal diag_cache, diag_cache_ts
         providers_map = await discover_all_providers(config)
         monitors = await asyncio.to_thread(list_monitors)
-        return {
+        payload = {
             "platform": config.platform,
             "provider": loop.provider_spec,
             "effort": config.effort,
@@ -221,6 +226,28 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 for v in ("gemini", "openai", "anthropic", "openrouter", "deepseek", "vercel", "cartesia")
             },
         }
+        diag_cache = payload
+        diag_cache_ts = time.monotonic()
+        return payload
+
+    def schedule_diagnostics(*, force: bool = False) -> None:
+        """Emit diagnostics asynchronously so slow CLI probes (~900ms on Windows) NEVER block
+        the WebSocket message loop (delaying shortcuts/voice start or tripping keepalive pings)."""
+        nonlocal diag_task
+        now = time.monotonic()
+        if not force and diag_cache is not None and (now - diag_cache_ts) < 4.0:
+            asyncio.create_task(emit("diagnostics.state", diag_cache))
+            return
+        if diag_task is not None and not diag_task.done():
+            return
+
+        async def _run_diag() -> None:
+            try:
+                await emit("diagnostics.state", await build_diagnostics())
+            except Exception:
+                pass
+
+        diag_task = asyncio.create_task(_run_diag())
 
     await emit(
         "session.created",
@@ -234,7 +261,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
         },
     )
     await emit("settings.state", redact_settings_for_ui(ui_settings))
-    await emit("diagnostics.state", await build_diagnostics())
+    schedule_diagnostics(force=True)
     await emit("updater.state", updater.status.to_dict())
     await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
 
@@ -258,6 +285,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
         async def _run_native_mic() -> None:
             nonlocal voice_session_active
             turn = start_turn
+            empty_initial_retries = 0
             try:
                 while voice_session_active:
                     active_task = loop.active_task
@@ -365,8 +393,16 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                         await emit("bubble.transcript", {"text": f"Speech error: {exc}", "final": True})
                         break
 
-                    if not voice_session_active or not heard:
+                    if not voice_session_active:
                         break
+                    if not heard:
+                        # On the initial listen turn, don't abruptly drop the session if a brief
+                        # tap/breath produced an empty transcript — keep listening cleanly!
+                        if not is_followup and empty_initial_retries < 2:
+                            empty_initial_retries += 1
+                            continue
+                        break
+                    empty_initial_retries = 0
 
                     await emit("voice.listening", {"active": False, "status": ""})
                     await emit("bubble.transcript", {"text": heard, "final": True})
@@ -555,9 +591,9 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 mic.set_preferred_device(config.mic_device)
                 approval_mic.set_preferred_device(config.mic_device)
                 await emit("settings.state", redact_settings_for_ui(updated))
-                await emit("diagnostics.state", await build_diagnostics())
+                schedule_diagnostics(force=bool({"provider", "api_keys", "stt", "tts", "mic_device"} & data.keys()))
             elif mtype == "diagnostics.get":
-                await emit("diagnostics.state", await build_diagnostics())
+                schedule_diagnostics(force=True)
             elif mtype == "session.sync":
                 cur_ui = load_ui_settings(config)
                 await emit(
@@ -572,7 +608,7 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                     },
                 )
                 await emit("settings.state", redact_settings_for_ui(cur_ui))
-                await emit("diagnostics.state", await build_diagnostics())
+                schedule_diagnostics(force=False)
                 await emit("updater.state", updater.status.to_dict())
             elif mtype == "models.list":
                 vendor = str(data.get("vendor") or "").strip().lower()
@@ -630,8 +666,9 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
             mic_task.cancel()
         if approval_mic_task and not approval_mic_task.done():
             approval_mic_task.cancel()
+        if diag_task and not diag_task.done():
+            diag_task.cancel()
         update_task.cancel()
-        await capturer.stop()
         await loop.cancel("disconnect")
         await driver.close()
 

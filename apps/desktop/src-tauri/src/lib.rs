@@ -1,3 +1,4 @@
+mod autostart;
 mod brain_sidecar;
 mod update_install;
 mod overlay_platform;
@@ -24,6 +25,7 @@ struct BrainState {
     _sidecar: Mutex<Option<brain_sidecar::BrainSidecar>>,
     current_mode: Mutex<String>,
     last_listen_toggle: Mutex<Option<std::time::Instant>>,
+    voice_listening: Mutex<bool>,
 }
 
 fn default_toggle_listen() -> String {
@@ -69,6 +71,15 @@ fn send_brain_event(app: AppHandle, event_type: String, data: Value) -> Result<(
             if let Ok(mut guard) = app.state::<BrainState>().current_mode.lock() {
                 *guard = m.to_string();
             }
+        }
+    } else if event_type == "input.voice.start" {
+        if let Ok(mut guard) = app.state::<BrainState>().voice_listening.lock() {
+            *guard = true;
+        }
+        ensure_overlay_visible_sized(&app, None);
+    } else if event_type == "input.voice.stop" || event_type == "input.cancel" {
+        if let Ok(mut guard) = app.state::<BrainState>().voice_listening.lock() {
+            *guard = false;
         }
     }
     dispatch_brain_json(&app, &event_type, data)
@@ -158,11 +169,27 @@ fn ensure_overlay_visible_sized(app: &AppHandle, target_pt: Option<(i32, i32)>) 
 fn set_overlay_visible(app: AppHandle, visible: bool) {
     if visible {
         ensure_overlay_visible_sized(&app, None);
-    } else if let Some(win) = app.get_webview_window("overlay") {
-        if win.is_visible().unwrap_or(false) {
-            let _ = win.hide();
+    } else {
+        // On Windows, hiding a fullscreen transparent WebView2 triggers Chromium window
+        // occlusion + DX11 swapchain teardown (adding 300-700ms lag on every shortcut press).
+        // Keep the 100% click-through, capture-excluded overlay warm & empty on Windows!
+        #[cfg(not(target_os = "windows"))]
+        if let Some(win) = app.get_webview_window("overlay") {
+            if win.is_visible().unwrap_or(false) {
+                let _ = win.hide();
+            }
         }
     }
+}
+
+#[tauri::command]
+fn get_autostart() -> bool {
+    autostart::is_enabled()
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<bool, String> {
+    autostart::set_enabled(enabled)
 }
 
 #[tauri::command]
@@ -300,10 +327,34 @@ fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Shor
         if !should_fire {
             return;
         }
-        if let Some(win) = h.get_webview_window("main") {
-            let _ = win.show();
+        let start_listening = {
+            let state = h.state::<BrainState>();
+            let next = if let Ok(mut guard) = state.voice_listening.lock() {
+                let val = !*guard;
+                *guard = val;
+                val
+            } else {
+                true
+            };
+            next
+        };
+        if start_listening {
+            ensure_overlay_visible_sized(h, None);
+            if let Some(win) = h.get_webview_window("main") {
+                let _ = win.show();
+            }
+            if dispatch_brain_json(h, "input.voice.start", json!({})).is_ok() {
+                let _ = h.emit("skyfall://voice-intent", true);
+            } else {
+                if let Ok(mut guard) = h.state::<BrainState>().voice_listening.lock() {
+                    *guard = false;
+                }
+                emit_to_main(h, "skyfall://toggle-listen");
+            }
+        } else {
+            let _ = dispatch_brain_json(h, "input.voice.stop", json!({}));
+            let _ = h.emit("skyfall://voice-intent", false);
         }
-        emit_to_main(h, "skyfall://toggle-listen");
     }) {
         errors.insert("toggle_listen".into(), e);
     }
@@ -575,6 +626,18 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                                                 ensure_overlay_visible_sized(&app, None);
                                             }
                                         }
+                                        "voice.listening" => {
+                                            let active = data
+                                                .and_then(|d| d.get("active"))
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false);
+                                            if let Ok(mut guard) = app.state::<BrainState>().voice_listening.lock() {
+                                                *guard = active;
+                                            }
+                                            if active {
+                                                ensure_overlay_visible_sized(&app, None);
+                                            }
+                                        }
                                         "voice.level" => {
                                             if let Some(lvl) = val
                                                 .get("data")
@@ -585,6 +648,9 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                                             }
                                         }
                                         "ui.hide_bar" => {
+                                            if let Ok(mut guard) = app.state::<BrainState>().voice_listening.lock() {
+                                                *guard = false;
+                                            }
                                             if let Some(win) = app.get_webview_window("main") {
                                                 let _ = win.hide();
                                             }
@@ -600,6 +666,9 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                     writer.abort();
                     if let Ok(mut guard) = app.state::<BrainState>().tx.lock() {
                         *guard = None;
+                    }
+                    if let Ok(mut guard) = app.state::<BrainState>().voice_listening.lock() {
+                        *guard = false;
                     }
                     let _ = app.emit("skyfall://brain-connected", false);
                 }
@@ -656,6 +725,7 @@ pub fn run() {
             _sidecar: Mutex::new(None),
             current_mode: Mutex::new("drive".into()),
             last_listen_toggle: Mutex::new(None),
+            voice_listening: Mutex::new(false),
         })
         .setup(move |app| {
             if let Ok(mut guard) = listener_slot.lock() {
@@ -673,6 +743,10 @@ pub fn run() {
                 overlay_platform::prepare_overlay_window(&overlay);
                 #[cfg(not(target_os = "linux"))]
                 overlay_platform::configure_overlay_window(&overlay);
+                // Keep the Windows transparent click-through overlay warm from startup so
+                // the very first Ctrl+Shift+L shows the listening cursor in <20ms!
+                #[cfg(target_os = "windows")]
+                ensure_overlay_visible_sized(app.handle(), None);
             }
 
             let resource_dir = app.path().resource_dir().ok();
@@ -707,6 +781,8 @@ pub fn run() {
             hide_main_window,
             pause_shortcuts,
             update_shortcuts,
+            get_autostart,
+            set_autostart,
             restart_skyfall
         ])
         .run(tauri::generate_context!())

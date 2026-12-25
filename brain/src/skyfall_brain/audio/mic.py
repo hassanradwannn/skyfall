@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import concurrent.futures
 import math
 import os
 import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import Awaitable, Callable
 
@@ -73,17 +75,142 @@ def _pcm_rms(chunk: bytes) -> float:
     count = len(chunk) // 2
     if count <= 0:
         return 0.0
-    samples = struct.unpack_from(f"<{count}h", chunk, 0)
-    sq = sum(s * s for s in samples) / count
-    return min(1.0, math.sqrt(sq) / 14000.0)
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+
+        arr = np.frombuffer(chunk[: count * 2], dtype=np.int16).astype(np.float32)
+        rms = float(np.sqrt(np.mean(arr * arr))) / 14000.0
+        return min(1.0, rms)
+    except Exception:
+        samples = struct.unpack_from(f"<{count}h", chunk, 0)
+        sq = sum(s * s for s in samples) / count
+        return min(1.0, math.sqrt(sq) / 14000.0)
 
 
 def _pcm_peak(chunk: bytes) -> int:
     count = len(chunk) // 2
     if count <= 0:
         return 0
-    samples = struct.unpack_from(f"<{count}h", chunk, 0)
-    return max((abs(s) for s in samples), default=0)
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+
+        arr = np.frombuffer(chunk[: count * 2], dtype=np.int16)
+        return int(np.max(np.abs(arr)))
+    except Exception:
+        samples = struct.unpack_from(f"<{count}h", chunk, 0)
+        return max((abs(s) for s in samples), default=0)
+
+
+_ACTIVE_SD_STREAMS = 0
+_PA_THREAD_ID: int | None = None
+_PA_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+
+
+def _pa_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """Single dedicated worker thread for ALL PortAudio / sounddevice calls.
+
+    Windows WASAPI is a COM API (`IAudioClient` / `IMMDeviceEnumerator`); running
+    `Pa_Initialize()`, `Pa_OpenStream()`, and `Pa_CloseStream()` across different
+    threadpool threads violates COM apartment affinity and causes ~500ms close
+    hangs and dropped audio callbacks! Pinning all PortAudio calls to one thread
+    keeps WASAPI open/close at ~15ms / 0ms with 100% reliable capture while never
+    blocking the asyncio event loop.
+    """
+    global _PA_EXECUTOR
+    if _PA_EXECUTOR is None:
+        _PA_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="skyfall-audio",
+        )
+    return _PA_EXECUTOR
+
+
+def _run_pa_sync(fn, *args):
+    """Run `fn(*args)` on the single dedicated PortAudio thread (safe to call from any thread)."""
+    global _PA_THREAD_ID
+    if _PA_THREAD_ID is not None and threading.get_ident() == _PA_THREAD_ID:
+        return fn(*args)
+
+    def _wrapped():
+        global _PA_THREAD_ID
+        _PA_THREAD_ID = threading.get_ident()
+        return fn(*args)
+
+    return _pa_executor().submit(_wrapped).result(timeout=6.0)
+
+
+async def _run_pa_async(fn, *args):
+    """Async helper to run `fn(*args)` on the single dedicated PortAudio thread."""
+    loop = asyncio.get_running_loop()
+
+    def _wrapped():
+        global _PA_THREAD_ID
+        _PA_THREAD_ID = threading.get_ident()
+        return fn(*args)
+
+    return await loop.run_in_executor(_pa_executor(), _wrapped)
+
+
+def _refresh_portaudio_sync(sd: object) -> None:
+    """Re-initialize PortAudio when idle so newly plugged headsets or changed OS default
+    microphones are visible immediately without restarting Skyfall."""
+    if _ACTIVE_SD_STREAMS > 0:
+        return
+    try:
+        term = getattr(sd, "_terminate", None)
+        init = getattr(sd, "_initialize", None)
+        if callable(term) and callable(init):
+            term()
+            init()
+    except Exception:
+        pass
+
+
+def _os_default_sd_input_sync(sd: object) -> tuple[int, int] | None:
+    """Return `(device_idx, native_rate)` for the OS default input device, preferring
+    WASAPI (Windows) or Core Audio (macOS) over MME/DirectSound wrappers."""
+    try:
+        devices = sd.query_devices()  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    try:
+        hostapis = sd.query_hostapis()  # type: ignore[attr-defined]
+    except Exception:
+        hostapis = []
+
+    def _entry_for(idx: int) -> tuple[int, int] | None:
+        if not isinstance(idx, int) or not (0 <= idx < len(devices)):
+            return None
+        d = devices[idx]
+        if int(d.get("max_input_channels") or 0) <= 0:
+            return None
+        sr = int(round(float(d.get("default_samplerate") or SAMPLE_RATE)))
+        return idx, (sr if sr >= 8000 else SAMPLE_RATE)
+
+    # Prefer WASAPI / Core Audio host API default input directly so Windows/macOS OS default
+    # microphone (e.g. user's headset) is ALWAYS chosen over secondary monitor/webcam mics!
+    preferred_hosts = ("wasapi", "core audio", "pulse", "pipewire", "mme", "directsound")
+    for want in preferred_hosts:
+        for h in hostapis:
+            hname = str(h.get("name") or "").lower()
+            if want in hname:
+                di = h.get("default_input_device")
+                if isinstance(di, int) and di >= 0:
+                    d = devices[di] if di < len(devices) else {}
+                    low = str(d.get("name") or "").lower()
+                    if "sound mapper" not in low and "primary sound capture" not in low:
+                        res = _entry_for(di)
+                        if res is not None:
+                            return res
+
+    try:
+        default_in = sd.default.device[0] if isinstance(sd.default.device, (list, tuple)) else sd.default.device  # type: ignore[attr-defined]
+        res = _entry_for(int(default_in)) if isinstance(default_in, int) else None
+        if res is not None:
+            return res
+    except Exception:
+        pass
+    return None
 
 
 def _resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int = SAMPLE_RATE) -> bytes:
@@ -271,7 +398,10 @@ def _list_sounddevice_inputs_sync(sd: object, max_devices: int = 3) -> list[tupl
         return cleaned[:24]
 
     default_key = ""
-    if isinstance(default_in, int) and 0 <= default_in < len(devices):
+    os_def = _os_default_sd_input_sync(sd)
+    if os_def is not None and 0 <= os_def[0] < len(devices):
+        default_key = _norm_key(str(devices[os_def[0]].get("name") or ""))
+    elif isinstance(default_in, int) and 0 <= default_in < len(devices):
         default_key = _norm_key(str(devices[default_in].get("name") or ""))
 
     # Pick the highest-ranked host API entry for each unique physical input device
@@ -394,27 +524,42 @@ def list_audio_inputs() -> list[dict[str, str]]:
     try:
         import sounddevice as sd  # type: ignore[import-not-found]
 
-        devices = sd.query_devices()
-        try:
-            hostapis = sd.query_hostapis()
-        except Exception:
-            hostapis = []
-        picked = _list_sounddevice_inputs_sync(sd, max_devices=12)
-        seen_ids: set[str] = set()
-        for idx, sr in picked:
-            if not (0 <= idx < len(devices)):
-                continue
-            d = devices[idx]
-            name = str(d.get("name") or f"Microphone {idx}").strip()
-            dev_id = f"sd:{name}"
-            if dev_id in seen_ids:
-                continue
-            seen_ids.add(dev_id)
-            hi = int(d.get("hostapi") or 0)
-            hname = str(hostapis[hi].get("name") or "") if 0 <= hi < len(hostapis) else ""
-            khz = f"{sr / 1000:.1f} kHz".replace(".0 kHz", " kHz")
-            detail = f"{hname} · {khz}" if hname else khz
-            out.append({"id": dev_id, "label": name, "detail": detail})
+        def _enum_sd() -> list[dict[str, str]]:
+            rows: list[dict[str, str]] = []
+            _refresh_portaudio_sync(sd)
+            devices = sd.query_devices()
+            try:
+                hostapis = sd.query_hostapis()
+            except Exception:
+                hostapis = []
+            os_def = _os_default_sd_input_sync(sd)
+            os_def_idx = os_def[0] if os_def is not None else -1
+            if 0 <= os_def_idx < len(devices):
+                def_name = str(devices[os_def_idx].get("name") or "").strip()
+                if def_name:
+                    out[0]["detail"] = f"Follows system default · {def_name}"
+            picked = _list_sounddevice_inputs_sync(sd, max_devices=12)
+            seen_ids: set[str] = set()
+            for idx, sr in picked:
+                if not (0 <= idx < len(devices)):
+                    continue
+                d = devices[idx]
+                name = str(d.get("name") or f"Microphone {idx}").strip()
+                dev_id = f"sd:{name}"
+                if dev_id in seen_ids:
+                    continue
+                seen_ids.add(dev_id)
+                hi = int(d.get("hostapi") or 0)
+                hname = str(hostapis[hi].get("name") or "") if 0 <= hi < len(hostapis) else ""
+                khz = f"{sr / 1000:.1f} kHz".replace(".0 kHz", " kHz")
+                parts = [p for p in (hname, khz) if p]
+                if idx == os_def_idx:
+                    parts.append("System default")
+                detail = " · ".join(parts)
+                rows.append({"id": dev_id, "label": name, "detail": detail})
+            return rows
+
+        out.extend(_run_pa_sync(_enum_sd))
     except Exception:
         pass
 
@@ -650,44 +795,45 @@ class MicRecorder:
         min_speech_ms: float,
         require_speech: bool,
     ) -> bytes:
-        import contextlib
+        global _ACTIVE_SD_STREAMS
         import sounddevice as sd  # type: ignore[import-not-found]
 
+        # Build prioritized single-device candidate list (never race noisy secondary monitor/webcam
+        # mics simultaneously against a clean OS default headset mic!):
         # 1. Explicit user-selected microphone (`sd:<name>`) takes absolute priority.
-        # 2. Otherwise, if we already locked onto a proven live mic on an earlier turn, open only that;
-        # 3. Otherwise listen across up to 3 distinct physical input mics simultaneously so an unplugged
-        #    OS default jack never silences a live USB/monitor/headset mic (even noise-gated ones!).
-        explicit_pref = self.preferred_device if self.preferred_device not in ("", "auto") else ""
-        explicit_resolved: tuple[int, int] | None = None
-        if explicit_pref:
-            explicit_resolved = await asyncio.to_thread(_resolve_preferred_sd_device_sync, sd, explicit_pref)
+        # 2. Otherwise OS default input (WASAPI on Windows / Core Audio on macOS) — matches
+        #    Ubuntu's `parecord @DEFAULT_SOURCE@` behavior and opens 1 stream in ~15ms!
+        # 3. Secondary devices are ONLY tried if the primary device fails to open or delivers 0 bytes.
+        def _resolve_candidates_sync(refresh: bool = False) -> tuple[list[tuple[int | None, int]], list[dict]]:
+            if refresh:
+                _refresh_portaudio_sync(sd)
+            try:
+                all_devs = list(sd.query_devices())
+            except Exception:
+                all_devs = []
+            cands: list[tuple[int | None, int]] = []
+            seen_idx: set[int | None] = set()
 
-        if explicit_resolved is not None:
-            targets: list[tuple[int | None, int]] = [explicit_resolved]
-        elif self._sd_device is not None and self._sd_device_proven:
-            targets = [self._sd_device]
-        else:
-            found = await asyncio.to_thread(_list_sounddevice_inputs_sync, sd, 3)
-            if found:
-                targets = [(idx, sr) for idx, sr in found]
+            def _add(item: tuple[int | None, int] | None) -> None:
+                if item is not None and item[0] not in seen_idx:
+                    seen_idx.add(item[0])
+                    cands.append(item)
+
+            explicit_pref = self.preferred_device if self.preferred_device not in ("", "auto") else ""
+            if explicit_pref:
+                _add(_resolve_preferred_sd_device_sync(sd, explicit_pref))
             else:
-                picked = await asyncio.to_thread(_pick_sounddevice_input_sync, sd)
-                targets = [picked]
+                # Always respect current OS default mic first (e.g. user's headset!)
+                _add(_os_default_sd_input_sync(sd))
+            for idx, sr in _list_sounddevice_inputs_sync(sd, 6):
+                _add((idx, sr))
+            if not cands:
+                _add((None, SAMPLE_RATE))
+            return cands, all_devs
 
-        loop = asyncio.get_running_loop()
-        q: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue()
-
-        def _make_cb(sid: int, n_ch: int):
-            def _cb(indata: bytes, _frames: int, _t: object, _status: object) -> None:
-                raw_bytes = bytes(indata)
-                mono = _downmix_to_mono_pcm16(raw_bytes, n_ch) if n_ch > 1 else raw_bytes
-                loop.call_soon_threadsafe(q.put_nowait, (sid, mono))
-            return _cb
-
-        try:
-            all_devices = sd.query_devices()
-        except Exception:
-            all_devices = []
+        # Resolve candidates on the dedicated PortAudio thread WITHOUT re-initializing PortAudio on
+        # every shortcut press (saves ~80ms per listen!); only re-initialize if opening fails!
+        candidates, all_devices = await _run_pa_async(_resolve_candidates_sync, False)
 
         def _preferred_channels(dev_idx: int | None) -> int:
             if isinstance(dev_idx, int) and 0 <= dev_idx < len(all_devices):
@@ -695,7 +841,15 @@ class MicRecorder:
                 return min(2, max(1, max_ch))
             return 1
 
-        def _open_stream(stack_obj: contextlib.ExitStack, sid: int, dev_idx: int | None, sr: int) -> bool:
+        def _open_stream_sync(
+            dev_idx: int | None,
+            sr: int,
+            raw_chunks: deque[bytes],
+        ) -> tuple[object, int] | None:
+            # Keep the PortAudio C callback 100% minimal (zero numpy/asyncio work in audio thread!)
+            def _cb(indata: bytes, _frames: int, _t: object, _status: object) -> None:
+                raw_chunks.append(bytes(indata))
+
             want_ch = _preferred_channels(dev_idx)
             for ch in ((want_ch, 1) if want_ch > 1 else (1,)):
                 try:
@@ -705,46 +859,69 @@ class MicRecorder:
                         channels=ch,
                         dtype="int16",
                         blocksize=0,
-                        callback=_make_cb(sid, ch),
+                        callback=_cb,
                     )
-                    stack_obj.enter_context(stream)
-                    return True
+                    stream.start()
+                    return stream, ch
                 except Exception:
                     continue
-            return False
+            return None
 
-        with contextlib.ExitStack() as stack:
-            opened: dict[int, tuple[int | None, int]] = {}
-            for sid, (dev_idx, sr) in enumerate(targets):
-                if _open_stream(stack, sid, dev_idx, sr):
-                    opened[sid] = (dev_idx, sr)
+        def _close_stream_sync(stream: object | None) -> None:
+            if stream is None:
+                return
+            try:
+                stream.stop()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            try:
+                stream.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
 
-            if not opened and self._sd_device_proven:
-                # Previously proven mic was unplugged; re-enumerate all mics once
-                self._sd_device = None
-                self._sd_device_proven = False
-                found = await asyncio.to_thread(_list_sounddevice_inputs_sync, sd, 3)
-                for sid, (dev_idx, sr) in enumerate(found):
-                    if _open_stream(stack, sid, dev_idx, sr):
-                        opened[sid] = (dev_idx, sr)
+        stream_obj: object | None = None
+        chosen_dev: tuple[int | None, int] | None = None
+        chosen_ch = 1
+        raw_q: deque[bytes] = deque()
 
-            if not opened:
+        _ACTIVE_SD_STREAMS += 1
+        try:
+            for dev_idx, sr in candidates:
+                raw_q.clear()
+                opened_res = await _run_pa_async(_open_stream_sync, dev_idx, sr, raw_q)
+                if opened_res is not None:
+                    stream_obj, chosen_ch = opened_res
+                    chosen_dev = (dev_idx, sr)
+                    break
+
+            if stream_obj is None and _ACTIVE_SD_STREAMS == 1:
+                # Device may have been hot-plugged/unplugged — refresh PortAudio once and retry!
+                candidates, all_devices = await _run_pa_async(_resolve_candidates_sync, True)
+                for dev_idx, sr in candidates:
+                    raw_q.clear()
+                    opened_res = await _run_pa_async(_open_stream_sync, dev_idx, sr, raw_q)
+                    if opened_res is not None:
+                        stream_obj, chosen_ch = opened_res
+                        chosen_dev = (dev_idx, sr)
+                        break
+
+            if stream_obj is None or chosen_dev is None:
                 raise RuntimeError("No working audio input device could be opened.")
 
+            capture_rate = chosen_dev[1]
             started_at = time.monotonic()
             last_level_at = 0.0
-            locked_sid: int | None = next(iter(opened)) if len(opened) == 1 else None
             heard_speech = False
+            speech_started = False
+            speech_ms = 0.0
+            noise_floor = min(0.006, speech_threshold * 0.6)
             last_voice_at = started_at
+            total_raw_bytes = 0
+            switched_fallback = False
 
-            # Per-stream 350ms pre-roll ring buffer + speech buffer & voice-safe adaptive VAD
-            speech_bufs: dict[int, bytearray] = {sid: bytearray() for sid in opened}
-            speech_started_map: dict[int, bool] = {sid: False for sid in opened}
-            pre_rolls: dict[int, deque[tuple[float, bytes]]] = {sid: deque() for sid in opened}
-            pre_roll_ms_map: dict[int, float] = {sid: 0.0 for sid in opened}
-            speech_ms_map: dict[int, float] = {sid: 0.0 for sid in opened}
-            noise_floor_map: dict[int, float] = {sid: min(0.006, speech_threshold * 0.6) for sid in opened}
-            latest_rms: dict[int, float] = {sid: 0.0 for sid in opened}
+            speech_buf = bytearray()
+            pre_roll: deque[tuple[float, bytes]] = deque()
+            pre_roll_ms = 0.0
 
             while not self._stop_event.is_set():
                 now = time.monotonic()
@@ -752,75 +929,95 @@ class MicRecorder:
                     break
                 if not heard_speech and no_speech_timeout > 0 and (now - started_at >= no_speech_timeout):
                     break
-                try:
-                    sid, chunk = await asyncio.wait_for(q.get(), timeout=0.25)
-                except TimeoutError:
-                    continue
-                if locked_sid is not None and sid != locked_sid:
-                    continue
-                if sid not in opened:
+
+                # Coalesce ~40ms of native PortAudio callbacks (cuts Windows WASAPI 100Hz wakeups
+                # down to ~25Hz with zero perceptible latency and zero audio-thread GIL stalls!)
+                await asyncio.sleep(0.04)
+                if not raw_q:
+                    # Only if the chosen device produced literally 0 bytes after 450ms (dead driver
+                    # / unplugged USB), fail over cleanly to the next available input device!
+                    if (
+                        not switched_fallback
+                        and total_raw_bytes == 0
+                        and (now - started_at >= 0.45)
+                        and len(candidates) > 1
+                        and self.preferred_device in ("", "auto")
+                    ):
+                        switched_fallback = True
+                        await _run_pa_async(_close_stream_sync, stream_obj)
+                        stream_obj = None
+                        for alt_dev, alt_sr in candidates[1:]:
+                            raw_q.clear()
+                            alt_res = await _run_pa_async(_open_stream_sync, alt_dev, alt_sr, raw_q)
+                            if alt_res is not None:
+                                stream_obj, chosen_ch = alt_res
+                                chosen_dev = (alt_dev, alt_sr)
+                                capture_rate = alt_sr
+                                break
+                        if stream_obj is None:
+                            break
                     continue
 
-                _dev_idx, sr = opened[sid]
-                chunk_ms = (len(chunk) * 1000.0) / (sr * BYTES_PER_SAMPLE)
+                parts: list[bytes] = []
+                while raw_q:
+                    parts.append(raw_q.popleft())
+                raw_batch = b"".join(parts)
+                if not raw_batch:
+                    continue
+                total_raw_bytes += len(raw_batch)
+                chunk = _downmix_to_mono_pcm16(raw_batch, chosen_ch) if chosen_ch > 1 else raw_batch
+                if not chunk:
+                    continue
+
+                chunk_ms = (len(chunk) * 1000.0) / (capture_rate * BYTES_PER_SAMPLE)
                 rms = _pcm_rms(chunk)
-                latest_rms[sid] = rms
+                now = time.monotonic()
 
-                if on_level is not None and (now - last_level_at >= 0.06):
+                if on_level is not None and (now - last_level_at >= 0.055):
                     last_level_at = now
-                    shown_rms = rms if locked_sid is not None else max(latest_rms.values(), default=rms)
-                    await on_level(shown_rms)
+                    await on_level(rms)
 
                 # Never absorb speech-level frames (>= 0.010) into noise_floor; cap noise_floor <= 0.015.
-                adaptive_thresh = max(speech_threshold, min(0.06, noise_floor_map[sid] * 2.0 + 0.004))
+                adaptive_thresh = max(speech_threshold, min(0.06, noise_floor * 2.0 + 0.004))
                 if rms >= adaptive_thresh:
-                    if not speech_started_map[sid]:
-                        speech_started_map[sid] = True
-                        for _ms, prev_chunk in pre_rolls[sid]:
-                            speech_bufs[sid].extend(prev_chunk)
-                        pre_rolls[sid].clear()
-                        pre_roll_ms_map[sid] = 0.0
-                    speech_bufs[sid].extend(chunk)
-                    speech_ms_map[sid] += chunk_ms
+                    if not speech_started:
+                        speech_started = True
+                        for _ms, prev_chunk in pre_roll:
+                            speech_buf.extend(prev_chunk)
+                        pre_roll.clear()
+                        pre_roll_ms = 0.0
+                    speech_buf.extend(chunk)
+                    speech_ms += chunk_ms
                     last_voice_at = now
-                    if speech_ms_map[sid] >= min_speech_ms:
+                    if speech_ms >= min_speech_ms:
                         heard_speech = True
-                        if locked_sid is None:
-                            locked_sid = sid
-                            self._sd_device = opened[sid]
-                            self._sd_device_proven = True
                 else:
-                    if speech_started_map[sid]:
-                        speech_bufs[sid].extend(chunk)
+                    if speech_started:
+                        speech_buf.extend(chunk)
                     else:
-                        pre_rolls[sid].append((chunk_ms, chunk))
-                        pre_roll_ms_map[sid] += chunk_ms
-                        while pre_rolls[sid] and pre_roll_ms_map[sid] > PRE_ROLL_MS:
-                            old_ms, _ = pre_rolls[sid].popleft()
-                            pre_roll_ms_map[sid] -= old_ms
+                        pre_roll.append((chunk_ms, chunk))
+                        pre_roll_ms += chunk_ms
+                        while pre_roll and pre_roll_ms > PRE_ROLL_MS:
+                            old_ms, _ = pre_roll.popleft()
+                            pre_roll_ms -= old_ms
                     if not heard_speech and rms < 0.010:
-                        noise_floor_map[sid] = min(0.015, noise_floor_map[sid] * 0.90 + rms * 0.10)
-                    elif heard_speech and (locked_sid is None or sid == locked_sid) and (now - last_voice_at >= silence_seconds):
+                        noise_floor = min(0.015, noise_floor * 0.90 + rms * 0.10)
+                    elif heard_speech and (now - last_voice_at >= silence_seconds):
                         break
+        finally:
+            await _run_pa_async(_close_stream_sync, stream_obj)
+            _ACTIVE_SD_STREAMS = max(0, _ACTIVE_SD_STREAMS - 1)
 
-        if not heard_speech:
-            self._sd_device_proven = False
-            if require_speech:
-                return b""
+        if not heard_speech and require_speech:
+            return b""
 
-        def _stream_bytes(sid: int) -> bytes:
-            if speech_bufs[sid]:
-                return bytes(speech_bufs[sid])
-            return b"".join(c for _ms, c in pre_rolls[sid])
-
-        chosen_sid = locked_sid if locked_sid is not None else max(
-            opened.keys(), key=lambda s: _pcm_peak(_stream_bytes(s))
-        )
-        self._sd_device = opened[chosen_sid]
+        self._sd_device = chosen_dev
         if heard_speech:
             self._sd_device_proven = True
-        capture_rate = opened[chosen_sid][1]
-        raw_pcm = _stream_bytes(chosen_sid)
+
+        raw_pcm = bytes(speech_buf) if speech_buf else b"".join(c for _ms, c in pre_roll)
+        if not raw_pcm:
+            return b""
         if capture_rate != SAMPLE_RATE:
             return await asyncio.to_thread(_resample_pcm16, raw_pcm, capture_rate, SAMPLE_RATE)
         return raw_pcm

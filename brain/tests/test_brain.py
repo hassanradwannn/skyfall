@@ -1580,3 +1580,82 @@ def test_v0225_mic_downmix_voice_safe_vad_and_stt_normalization(monkeypatch):
         assert len(speech_chunk) * 4 <= len(pcm_b) <= len(speech_chunk) * 10
 
     asyncio.run(_run_vad())
+
+
+def test_v0226_auto_mic_uses_os_default_headset_not_noisy_secondary(monkeypatch):
+    import struct
+    import sys
+    import types
+    from skyfall_brain.audio import mic as mic_mod
+
+    opened_devices: list[tuple[int | None, int, int]] = []
+    fail_dev_ids: set[int] = set()
+
+    fake_hostapis = [
+        {"name": "MME", "default_input_device": 0},
+        {"name": "Windows WASAPI", "default_input_device": 1},
+    ]
+    fake_devices = [
+        {"name": "Microphone (High Definition Aud", "hostapi": 0, "max_input_channels": 2, "default_samplerate": 44100.0},
+        {"name": "Microphone (High Definition Audio Device)", "hostapi": 1, "max_input_channels": 2, "default_samplerate": 48000.0},
+        {"name": "Echo Cancelling Speakerphone (DELL UZ2315H)", "hostapi": 1, "max_input_channels": 2, "default_samplerate": 48000.0},
+    ]
+
+    speech_stereo = struct.pack("<3840h", *([2400, 2400] * 1920))  # 40ms @ 48kHz stereo
+
+    class _FakeRawInputStream:
+        def __init__(self, *, device=None, samplerate=48000, channels=1, dtype="int16", blocksize=0, callback=None):
+            if device in fail_dev_ids:
+                raise RuntimeError("device unavailable")
+            self.device = device
+            self.samplerate = samplerate
+            self.channels = channels
+            self.callback = callback
+            opened_devices.append((device, samplerate, channels))
+
+        def start(self) -> None:
+            if self.callback is not None:
+                # Deliver 4 speech chunks (~160ms) then stop
+                for _ in range(4):
+                    self.callback(speech_stereo if self.channels == 2 else speech_stereo[: len(speech_stereo) // 2], 1920, None, None)
+
+        def stop(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    fake_sd = types.ModuleType("sounddevice")
+    fake_sd.query_hostapis = lambda: fake_hostapis  # type: ignore[attr-defined]
+    fake_sd.query_devices = lambda: fake_devices  # type: ignore[attr-defined]
+    fake_sd.default = types.SimpleNamespace(device=(0, 0))  # type: ignore[attr-defined]
+    fake_sd.RawInputStream = _FakeRawInputStream  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+    monkeypatch.setattr(mic_mod, "detect_mic_backend", lambda: "sounddevice")
+
+    # 1. OS default input resolves directly to WASAPI headset (dev=1), NOT Dell monitor (dev=2)
+    assert mic_mod._os_default_sd_input_sync(fake_sd) == (1, 48000)
+
+    # 2. list_audio_inputs() tags the headset as System default and describes Auto accurately
+    listed = mic_mod.list_audio_inputs()
+    assert listed[0]["id"] == "auto"
+    assert "High Definition Audio Device" in listed[0]["detail"]
+    headset_row = next(r for r in listed if "High Definition Audio Device" in r["label"])
+    assert "System default" in headset_row["detail"]
+
+    # 3. Auto recording opens ONLY the single OS default headset stream (NEVER opens Dell monitor dev=2!)
+    async def _run():
+        rec = mic_mod.MicRecorder(preferred_device="auto")
+        pcm = await rec.record(max_seconds=0.30, silence_seconds=0.10, no_speech_timeout=1.0, speech_threshold=0.008, min_speech_ms=80.0, require_speech=True)
+        assert len(pcm) > 0
+        assert [d for d, _sr, _ch in opened_devices] == [1]
+
+        # 4. Only if the OS default device fails to open does it fail over to secondary dev=2
+        opened_devices.clear()
+        fail_dev_ids.add(1)
+        rec2 = mic_mod.MicRecorder(preferred_device="auto")
+        pcm2 = await rec2.record(max_seconds=0.30, silence_seconds=0.10, no_speech_timeout=1.0, speech_threshold=0.008, min_speech_ms=80.0, require_speech=True)
+        assert len(pcm2) > 0
+        assert [d for d, _sr, _ch in opened_devices] == [2]
+
+    asyncio.run(_run())

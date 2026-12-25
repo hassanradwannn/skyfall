@@ -29,6 +29,7 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
         "ask_before_foreground": False,
         "always_show_bubbles": True,
         "auto_check_updates": True,
+        "start_on_login": False,
         "shortcuts": {
             "toggle_bar": "Control+Space",
             "toggle_listen": "Control+Shift+L",

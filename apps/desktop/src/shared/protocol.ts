@@ -37,6 +37,7 @@ export interface SkyfallSettings {
   ask_before_foreground: boolean;
   always_show_bubbles: boolean;
   auto_check_updates: boolean;
+  start_on_login?: boolean;
   shortcuts: ShortcutMap;
   api_keys_set?: Record<string, boolean>;
 }

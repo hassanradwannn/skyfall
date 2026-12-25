@@ -70,6 +70,8 @@ export const BarApp: React.FC = () => {
   const connectedRef = useRef(false);
   const diagnosticsRef = useRef<DiagnosticsState | null>(null);
   const pendingPatchesRef = useRef<Record<string, unknown>[]>([]);
+  const appliedShortcutsRef = useRef<string>(JSON.stringify(DEFAULT_SHORTCUTS));
+  const settingsLoadedRef = useRef<boolean>(false);
   const prevUpdaterStateRef = useRef<string>("idle");
   const heardClearTimer = useRef<number | null>(null);
   const lastEscRef = useRef<number>(0);
@@ -121,19 +123,23 @@ export const BarApp: React.FC = () => {
       if (msg.type === "session.created") {
         setConnected(true);
       } else if (msg.type === "settings.state") {
+        settingsLoadedRef.current = true;
         const incoming = d as unknown as Partial<SkyfallSettings>;
+        const mergedShortcuts = { ...DEFAULT_SHORTCUTS, ...(incoming.shortcuts || {}) };
         setSettings((prev) => ({
           ...prev,
           ...incoming,
-          shortcuts: { ...DEFAULT_SHORTCUTS, ...(incoming.shortcuts || {}) },
+          shortcuts: mergedShortcuts,
         }));
         if (incoming.onboarded) {
           window.localStorage.setItem("skyfall_onboarded", "1");
           setView((cur) => (cur === "onboarding" ? "bar" : cur));
         }
-        if (incoming.shortcuts) {
+        const serializedSc = JSON.stringify(mergedShortcuts);
+        if (incoming.shortcuts && serializedSc !== appliedShortcutsRef.current) {
+          appliedShortcutsRef.current = serializedSc;
           invoke("update_shortcuts", {
-            shortcuts: { ...DEFAULT_SHORTCUTS, ...incoming.shortcuts },
+            shortcuts: mergedShortcuts,
           }).catch(() => {});
         }
       } else if (msg.type === "diagnostics.state") {
@@ -229,10 +235,14 @@ export const BarApp: React.FC = () => {
 
     // Pull initial settings/diagnostics/updater snapshot even if Brain connected before React mounted
     const syncTimer = window.setTimeout(() => {
-      invoke("send_brain_event", { eventType: "session.sync", data: {} }).catch(() => {});
+      if (!settingsLoadedRef.current) {
+        invoke("send_brain_event", { eventType: "session.sync", data: {} }).catch(() => {});
+      }
     }, 180);
     const syncRetry = window.setTimeout(() => {
-      invoke("send_brain_event", { eventType: "session.sync", data: {} }).catch(() => {});
+      if (!settingsLoadedRef.current) {
+        invoke("send_brain_event", { eventType: "session.sync", data: {} }).catch(() => {});
+      }
     }, 1200);
 
     const unlistenFocus = listen("skyfall://focus-bar", () => {
@@ -267,6 +277,21 @@ export const BarApp: React.FC = () => {
       }
     });
 
+    // Direct Rust hotkey already dispatched input.voice.start/stop to Brain — sync UI instantaneously!
+    const unlistenVoiceIntent = listen<boolean>("skyfall://voice-intent", (ev) => {
+      const wantListen = Boolean(ev.payload);
+      if (wantListen) {
+        setView("bar");
+        setListening(true);
+        setHeardText("");
+        setVoiceStatus("Listening…");
+      } else {
+        setListening(false);
+        setVoiceStatus("");
+        setMicLevel(0);
+      }
+    });
+
     return () => {
       window.clearTimeout(syncTimer);
       window.clearTimeout(syncRetry);
@@ -278,6 +303,7 @@ export const BarApp: React.FC = () => {
       unlistenOnboard.then((f) => f());
       unlistenUpdates.then((f) => f());
       unlistenToggleListen.then((f) => f());
+      unlistenVoiceIntent.then((f) => f());
     };
   }, []);
 

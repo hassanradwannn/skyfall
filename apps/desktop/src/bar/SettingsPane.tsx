@@ -181,6 +181,14 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   const [savedToast, setSavedToast] = useState("");
   const [recordingKey, setRecordingKey] = useState<keyof ShortcutMap | null>(null);
   const [shortcutError, setShortcutError] = useState("");
+  const [autostartEnabled, setAutostartEnabled] = useState<boolean>(Boolean(settings.start_on_login));
+  const [autostartError, setAutostartError] = useState("");
+
+  useEffect(() => {
+    invoke<boolean>("get_autostart")
+      .then((val) => setAutostartEnabled(Boolean(val)))
+      .catch(() => {});
+  }, [tab]);
 
   const flash = (msg: string) => {
     setSavedToast(msg);
@@ -706,7 +714,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                   }}
                 />
                 <div className="sf-hint">
-                  Auto listens across your active microphones and locks onto whichever one you speak into. Choose a specific device to pin it.
+                  Auto follows your OS default microphone (e.g. your headset) and only fails over if it is unavailable. Choose a specific device to pin it.
                 </div>
               </div>
 
@@ -801,6 +809,34 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
           {tab === "system" && (
             <div className="sf-pane">
               <h2>Updates & System</h2>
+
+              <label className="sf-toggle-card">
+                <div>
+                  <div className="sf-row-title">Start Skyfall on login</div>
+                  <div className="sf-row-sub">
+                    Automatically launches Skyfall in the background when you sign in (Windows, Linux, macOS).
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={autostartEnabled}
+                  onChange={async (e) => {
+                    const want = e.target.checked;
+                    setAutostartError("");
+                    setAutostartEnabled(want);
+                    try {
+                      const actual = await invoke<boolean>("set_autostart", { enabled: want });
+                      setAutostartEnabled(Boolean(actual));
+                      await onSavePatch({ start_on_login: Boolean(actual) });
+                      flash(actual ? "Starts on login" : "Login startup disabled");
+                    } catch (err) {
+                      setAutostartEnabled(!want);
+                      setAutostartError(String(err));
+                    }
+                  }}
+                />
+              </label>
+              {autostartError && <div className="sf-err">{autostartError}</div>}
 
               <label className="sf-toggle-card">
                 <div>
