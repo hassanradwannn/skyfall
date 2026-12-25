@@ -771,6 +771,11 @@ class CuaDriverBridge:
             return ActionResult(ok=True, route="open_activate", effect="confirmed")
         return None
 
+    def invalidate_elements(self) -> None:
+        """Clear cached `#N` accessibility elements after an acting step so stale tokens/coords
+        from a previous screen can never be clicked."""
+        self.elements.clear()
+
     async def refresh_elements(self, query: str | None = None) -> list[ElementInfo]:
         """Read bounded accessibility elements from the active window via cua-driver."""
         if not self.connected:

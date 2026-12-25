@@ -15,7 +15,14 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from .audio.tts import SpeechSynthesizer
-from .capture import MonitorInfo, capture_frame_now, list_monitors, monitor_for_point
+from .capture import (
+    MonitorInfo,
+    capture_frame_now,
+    grab_screen_thumb,
+    list_monitors,
+    monitor_for_point,
+    wait_for_screen_change_sync,
+)
 from .capture_gate import FrameRingBuffer
 from .clock import ActionClock
 from .commands import Command, StreamLineParser
@@ -35,8 +42,12 @@ EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
 RECENT_CONTEXT_WINDOW = 5
 MAX_SESSION_HISTORY_MESSAGES = RECENT_CONTEXT_WINDOW * 2
 MAX_CONSECUTIVE_SAME_ERROR = 5
-STEP_SETTLE_SEC = 0.45
-STEP_SETTLE_AFTER_WAIT_SEC = 0.2
+DEFAULT_CAPTURE_EDGE = 1280
+HIGH_RES_CAPTURE_EDGE = 1920
+AX_REFRESH_BUDGET_SEC = 0.20
+STEP_SETTLE_MIN_SEC = 0.08
+STEP_SETTLE_SEC = 0.30
+STEP_SETTLE_AFTER_WAIT_SEC = 0.12
 
 _ALLOW_TASK_RE = re.compile(r"\b(allow\s+for\s+task|allow\s+all|always|for\s+this\s+task)\b", re.I)
 _ALLOW_RE = re.compile(r"\b(allow|yes|yeah|yep|go\s+ahead|sure|ok|okay|do\s+it|approve|proceed|click\s+it)\b", re.I)
@@ -80,10 +91,10 @@ Emit ONE command per line using ONLY this grammar (no markdown fences or extra p
 Rules:
 - CONVERSATION & TEXT BUBBLES: Whenever the user asks a normal/conversational question (e.g. "what are you?", "summarize this", "what's on my screen?", "what move should I play?") OR whenever you need to tell the user something important (like explaining a blocker or answering a mid-task question), reply naturally and helpfully in a `say "..."` text bubble — do NOT click anything for pure questions, and end with bare `done`.
 - When the user asks for direct UI actions, emit the exact action lines directly — do NOT emit `say "..."` on every routine step unless something fails, needs explanation, or the user asked to be told.
-- UNLIMITED MULTI-STEP WORKFLOWS (CRITICAL): You operate in a continuous observe -> act -> re-observe loop across ALL apps with NO artificial step limit.
-  - For a single-step request that finishes immediately, emit the action(s) and end with bare `done`.
-  - For ANY multi-step or long-running workflow (opening menus/dialogs, creating folders/files, playing a full game, navigating pages/tabs, scrolling/zooming to find content, filling forms, waiting for an opponent or page load, etc.), emit ONLY the action(s) you can reliably perform on the CURRENT screen and OMIT `done`!
-  - Whenever you execute actions (or `wait MS` / `monitor N`) and omit `done`, Skyfall waits briefly for the UI to update, captures a fresh screenshot + updated windows/elements + action outcomes, and calls you again so you can see the new screen and continue until the ENTIRE goal is genuinely complete, then end with bare `done`.
+- UNLIMITED MULTI-STEP WORKFLOWS & ACTION BATCHING (CRITICAL): You operate in a continuous observe -> act -> re-observe loop across ALL apps with NO artificial step limit.
+  - BATCH DETERMINISTIC VISIBLE ACTIONS: Whenever 2 or more consecutive actions are ALREADY clearly visible on the CURRENT screen (e.g. clicking an input field then typing text then pressing Return, clicking a source item then clicking its visible destination, toggling multiple visible switches, or filling visible form fields), emit ALL of those consecutive lines together in ONE response instead of stopping after a single click!
+  - For a request that finishes with the actions you just emitted, end with bare `done`.
+  - Whenever further actions depend on NEW UI that is not yet visible (a menu, dialog, page load, search results, opponent reply, etc.), emit all reliable actions for the CURRENT screen and OMIT `done` — Skyfall will observe the updated screen and call you again until the entire goal is complete, then end with bare `done`.
   - NEVER blindly guess coordinates for dialogs, menus, or pages that are not yet visible.
 - LIVE MID-TASK STEERING (HIGHEST PRIORITY): The user can speak or type a `HIGHEST-PRIORITY STEER OVERRIDE` at any moment while you are working to correct an error, change strategy, or switch to a completely different task. Treat it as an immediate override — STOP the old task immediately and execute the new steering instruction right away with ZERO hesitation unless it explicitly builds on the old task!
 - MULTI-MONITOR SUPPORT: Connected displays are listed in `Connected monitors` (Monitor 1 = primary; others show `left`, `right`, `above`, `below`), and each open window notes which monitor it is on. The attached screenshot shows the `[ACTIVE]` monitor at full resolution (`0..1000` grid). If you need to see or interact with an app on a different monitor, emit `monitor N` (e.g. `monitor 2` or `monitor left`) and OMIT `done` — Skyfall will immediately switch capture & cursor to Monitor N and show you its full-resolution screenshot on the next step!
@@ -386,20 +397,53 @@ class SkyfallLoop:
                     return m
         return monitors[0]
 
+    async def _bounded_refresh_elements(self, budget_s: float = AX_REFRESH_BUDGET_SEC) -> list[ElementInfo]:
+        """Refresh accessibility `#N` elements within a strict time budget (`200ms` default).
+
+        Fast native windows/dialogs finish inside the budget and supply fresh `#N` elements;
+        heavy Electron/Chromium DOMs never stall the loop and return `[]` rather than stale elements.
+        """
+        if not self.driver.connected:
+            return []
+        ax_task = asyncio.create_task(self.driver.refresh_elements())
+        try:
+            return await asyncio.wait_for(asyncio.shield(ax_task), timeout=budget_s)
+        except TimeoutError:
+            return []
+        except Exception:
+            return []
+
     async def _observe_screen(
-        self, *, refresh_ax: bool = False
+        self,
+        *,
+        refresh_ax: bool = False,
+        max_edge: int = DEFAULT_CAPTURE_EDGE,
+        prefetched_frame: Frame | None = None,
+        prefetched_windows: list[dict[str, Any]] | None = None,
+        ax_budget_s: float = AX_REFRESH_BUDGET_SEC,
     ) -> tuple[Frame | None, list[dict[str, Any]], list[ElementInfo], list[MonitorInfo], MonitorInfo]:
         monitors = await asyncio.to_thread(list_monitors)
         active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
         self._active_monitor = active_mon.index
 
-        latest_frame, windows = await asyncio.gather(
-            asyncio.to_thread(capture_frame_now, 1920, active_mon),
-            self.driver.refresh_windows(),
+        frame_coro = (
+            asyncio.sleep(0, result=prefetched_frame)
+            if prefetched_frame is not None
+            else asyncio.to_thread(capture_frame_now, max_edge, active_mon)
+        )
+        win_coro = (
+            asyncio.sleep(0, result=prefetched_windows)
+            if prefetched_windows is not None
+            else self.driver.refresh_windows()
         )
         if refresh_ax and self.driver.connected:
-            elements = await self.driver.refresh_elements()
+            latest_frame, windows, elements = await asyncio.gather(
+                frame_coro,
+                win_coro,
+                self._bounded_refresh_elements(budget_s=ax_budget_s),
+            )
         else:
+            latest_frame, windows = await asyncio.gather(frame_coro, win_coro)
             elements = list(self.driver.elements.values())
             if not elements and self.driver.connected:
                 asyncio.create_task(self.driver.refresh_elements())
@@ -582,10 +626,11 @@ class SkyfallLoop:
                 last_op = ""
                 step_log: list[str] = []
                 step_raw_cmds: list[str] = []
+                pre_action_thumb: Any = None
 
                 async def _run_parsed(cmd: Command) -> None:
                     nonlocal executed_any_command, acted_in_step, saw_done, user_denied
-                    nonlocal first_line_dispatched, last_op, step_had_error
+                    nonlocal first_line_dispatched, last_op, step_had_error, pre_action_thumb
                     if not first_line_dispatched:
                         first_line_dispatched = True
                         clock.transport_ms = provider.timing.transport_ms
@@ -600,9 +645,21 @@ class SkyfallLoop:
                         say_txt = str(cmd.args.get("text") or "").strip()
                         if say_txt:
                             all_turn_says.append(say_txt)
+                    # Snapshot a tiny ~8ms pre-action luma thumbnail before the first real UI action
+                    # so short-cap early-exit settle can detect the instant the screen responds!
+                    if (
+                        pre_action_thumb is None
+                        and cmd.is_acting
+                        and STEP_SETTLE_SEC > 0
+                        and self.driver.connected
+                    ):
+                        pre_action_thumb = await asyncio.to_thread(grab_screen_thumb, active_mon)
                     outcome = await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors)
                     if outcome.acted:
                         acted_in_step = True
+                        # Immediately invalidate old `#N` accessibility elements so stale tokens/coords
+                        # from the previous screen can never be sent to the model on the next step!
+                        self.driver.invalidate_elements()
                     if outcome.denied_by_user:
                         user_denied = True
                     if cmd.is_acting or cmd.op in ("wait", "monitor"):
@@ -758,16 +815,39 @@ class SkyfallLoop:
                     consecutive_same_error = 0
                     last_error_sig = ""
 
-                # Multi-step continuation: settle briefly (wakes immediately in 0ms if user steers!)
-                settle = (
-                    0.05
-                    if last_op == "monitor"
-                    else (STEP_SETTLE_AFTER_WAIT_SEC if last_op == "wait" else STEP_SETTLE_SEC)
+                # Auto-escalate resolution to 1920px after any action error or zoom; otherwise crisp 1280px!
+                next_max_edge = (
+                    HIGH_RES_CAPTURE_EDGE if (step_had_error or last_op == "zoom") else DEFAULT_CAPTURE_EDGE
                 )
-                try:
-                    await asyncio.wait_for(self._step_interrupt.wait(), timeout=settle)
-                except TimeoutError:
-                    pass
+
+                # Multi-step continuation: short-cap early-exit settle (<=300ms, typically ~80-130ms
+                # on responsive UI clicks, never stalling on animations/videos, and wakes in 0ms on steer!)
+                prefetched_frame: Frame | None = None
+                prefetched_windows: list[dict[str, Any]] | None = None
+                if last_op not in ("monitor", "wait") and STEP_SETTLE_SEC > 0 and pre_action_thumb is not None:
+                    prefetched_frame, prefetched_windows = await asyncio.gather(
+                        asyncio.to_thread(
+                            wait_for_screen_change_sync,
+                            pre_action_thumb,
+                            active_mon,
+                            max_edge=next_max_edge,
+                            min_wait_s=min(STEP_SETTLE_MIN_SEC, STEP_SETTLE_SEC),
+                            max_wait_s=STEP_SETTLE_SEC,
+                            stop_check=lambda: self._step_interrupt.is_set() or self._cancel_event.is_set(),
+                        ),
+                        self.driver.refresh_windows(),
+                    )
+                else:
+                    settle = (
+                        0.05
+                        if last_op == "monitor"
+                        else (STEP_SETTLE_AFTER_WAIT_SEC if last_op == "wait" else STEP_SETTLE_SEC)
+                    )
+                    if settle > 0:
+                        try:
+                            await asyncio.wait_for(self._step_interrupt.wait(), timeout=settle)
+                        except TimeoutError:
+                            pass
                 if self._cancel_event.is_set():
                     return
 
@@ -775,9 +855,12 @@ class SkyfallLoop:
                 post_steers = self._drain_steers()
                 self._step_interrupt.clear()
 
-                # On steer, skip slow AX tree dump so reaction is instant!
+                # Bounded 200ms parallel AX refresh (fresh `#N` on native apps, zero stall & zero stale `#N` on heavy DOMs!)
                 latest_frame, windows, elements, monitors, active_mon = await self._observe_screen(
-                    refresh_ax=not bool(post_steers)
+                    refresh_ax=not bool(post_steers),
+                    max_edge=next_max_edge,
+                    prefetched_frame=prefetched_frame,
+                    prefetched_windows=prefetched_windows,
                 )
                 screen_ctx = self._format_screen_context(windows, elements, monitors, active_mon)
 

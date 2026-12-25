@@ -828,9 +828,12 @@ def test_multimonitor_switch_and_negative_x_click(monkeypatch):
 def test_warm_acp_rotates_after_5_turns():
     from skyfall_brain.providers import antigravity as agy_mod
 
-    assert agy_mod.MAX_WARM_ACP_TURNS == 5
+    assert agy_mod.MAX_WARM_ACP_TURNS == 6
     agy_mod.reset_warm_sessions()
     assert agy_mod._WARM_TURN_COUNT == {}
+    assert agy_mod._PREWARMED_SESSIONS == {}
+    agy = AntigravityProvider("hydrogen", transport_factory=lambda _a: None)  # type: ignore[arg-type]
+    assert "--disable-telemetry" in agy._build_argv()
 
 
 def test_windows_mic_resample_and_dead_default_failover(monkeypatch):
@@ -1130,5 +1133,176 @@ def test_context_trimming_always_pins_original_request_and_steers(monkeypatch):
         joined = "\n".join(final_msgs)
         assert "play a full chess game" in joined
         assert "defend the queen first" in joined
+
+    asyncio.run(_run())
+
+
+def test_v0224_cached_grid_short_cap_settle_and_1280_escalation(monkeypatch):
+    import time
+    from PIL import Image
+    from skyfall_brain import capture as cap_mod, capture_gate as cg_mod, loop as loop_mod
+    from skyfall_brain.providers.base import StreamTiming
+
+    # 1. Cached coordinate grid overlay returns the exact cached RGBA object for identical sizes
+    ov1 = cg_mod._cached_grid_overlay(1280, 720)
+    ov2 = cg_mod._cached_grid_overlay(1280, 720)
+    assert ov1 is ov2
+
+    # 2. Short-cap early-exit settle exits immediately on screen change (~80ms, well under 300ms cap)
+    dark = Image.new("RGB", (320, 180), (10, 10, 10))
+    bright = Image.new("RGB", (320, 180), (240, 240, 240))
+    base_thumb = cg_mod.frame_luma_thumb(dark)
+
+    monkeypatch.setattr(cap_mod, "_grab_pil_sync", lambda _mon=None: bright)
+    t0 = time.monotonic()
+    f_changed = cap_mod.wait_for_screen_change_sync(
+        base_thumb, None, max_edge=1280, min_wait_s=0.04, max_wait_s=0.35, poll_s=0.03
+    )
+    dt_changed = time.monotonic() - t0
+    assert f_changed is not None and dt_changed < 0.22
+
+    # Static screen caps cleanly at max_wait_s (never stalls forever)
+    monkeypatch.setattr(cap_mod, "_grab_pil_sync", lambda _mon=None: dark)
+    t1 = time.monotonic()
+    f_static = cap_mod.wait_for_screen_change_sync(
+        base_thumb, None, max_edge=1280, min_wait_s=0.02, max_wait_s=0.14, poll_s=0.03
+    )
+    dt_static = time.monotonic() - t1
+    assert f_static is not None and 0.11 <= dt_static < 0.35
+
+    # 3. Default 1280px capture auto-escalates to 1920px after an action error, then drops back to 1280px
+    seen_edges: list[int] = []
+
+    def _fake_cap(max_edge=1280, monitor=None, **_kw):
+        seen_edges.append(max_edge)
+        return None
+
+    class _ErrThenOkDriver(CuaDriverBridge):
+        def __init__(self) -> None:
+            super().__init__(dry_fallback=True)
+            self.n = 0
+
+        async def execute(self, cmd, *, delivery_mode: str = "background") -> ActionResult:
+            self.n += 1
+            if self.n == 1:
+                return ActionResult(ok=False, route="foreground", effect="error", message="missed target")
+            return ActionResult(ok=True, route="foreground", effect="confirmed")
+
+    class _ThreeStepProv:
+        name = "fake:res-scale"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+            self.i = 0
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            self.i += 1
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            if self.i <= 2:
+                yield "click 500 500 left\n"
+            else:
+                yield "done\n"
+            self.timing.mark_done()
+
+    monkeypatch.setattr(loop_mod, "capture_frame_now", _fake_cap)
+    monkeypatch.setattr(loop_mod, "STEP_SETTLE_SEC", 0.0)
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: _ThreeStepProv())
+
+    async def _run_scale():
+        async def emit(_e, _d):
+            pass
+
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=_ErrThenOkDriver(), frames=FrameRingBuffer())
+        await sky.handle_utterance("click the tiny button")
+        assert seen_edges == [1280, 1920, 1280]
+
+    asyncio.run(_run_scale())
+
+
+def test_v0224_stale_safe_bounded_ax_refresh(monkeypatch):
+    import time
+    from skyfall_brain import loop as loop_mod
+
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *a, **kw: None)
+
+    class _SlowAxDriver(CuaDriverBridge):
+        def __init__(self, delay_s: float) -> None:
+            super().__init__(dry_fallback=True)
+            self.connected = True
+            self.delay_s = delay_s
+            self.elements = {
+                1: ElementInfo(1, "stale:1", "button", "Old Button", 10, 10, 50, 20)
+            }
+
+        async def refresh_windows(self):
+            return []
+
+        async def refresh_elements(self, query=None):
+            await asyncio.sleep(self.delay_s)
+            fresh = ElementInfo(1, "fresh:1", "button", "New Button", 100, 100, 50, 20)
+            self.elements = {1: fresh}
+            return [fresh]
+
+    async def _run():
+        async def emit(_e, _d):
+            pass
+
+        # Slow Chromium/Electron DOM (3s): invalidated elements stay empty and observe finishes in <0.25s!
+        slow_drv = _SlowAxDriver(delay_s=3.0)
+        slow_drv.invalidate_elements()
+        assert slow_drv.elements == {}
+        sky_slow = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=slow_drv, frames=FrameRingBuffer())
+        t0 = time.monotonic()
+        _f, _w, els_slow, _ms, _am = await sky_slow._observe_screen(refresh_ax=True, ax_budget_s=0.10)
+        assert time.monotonic() - t0 < 0.35
+        assert els_slow == []  # ZERO stale elements leaked!
+
+        # Fast native dialog (10ms): finishes inside budget and returns 100% fresh `#1`!
+        fast_drv = _SlowAxDriver(delay_s=0.01)
+        fast_drv.invalidate_elements()
+        sky_fast = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=fast_drv, frames=FrameRingBuffer())
+        _f, _w, els_fast, _ms, _am = await sky_fast._observe_screen(refresh_ax=True, ax_budget_s=0.20)
+        assert len(els_fast) == 1 and els_fast[0].token == "fresh:1"
+
+    asyncio.run(_run())
+
+
+def test_v0224_prewarmed_acp_session_swaps_with_zero_rpc():
+    from skyfall_brain.providers import antigravity as agy_mod
+
+    class _CountingTransport(ACPTransport):
+        def __init__(self) -> None:
+            self.new_calls = 0
+
+        async def send(self, msg):
+            if msg.get("method") == "session/new":
+                self.new_calls += 1
+
+        async def recv(self):
+            return None
+
+        async def close(self):
+            pass
+
+    async def _run():
+        agy_mod.reset_warm_sessions()
+        t = _CountingTransport()
+        client = agy_mod.ACPClient(t)
+        argv = ["agy", "acp", "--stdio"]
+        prov = AntigravityProvider("hydrogen", effort="low")
+        sess_key = (tuple(argv), "hydrogen", "low")
+        # Simulate current session hit rotation limit while standby was pre-warmed in background
+        agy_mod._WARM_SESSIONS[sess_key] = "old-sess"
+        agy_mod._WARM_TURN_COUNT[(tuple(argv), "old-sess")] = agy_mod.MAX_WARM_ACP_TURNS
+        agy_mod._PREWARMED_SESSIONS[sess_key] = "standby-sess-2"
+
+        sid, is_new = await prov._get_or_create_session(client, argv)
+        assert sid == "standby-sess-2"
+        assert is_new is True
+        assert t.new_calls == 0  # Swapped in 0ms without blocking on session/new!
+        agy_mod.reset_warm_sessions()
 
     asyncio.run(_run())

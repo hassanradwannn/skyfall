@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from PIL import Image
 
-from .capture_gate import ChangeGate, FrameRingBuffer, encode_jpeg
+from .capture_gate import ChangeGate, FrameRingBuffer, encode_jpeg, frame_luma_thumb, luma_thumb_diff
 from .types import Frame
 
 
@@ -227,19 +227,76 @@ def _grab_pil_sync(monitor: MonitorInfo | None = None) -> Image.Image | None:
             pass
 
 
-def capture_frame_now(max_edge: int = 1920, monitor: MonitorInfo | None = None) -> Frame | None:
-    """Synchronous one-shot screen capture of a monitor (native 1:1 up to 1080p for pixel-accurate grounding)."""
+def capture_frame_now(
+    max_edge: int = 1280,
+    monitor: MonitorInfo | None = None,
+    *,
+    quality: int = 66,
+) -> Frame | None:
+    """Synchronous one-shot screen capture of a monitor (1280px default for fast VLM loops,
+    1920px when high-res precision escalation is requested)."""
     img = _grab_pil_sync(monitor)
     if img is None:
         return None
-    jpeg, w, h = encode_jpeg(img, max_edge, 68)
+    jpeg, w, h = encode_jpeg(img, max_edge, quality)
+    return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0)
+
+
+def grab_screen_thumb(monitor: MonitorInfo | None = None) -> Image.Image | None:
+    """Fast 96x60 luma thumbnail grab (~8ms) for short-cap early-exit change detection."""
+    img = _grab_pil_sync(monitor)
+    if img is None:
+        return None
+    return frame_luma_thumb(img)
+
+
+def wait_for_screen_change_sync(
+    baseline_thumb: Image.Image | None,
+    monitor: MonitorInfo | None,
+    *,
+    max_edge: int = 1280,
+    quality: int = 66,
+    min_wait_s: float = 0.08,
+    max_wait_s: float = 0.30,
+    poll_s: float = 0.05,
+    diff_threshold: float = 1.1,
+    stop_check: Any = None,
+) -> Frame | None:
+    """Short-cap early-exit settle: exits immediately once screen pixels change after an action
+    (typically ~80-130ms) and NEVER waits longer than `max_wait_s` (300ms), returning the
+    already-captured Frame so no second screenshot grab is wasted."""
+    t0 = time.monotonic()
+    if min_wait_s > 0:
+        end_min = t0 + min_wait_s
+        while time.monotonic() < end_min:
+            if stop_check is not None and stop_check():
+                return None
+            time.sleep(min(0.02, max(0.0, end_min - time.monotonic())))
+
+    last_img: Image.Image | None = None
+    while True:
+        if stop_check is not None and stop_check():
+            return None
+        img = _grab_pil_sync(monitor)
+        if img is not None:
+            last_img = img
+            if baseline_thumb is None or luma_thumb_diff(baseline_thumb, frame_luma_thumb(img)) >= diff_threshold:
+                break
+        if time.monotonic() - t0 >= max_wait_s:
+            break
+        remaining = max_wait_s - (time.monotonic() - t0)
+        time.sleep(min(poll_s, max(0.01, remaining)))
+
+    if last_img is None:
+        return None
+    jpeg, w, h = encode_jpeg(last_img, max_edge, quality)
     return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0)
 
 
 class BackgroundCapturer:
     """Continuously maintains a change-gated hot frame ring buffer (~2 Hz max)."""
 
-    def __init__(self, ring: FrameRingBuffer, *, fps: float = 2.0, max_edge: int = 1920) -> None:
+    def __init__(self, ring: FrameRingBuffer, *, fps: float = 2.0, max_edge: int = 1280) -> None:
         self.ring = ring
         self.interval = 1.0 / max(0.5, fps)
         self.max_edge = max_edge

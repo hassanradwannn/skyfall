@@ -29,12 +29,12 @@ export function createFlight(
   const dy = to.y - from.y;
   const dist = Math.hypot(dx, dy);
 
-  // Fitts's-Law-like duration scaling
-  const base = pace === "deliberate" ? 1050 : pace === "fastest" ? 480 : 690;
-  const maxD = pace === "deliberate" ? 1850 : pace === "fastest" ? 850 : 1350;
+  // Snappy Fitts's-Law duration scaling — clearly visible smooth Bézier arc without multi-second lag
+  const base = pace === "deliberate" ? 520 : pace === "fastest" ? 100 : 220;
+  const maxD = pace === "deliberate" ? 920 : pace === "fastest" ? 220 : 460;
   const durationMs = dist < 0.5
     ? 0
-    : Math.min(maxD, base + dist * (pace === "fastest" ? 0.28 : pace === "balanced" ? 0.45 : 0.52));
+    : Math.min(maxD, base + dist * (pace === "fastest" ? 0.08 : pace === "balanced" ? 0.16 : 0.30));
 
   // Subtle signature arc perpendicular to travel vector
   const nx = dist > 1 ? -dy / dist : 0;

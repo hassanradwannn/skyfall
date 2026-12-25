@@ -322,10 +322,13 @@ _CLIENTS: dict[tuple[str, ...], ACPClient] = {}
 _CLIENT_START_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
 # Persistent warm ACP sessions keyed by (argv, raw_model, effort) so follow-up
 # turns skip `session/new` + `session/set_model` and respond 1.5–2.5s faster!
-# Rotate cleanly after MAX_WARM_ACP_TURNS prompts so server-side image history
-# never bloats during long multi-step workflows (Skyfall re-seeds trimmed 5-step text context).
-MAX_WARM_ACP_TURNS = 5
+# Rotate cleanly after MAX_WARM_ACP_TURNS prompts (with background pre-warming of
+# the next session on the penultimate turn!) so server-side image history never
+# bloats and rotation has 0ms critical-path stall.
+MAX_WARM_ACP_TURNS = 6
 _WARM_SESSIONS: dict[tuple[tuple[str, ...], str, str], str] = {}
+_PREWARMED_SESSIONS: dict[tuple[tuple[str, ...], str, str], str] = {}
+_PREWARM_TASKS: dict[tuple[tuple[str, ...], str, str], asyncio.Task[None]] = {}
 _WARM_PROMPTED: set[tuple[tuple[str, ...], str]] = set()
 _WARM_TURN_COUNT: dict[tuple[tuple[str, ...], str], int] = {}
 
@@ -359,6 +362,11 @@ def reset_warm_sessions() -> None:
     """Drop all cached warm ACP session IDs (e.g. on double-Esc) while keeping the fast
     warm subprocess alive so the next command starts a clean new session immediately."""
     _WARM_SESSIONS.clear()
+    _PREWARMED_SESSIONS.clear()
+    for t in list(_PREWARM_TASKS.values()):
+        if not t.done():
+            t.cancel()
+    _PREWARM_TASKS.clear()
     _WARM_PROMPTED.clear()
     _WARM_TURN_COUNT.clear()
 
@@ -370,6 +378,12 @@ async def _evict_client(argv: list[str]) -> None:
         if sid:
             _WARM_PROMPTED.discard((key, sid))
             _WARM_TURN_COUNT.pop((key, sid), None)
+    for sk in [k for k in _PREWARMED_SESSIONS if k[0] == key]:
+        _PREWARMED_SESSIONS.pop(sk, None)
+    for sk in [k for k in _PREWARM_TASKS if k[0] == key]:
+        t = _PREWARM_TASKS.pop(sk, None)
+        if t and not t.done():
+            t.cancel()
     existing = _CLIENTS.pop(key, None)
     if existing:
         try:
@@ -419,11 +433,11 @@ class AntigravityProvider:
 
     def _build_argv(self) -> list[str]:
         if self._transport_factory is not None:
-            return ["agy", "acp", "--stdio", "--include-default-customizations=false"]
+            return ["agy", "acp", "--stdio", "--include-default-customizations=false", "--disable-telemetry"]
         exe = find_agy(self.agy_bin or "")
         if not exe:
             raise ProviderError(INSTALL_HINT)
-        return [exe, "acp", "--stdio", "--include-default-customizations=false"]
+        return [exe, "acp", "--stdio", "--include-default-customizations=false", "--disable-telemetry"]
 
     async def _apply_session_preferences(
         self,
@@ -518,25 +532,11 @@ class AntigravityProvider:
                             pass
                         break
 
-    async def _get_or_create_session(
+    async def _create_configured_session(
         self,
         client: ACPClient,
         argv: list[str],
-    ) -> tuple[str, bool]:
-        """Return `(session_id, is_new_session)`, reusing one warm ACP session across turns
-        and cleanly rotating every MAX_WARM_ACP_TURNS prompts so server-side image history
-        never bloats during long workflows."""
-        sess_key = (tuple(argv), self.raw_model, self.effort)
-        existing_sid = _WARM_SESSIONS.get(sess_key)
-        if existing_sid and not client.closed:
-            turns = _WARM_TURN_COUNT.get((tuple(argv), existing_sid), 0)
-            if turns < MAX_WARM_ACP_TURNS:
-                return existing_sid, False
-            # Rotate cleanly to a fresh session on the same warm subprocess (drops old base64 frames)
-            _WARM_SESSIONS.pop(sess_key, None)
-            _WARM_PROMPTED.discard((tuple(argv), existing_sid))
-            _WARM_TURN_COUNT.pop((tuple(argv), existing_sid), None)
-
+    ) -> str:
         try:
             sess = await client.request(
                 "session/new",
@@ -563,6 +563,71 @@ class AntigravityProvider:
             raise ProviderError("The ACP agent did not return a session ID")
 
         await self._apply_session_preferences(client, session_id, sess)
+        return session_id
+
+    def _schedule_prewarm_next(
+        self,
+        client: ACPClient,
+        argv: list[str],
+        sess_key: tuple[tuple[str, ...], str, str],
+    ) -> None:
+        """Asynchronously pre-create the next ACP session (`session/new` + `session/set_model`)
+        while Skyfall executes clicks/settle so the 6-turn rotation swap takes 0ms."""
+        if self._transport_factory is not None or client.closed:
+            return
+        if sess_key in _PREWARMED_SESSIONS:
+            return
+        existing_task = _PREWARM_TASKS.get(sess_key)
+        if existing_task is not None and not existing_task.done():
+            return
+
+        async def _bg() -> None:
+            try:
+                if client.closed:
+                    return
+                sid = await self._create_configured_session(client, argv)
+                if not client.closed:
+                    _PREWARMED_SESSIONS[sess_key] = sid
+            except Exception:
+                pass
+            finally:
+                _PREWARM_TASKS.pop(sess_key, None)
+
+        _PREWARM_TASKS[sess_key] = asyncio.create_task(_bg())
+
+    async def _get_or_create_session(
+        self,
+        client: ACPClient,
+        argv: list[str],
+    ) -> tuple[str, bool]:
+        """Return `(session_id, is_new_session)`, reusing one warm ACP session across turns
+        and cleanly rotating every MAX_WARM_ACP_TURNS prompts using a background-prewarmed
+        standby session so rotation has 0ms critical-path stall."""
+        sess_key = (tuple(argv), self.raw_model, self.effort)
+        existing_sid = _WARM_SESSIONS.get(sess_key)
+        if existing_sid and not client.closed:
+            turns = _WARM_TURN_COUNT.get((tuple(argv), existing_sid), 0)
+            if turns < MAX_WARM_ACP_TURNS:
+                return existing_sid, False
+            # Rotate cleanly to a fresh session on the same warm subprocess (drops old base64 frames)
+            _WARM_SESSIONS.pop(sess_key, None)
+            _WARM_PROMPTED.discard((tuple(argv), existing_sid))
+            _WARM_TURN_COUNT.pop((tuple(argv), existing_sid), None)
+
+        # If a background pre-warm task is already in flight or finished, consume it immediately!
+        pre_task = _PREWARM_TASKS.get(sess_key)
+        if pre_task is not None and not pre_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(pre_task), timeout=5.0)
+            except Exception:
+                pass
+        standby = _PREWARMED_SESSIONS.pop(sess_key, None)
+        if standby and not client.closed:
+            if self._transport_factory is None:
+                _WARM_SESSIONS[sess_key] = standby
+            return standby, True
+
+        session_id = await self._create_configured_session(client, argv)
         if self._transport_factory is None:
             _WARM_SESSIONS[sess_key] = session_id
         return session_id, True
@@ -712,6 +777,14 @@ class AntigravityProvider:
                         break
             client.unsubscribe(session_id)
             self.timing.mark_done()
+            # On the final warm turn before rotation, pre-create the next session asynchronously
+            # while Skyfall executes the current actions + settle so rotation takes 0ms!
+            if (
+                self._transport_factory is None
+                and not client.closed
+                and _WARM_TURN_COUNT.get(prompt_key, 0) >= MAX_WARM_ACP_TURNS
+            ):
+                self._schedule_prewarm_next(client, argv, sess_key)
 
 
 def create(model: str, config: Any) -> AntigravityProvider:

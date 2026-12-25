@@ -74,21 +74,16 @@ export const OverlayApp: React.FC = () => {
 
   useLayoutEffect(() => {
     if (!arrived || !offset) return;
-    // The position is committed to the DOM. Give the compositor a frame
-    // before telling the brain it can send the native click.
-    let painted = 0;
+    // The position is committed to the DOM; notify Brain on the next paint frame.
     const frame = requestAnimationFrame(() => {
-      painted = requestAnimationFrame(() => {
-        invoke("send_brain_event", {
-          eventType: "cursor.arrived",
-          data: { move_id: arrived },
-        }).catch(() => {});
-        setArrived(null);
-      });
+      invoke("send_brain_event", {
+        eventType: "cursor.arrived",
+        data: { move_id: arrived },
+      }).catch(() => {});
+      setArrived(null);
     });
     return () => {
       cancelAnimationFrame(frame);
-      cancelAnimationFrame(painted);
     };
   }, [arrived, offset]);
 
