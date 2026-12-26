@@ -828,9 +828,10 @@ def test_multimonitor_switch_and_negative_x_click(monkeypatch):
 def test_warm_acp_rotates_after_5_turns():
     from skyfall_brain.providers import antigravity as agy_mod
 
-    assert agy_mod.MAX_WARM_ACP_TURNS == 6
+    assert agy_mod.MAX_WARM_ACP_TURNS == 10
     agy_mod.reset_warm_sessions()
     assert agy_mod._WARM_TURN_COUNT == {}
+    assert agy_mod._WARM_TOTAL_PROMPTS == {}
     assert agy_mod._PREWARMED_SESSIONS == {}
     agy = AntigravityProvider("hydrogen", transport_factory=lambda _a: None)  # type: ignore[arg-type]
     assert "--disable-telemetry" in agy._build_argv()
@@ -2453,3 +2454,248 @@ def test_guide_mode_parity_demos_circle_walkthrough_multimonitor_and_cancel(monk
         assert emitted[-1] == ("cursor.state", {"state": "idle", "label": ""})
 
     asyncio.run(_run_guide_tests())
+
+
+def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
+    """v0.2.33 speedups:
+    - Wake-on-change `wait <ms>` ignores tiny blinking cursors/clock ticks, wakes immediately on real
+      UI/board changes, reuses the captured frame without redundant AX crawls, and interrupts in <=20ms.
+    - Warm ACP session rotation uses 10 *active* turns and does NOT count pure `wait` sleep turns.
+    """
+    import time
+    from PIL import Image, ImageDraw
+    from skyfall_brain import capture as cap_mod
+    from skyfall_brain import capture_gate as cg_mod
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.providers import antigravity as agy_mod
+    from skyfall_brain.providers.base import StreamTiming
+    from skyfall_brain.types import ElementInfo, Frame
+
+    # 1. Tiny clock/cursor tick (18x18 px on 960x540) must NOT falsely wake `wait`
+    base_img = Image.new("RGB", (960, 540), (32, 36, 42))
+    tick_img = base_img.copy()
+    ImageDraw.Draw(tick_img).rectangle([900, 10, 918, 28], fill=(240, 240, 240))
+    base_thumb = cg_mod.frame_luma_thumb(base_img)
+
+    monkeypatch.setattr(cap_mod, "_grab_pil_sync", lambda _mon=None: tick_img)
+    t0 = time.monotonic()
+    f_tick, woke_tick = cap_mod.wait_for_screen_change_or_timeout_sync(
+        base_thumb, None, max_edge=640, min_wait_s=0.05, max_wait_s=0.18, poll_s=0.04, post_change_settle_s=0.02
+    )
+    dt_tick = time.monotonic() - t0
+    assert f_tick is not None and woke_tick is False
+    assert dt_tick >= 0.14
+
+    # 2. Meaningful localized change (two 80x80 squares, like a chess move or popup) wakes immediately!
+    moved_img = base_img.copy()
+    d = ImageDraw.Draw(moved_img)
+    d.rectangle([240, 200, 320, 280], fill=(235, 225, 180))
+    d.rectangle([320, 120, 400, 200], fill=(120, 175, 95))
+
+    polls = {"n": 0}
+
+    def _delayed_move(_mon=None):
+        polls["n"] += 1
+        return base_img if polls["n"] == 1 else moved_img
+
+    monkeypatch.setattr(cap_mod, "_grab_pil_sync", _delayed_move)
+    t1 = time.monotonic()
+    f_moved, woke_moved = cap_mod.wait_for_screen_change_or_timeout_sync(
+        base_thumb, None, max_edge=640, min_wait_s=0.04, max_wait_s=4.0, poll_s=0.04, post_change_settle_s=0.02
+    )
+    dt_moved = time.monotonic() - t1
+    assert f_moved is not None and woke_moved is True
+    assert dt_moved < 1.0, f"Wake-on-change wait did not wake early (took {dt_moved:.2f}s)"
+
+    # 3. Headless fallback (baseline_thumb=None) respects stop_check interrupt immediately
+    stop_flag = {"hit": False}
+    t2 = time.monotonic()
+
+    def _stop_soon():
+        if time.monotonic() - t2 >= 0.05:
+            stop_flag["hit"] = True
+        return stop_flag["hit"]
+
+    f_int, woke_int = cap_mod.wait_for_screen_change_or_timeout_sync(
+        None, None, max_edge=640, max_wait_s=5.0, stop_check=_stop_soon
+    )
+    assert f_int is None and woke_int is False and (time.monotonic() - t2) < 0.5
+
+    # 4. SkyfallLoop end-to-end (including multi-monitor!): `monitor 3` + `wait 5000` polls Monitor 3
+    #    (left monitor at x=-1920), wakes early on change, reuses prefetched frame (no 2nd grab),
+    #    and static `wait 400` skips AX refresh completely!
+    cap_calls: list[int] = []
+    ax_calls: list[int] = []
+    seen_prompts: list[str] = []
+    waited_monitors: list[tuple[int, int]] = []
+
+    mons3 = [
+        cap_mod.MonitorInfo(1, 0, 0, 1920, 1080, is_primary=True, position_hint="primary"),
+        cap_mod.MonitorInfo(2, 1920, 0, 1920, 1080, is_primary=False, position_hint="right"),
+        cap_mod.MonitorInfo(3, -1920, 0, 1920, 1080, is_primary=False, position_hint="left"),
+    ]
+
+    class _WaitSpyDriver(CuaDriverBridge):
+        def __init__(self) -> None:
+            super().__init__(dry_fallback=True)
+            self.connected = True
+            self.elements = {1: ElementInfo(1, "el:1", "button", "Keep", 10, 10, 40, 20)}
+
+        async def refresh_windows(self):
+            return []
+
+        async def refresh_elements(self, query=None):
+            ax_calls.append(1)
+            return []
+
+    class _WaitLoopProvider:
+        name = "fake:wait-wake"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+            self.turn = 0
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            self.turn += 1
+            seen_prompts.append(messages[-1].content)
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            if self.turn == 1:
+                yield "monitor 3\nwait 5000\n"  # switches to left monitor AND wakes early on Monitor 3 change!
+            elif self.turn == 2:
+                yield "wait 400\n"   # static screen on Monitor 3 -> timeout without AX crawl!
+            else:
+                yield "done\n"
+            self.timing.mark_done()
+
+    wait_stage = {"call": 0}
+
+    def _fake_wait_or_timeout(baseline, mon, **kw):
+        wait_stage["call"] += 1
+        waited_monitors.append((mon.index, mon.left))
+        frame = Frame(jpeg=b"\xff\xd8\xff\xd9", width=640, height=360, ts=time.monotonic(), seq=wait_stage["call"])
+        if wait_stage["call"] == 1:
+            return frame, True   # woke early on screen change!
+        return frame, False      # static timeout
+
+    def _fake_cap(edge=1920, _m=None, **_kw):
+        cap_calls.append(edge)
+        return Frame(jpeg=b"\xff\xd8\xff\xd9", width=640, height=360, ts=time.monotonic(), seq=0)
+
+    monkeypatch.setattr(loop_mod, "list_monitors", lambda: mons3)
+    monkeypatch.setattr(loop_mod, "grab_screen_thumb", lambda _m=None: base_thumb)
+    monkeypatch.setattr(loop_mod, "wait_for_screen_change_or_timeout_sync", _fake_wait_or_timeout)
+    monkeypatch.setattr(loop_mod, "capture_frame_now", _fake_cap)
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: _WaitLoopProvider())
+
+    async def _run_wait_loop():
+        async def emit(_e, _d):
+            pass
+
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=_WaitSpyDriver(), frames=FrameRingBuffer())
+        await sky.handle_utterance("watch for the change on my left monitor")
+        # Both wait calls watched Monitor 3 (left monitor at x=-1920)!
+        assert waited_monitors == [(3, -1920), (3, -1920)]
+        # Only Turn 1 initial observe called capture_frame_now; both wait turns reused wait's prefetched frame!
+        assert len(cap_calls) == 1
+        # AX refresh ran once (when wait woke on change) and was SKIPPED on the static wait timeout!
+        assert len(ax_calls) == 1
+        assert len(seen_prompts) == 3
+        assert "screen changed after" in seen_prompts[1]
+
+    asyncio.run(_run_wait_loop())
+
+    # 5. Warm ACP rotation: 10 active turns, pure `wait` sleep turns do NOT count toward rotation!
+    assert agy_mod.MAX_WARM_ACP_TURNS == 10
+    assert agy_mod._is_sleep_only_turn("wait 5000\n") is True
+    assert agy_mod._is_sleep_only_turn("wait 2000\nwait 3000\n") is True
+    assert agy_mod._is_sleep_only_turn("click 400 500\n") is False
+    assert agy_mod._is_sleep_only_turn("click 400 500\nwait 1500\n") is False
+    assert agy_mod._is_sleep_only_turn('say "Your turn"\ndone\n') is False
+    assert agy_mod._is_sleep_only_turn("") is False
+
+    class _MockACPClient:
+        def __init__(self) -> None:
+            self.closed = False
+            self.supports_images = True
+            self.new_sessions: list[str] = []
+            self._queues: dict[str, asyncio.Queue[dict[str, Any] | None]] = {}
+            self.responses: list[str] = []
+
+        def subscribe(self, sid: str) -> asyncio.Queue[dict[str, Any] | None]:
+            q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+            self._queues[sid] = q
+            return q
+
+        def unsubscribe(self, sid: str) -> None:
+            self._queues.pop(sid, None)
+
+        async def request(self, method: str, params: dict[str, Any], timeout: float = 30.0) -> Any:
+            if method == "session/new":
+                sid = f"sess-{len(self.new_sessions) + 1}"
+                self.new_sessions.append(sid)
+                return {"sessionId": sid}
+            if method == "session/prompt":
+                sid = params["sessionId"]
+                txt = self.responses.pop(0)
+                q = self._queues.get(sid)
+                if q is not None:
+                    q.put_nowait({
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": txt}},
+                    })
+                return {"stopReason": "end_turn"}
+            return {}
+
+    async def _run_acp_rotation():
+        agy_mod.reset_warm_sessions()
+        argv = ["agy", "acp", "--stdio", "--include-default-customizations=false", "--disable-telemetry"]
+        mock_client = _MockACPClient()
+        # 12 pure sleep turns + 9 active turns = 21 turns on ONE session (zero rotation!)
+        # then 10th active turn hits MAX_WARM_ACP_TURNS and triggers rotation on the 11th active turn!
+        mock_client.responses = (
+            ["wait 5000\n"] * 12
+            + ["click 300 400\n"] * 9
+            + ["click 500 600\n"]  # 10th active turn -> hits limit & prewarms next
+            + ["click 700 800\n"]  # 11th active turn -> rotates to sess-2!
+        )
+        prov = AntigravityProvider("hydrogen", effort="low")
+        monkeypatch.setattr(prov, "_build_argv", lambda: argv)
+
+        async def _fake_shared(_argv, _tf=None):
+            return mock_client
+
+        monkeypatch.setattr(agy_mod, "_shared_client", _fake_shared)
+
+        async def _run_one():
+            out = []
+            async for ch in prov._stream_turn(mock_client, argv, [Message("system", "sys"), Message("user", "go")], ()):  # type: ignore[arg-type]
+                out.append(ch)
+            return "".join(out)
+
+        # Run 12 sleep turns -> active count must still be 0, still on sess-1!
+        for _ in range(12):
+            assert await _run_one() == "wait 5000\n"
+        assert mock_client.new_sessions == ["sess-1"]
+        assert agy_mod._WARM_TURN_COUNT.get((tuple(argv), "sess-1"), 0) == 0
+
+        # Run 9 active turns -> active count == 9, still on sess-1 (no rotation yet!)
+        for _ in range(9):
+            assert await _run_one() == "click 300 400\n"
+        assert mock_client.new_sessions == ["sess-1"]
+        assert agy_mod._WARM_TURN_COUNT[(tuple(argv), "sess-1")] == 9
+
+        # 10th active turn -> finishes on sess-1, active count == 10, schedules background prewarm
+        assert await _run_one() == "click 500 600\n"
+        assert agy_mod._WARM_TURN_COUNT[(tuple(argv), "sess-1")] == 10
+        await asyncio.sleep(0.02)
+
+        # 11th active turn -> rotates cleanly to sess-2!
+        assert await _run_one() == "click 700 800\n"
+        assert len(mock_client.new_sessions) == 2
+        assert agy_mod._WARM_SESSIONS[(tuple(argv), "hydrogen", "low")] == "sess-2"
+        agy_mod.reset_warm_sessions()
+
+    asyncio.run(_run_acp_rotation())

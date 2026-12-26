@@ -25,6 +25,7 @@ from .capture import (
     grab_screen_thumb,
     list_monitors,
     monitor_for_point,
+    wait_for_screen_change_or_timeout_sync,
     wait_for_screen_change_sync,
 )
 from .capture_gate import FrameRingBuffer
@@ -132,6 +133,8 @@ class _DispatchOutcome:
     acted: bool = False
     denied_by_user: bool = False
     detail: str = ""
+    prefetched_frame: Frame | None = None
+    woke_on_change: bool = False
 
 
 SYSTEM_PROMPT_TEMPLATE = """You are Skyfall, a fast, natural desktop AI assistant running on {platform}.
@@ -157,7 +160,7 @@ Emit ONE command per line using ONLY this grammar (no markdown fences or extra p
   arrow X1 Y1 X2 Y2
   highlight X Y W H
   clear
-  wait MS
+  wait MS                                    # waits up to MS, waking immediately when the active monitor changes
   done
 
 Rules:
@@ -570,6 +573,7 @@ class SkyfallLoop:
         self,
         *,
         refresh_ax: bool = False,
+        bg_refresh_ax: bool = True,
         max_edge: int = DEFAULT_CAPTURE_EDGE,
         prefetched_frame: Frame | None = None,
         prefetched_windows: list[dict[str, Any]] | None = None,
@@ -598,7 +602,7 @@ class SkyfallLoop:
         else:
             latest_frame, windows = await asyncio.gather(frame_coro, win_coro)
             elements = list(self.driver.elements.values())
-            if not elements and self.driver.connected:
+            if bg_refresh_ax and not elements and self.driver.connected:
                 asyncio.create_task(self.driver.refresh_elements())
         if latest_frame is None and active_mon.is_primary:
             cached = self.frames.latest
@@ -836,10 +840,13 @@ class SkyfallLoop:
                 step_log: list[str] = []
                 step_raw_cmds: list[str] = []
                 pre_action_thumb: Any = None
+                wait_prefetched_frame: Frame | None = None
+                wait_woke_on_change = False
 
                 async def _run_parsed(cmd: Command) -> None:
                     nonlocal executed_any_command, acted_in_step, saw_done, user_denied
                     nonlocal first_line_dispatched, last_op, step_had_error, pre_action_thumb
+                    nonlocal wait_prefetched_frame, wait_woke_on_change, active_mon
                     if not first_line_dispatched:
                         first_line_dispatched = True
                         clock.transport_ms = provider.timing.transport_ms
@@ -869,18 +876,34 @@ class SkyfallLoop:
                     ):
                         pre_action_thumb = await asyncio.to_thread(grab_screen_thumb, active_mon)
                     outcome = await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors)
+                    if cmd.op == "monitor" and outcome.ok:
+                        active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
+                        pre_action_thumb = None
+                        wait_prefetched_frame = None
+                        wait_woke_on_change = False
                     if outcome.acted:
                         acted_in_step = True
-                        # Immediately invalidate old `#N` accessibility elements so stale tokens/coords
-                        # from the previous screen can never be sent to the model on the next step!
-                        self.driver.invalidate_elements()
+                        # Immediately invalidate old `#N` accessibility elements whenever an action ran
+                        # or a wait woke up on a screen change; if a pure wait timed out with no visual
+                        # change, existing elements remain valid.
+                        if cmd.op != "wait" or outcome.woke_on_change:
+                            self.driver.invalidate_elements()
+                    if cmd.op == "wait":
+                        wait_prefetched_frame = outcome.prefetched_frame
+                        wait_woke_on_change = outcome.woke_on_change
+                    elif cmd.is_acting:
+                        wait_prefetched_frame = None
+                        wait_woke_on_change = False
                     if outcome.denied_by_user:
                         user_denied = True
                     if cmd.is_acting or cmd.op in ("wait", "monitor"):
                         if not outcome.ok:
                             step_had_error = True
                             step_error_msgs.append(f"{cmd.op}:{outcome.detail or 'failed'}")
-                        status = "ok" if outcome.ok else f"error: {outcome.detail or 'failed'}"
+                        if outcome.ok:
+                            status = f"ok ({outcome.detail})" if (cmd.op == "wait" and outcome.detail) else "ok"
+                        else:
+                            status = f"error: {outcome.detail or 'failed'}"
                         entry = f"{cmd.raw or cmd.op} -> {status}"
                         step_log.append(entry)
                         all_turn_actions.append(entry)
@@ -1040,7 +1063,11 @@ class SkyfallLoop:
                 # on responsive UI clicks, never stalling on animations/videos, and wakes in 0ms on steer!)
                 prefetched_frame: Frame | None = None
                 prefetched_windows: list[dict[str, Any]] | None = None
-                if last_op not in ("monitor", "wait") and STEP_SETTLE_SEC > 0 and pre_action_thumb is not None:
+                if last_op == "wait" and wait_prefetched_frame is not None and next_max_edge == DEFAULT_CAPTURE_EDGE:
+                    # Wake-on-change `wait` already captured the settled post-wait frame — skip redundant
+                    # sleep & capture and only refresh window metadata!
+                    prefetched_frame = wait_prefetched_frame
+                elif last_op not in ("monitor", "wait") and STEP_SETTLE_SEC > 0 and pre_action_thumb is not None:
                     prefetched_frame, prefetched_windows = await asyncio.gather(
                         asyncio.to_thread(
                             wait_for_screen_change_sync,
@@ -1071,12 +1098,18 @@ class SkyfallLoop:
                 post_steers = self._drain_steers()
                 self._step_interrupt.clear()
 
-                # Bounded 200ms parallel AX refresh (fresh `#N` on native apps, zero stall & zero stale `#N` on heavy DOMs!)
+                # Bounded parallel AX refresh (fresh `#N` on native apps, zero stall & zero stale `#N` on heavy DOMs).
+                # After a pure `wait` with no screen change, skip the 450ms AX crawl completely; if `wait`
+                # woke early on a screen change, use a snappy 150ms AX budget so heavy browser DOMs never stall.
+                do_refresh_ax = not bool(post_steers) and (last_op != "wait" or wait_woke_on_change)
+                obs_ax_budget = 0.15 if last_op == "wait" else AX_REFRESH_BUDGET_SEC
                 latest_frame, windows, elements, monitors, active_mon = await self._observe_screen(
-                    refresh_ax=not bool(post_steers),
+                    refresh_ax=do_refresh_ax,
+                    bg_refresh_ax=do_refresh_ax,
                     max_edge=next_max_edge,
                     prefetched_frame=prefetched_frame,
                     prefetched_windows=prefetched_windows,
+                    ax_budget_s=obs_ax_budget,
                 )
                 screen_ctx = self._format_screen_context(windows, elements, monitors, active_mon)
 
@@ -1269,13 +1302,35 @@ class SkyfallLoop:
             return _DispatchOutcome(ok=True, acted=False)
 
         if cmd.op == "wait":
-            wait_s = int(cmd.args.get("ms", 0)) / 1000.0
-            if wait_s > 0:
+            wait_s = max(0.0, int(cmd.args.get("ms", 0)) / 1000.0)
+            if wait_s <= 0:
+                return _DispatchOutcome(ok=True, acted=True)
+            if wait_s <= 0.35:
                 try:
                     await asyncio.wait_for(self._step_interrupt.wait(), timeout=wait_s)
                 except TimeoutError:
                     pass
-            return _DispatchOutcome(ok=True, acted=True)
+                return _DispatchOutcome(ok=True, acted=True)
+            t_wait0 = time.monotonic()
+            baseline = await asyncio.to_thread(grab_screen_thumb, mon)
+            frame, woke = await asyncio.to_thread(
+                wait_for_screen_change_or_timeout_sync,
+                baseline,
+                mon,
+                max_edge=DEFAULT_CAPTURE_EDGE,
+                max_wait_s=wait_s,
+                stop_check=lambda: self._step_interrupt.is_set() or self._cancel_event.is_set(),
+            )
+            if self._cancel_event.is_set() or self._step_interrupt.is_set():
+                return _DispatchOutcome(ok=False, detail="cancelled")
+            elapsed_ms = round((time.monotonic() - t_wait0) * 1000)
+            return _DispatchOutcome(
+                ok=True,
+                acted=True,
+                detail=f"screen changed after {elapsed_ms}ms" if woke else "",
+                prefetched_frame=frame,
+                woke_on_change=woke,
+            )
 
         if cmd.op == "clear":
             await self.emit("guide.clear", {})

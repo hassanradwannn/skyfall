@@ -21,7 +21,14 @@ from dataclasses import dataclass
 
 from PIL import Image
 
-from .capture_gate import ChangeGate, FrameRingBuffer, encode_jpeg, frame_luma_thumb, luma_thumb_diff
+from .capture_gate import (
+    ChangeGate,
+    FrameRingBuffer,
+    encode_jpeg,
+    frame_luma_thumb,
+    luma_thumb_change_metrics,
+    luma_thumb_diff,
+)
 from .types import Frame
 
 
@@ -292,6 +299,88 @@ def wait_for_screen_change_sync(
         return None
     jpeg, w, h = encode_jpeg(last_img, max_edge, quality)
     return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0)
+
+
+def wait_for_screen_change_or_timeout_sync(
+    baseline_thumb: Image.Image | None,
+    monitor: MonitorInfo | None,
+    *,
+    max_edge: int = 1920,
+    quality: int = 72,
+    min_wait_s: float = 0.25,
+    max_wait_s: float = 5.0,
+    poll_s: float = 0.15,
+    post_change_settle_s: float = 0.10,
+    mean_diff_threshold: float = 0.55,
+    changed_cells_threshold: int = 15,
+    pixel_threshold: int = 22,
+    stop_check: Any = None,
+) -> tuple[Frame | None, bool]:
+    """Wake-on-change `wait <ms>`: polls a lightweight 96x60 luma thumbnail every `poll_s`
+    and wakes immediately once a meaningful UI change appears (page load, modal, build output,
+    game move), ignoring tiny blinking cursors or single ticking clock digits.
+
+    Returns `(frame, woke_on_change)` so the caller can reuse the captured Frame directly with
+    zero redundant screenshot grab. Interrupts within <=20ms if `stop_check()` returns True.
+    """
+    t0 = time.monotonic()
+    max_wait_s = max(0.0, float(max_wait_s))
+
+    def _sleep_interruptible(dur_s: float) -> bool:
+        end = time.monotonic() + max(0.0, dur_s)
+        while True:
+            if stop_check is not None and stop_check():
+                return True
+            rem = end - time.monotonic()
+            if rem <= 0:
+                return False
+            time.sleep(min(0.02, rem))
+
+    # Headless / no-capture fallback: never exit at 0ms when no baseline screen is available
+    if baseline_thumb is None:
+        if _sleep_interruptible(max_wait_s):
+            return None, False
+        img = _grab_pil_sync(monitor)
+        if img is None:
+            return None, False
+        jpeg, w, h = encode_jpeg(img, max_edge, quality)
+        return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0), False
+
+    if min_wait_s > 0 and _sleep_interruptible(min(min_wait_s, max_wait_s)):
+        return None, False
+
+    last_img: Image.Image | None = None
+    woke_on_change = False
+    while True:
+        if stop_check is not None and stop_check():
+            return None, False
+        img = _grab_pil_sync(monitor)
+        if img is not None:
+            last_img = img
+            mean_diff, changed_cells = luma_thumb_change_metrics(
+                baseline_thumb,
+                frame_luma_thumb(img),
+                pixel_threshold=pixel_threshold,
+            )
+            if changed_cells >= changed_cells_threshold or mean_diff >= mean_diff_threshold:
+                woke_on_change = True
+                if post_change_settle_s > 0:
+                    if _sleep_interruptible(post_change_settle_s):
+                        return None, False
+                    settled = _grab_pil_sync(monitor)
+                    if settled is not None:
+                        last_img = settled
+                break
+        remaining = max_wait_s - (time.monotonic() - t0)
+        if remaining <= 0:
+            break
+        if _sleep_interruptible(min(poll_s, remaining)):
+            return None, False
+
+    if last_img is None:
+        return None, woke_on_change
+    jpeg, w, h = encode_jpeg(last_img, max_edge, quality)
+    return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0), woke_on_change
 
 
 class BackgroundCapturer:

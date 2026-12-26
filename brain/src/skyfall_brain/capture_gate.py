@@ -79,6 +79,30 @@ def luma_thumb_diff(a: Image.Image | None, b: Image.Image | None) -> float:
     return float(ImageStat.Stat(ImageChops.difference(a, b)).mean[0])
 
 
+def luma_thumb_change_metrics(
+    a: Image.Image | None,
+    b: Image.Image | None,
+    *,
+    pixel_threshold: int = 22,
+) -> tuple[float, int]:
+    """Return `(mean_diff, changed_cells)` between two 96x60 luma thumbnails.
+
+    `changed_cells` counts pixels whose absolute luma delta is >= `pixel_threshold`,
+    computed in C via Pillow's histogram (<0.05ms). This cleanly distinguishes real UI
+    changes (piece moves, popups, page loads: 20-5,000 cells) from blinking cursors or
+    ticking clock digits (0-4 cells).
+    """
+    if a is None or b is None:
+        return 255.0, THUMB_SIZE[0] * THUMB_SIZE[1]
+    if a.size != b.size:
+        b = b.resize(a.size, Image.Resampling.BILINEAR)
+    diff = ImageChops.difference(a, b)
+    mean_diff = float(ImageStat.Stat(diff).mean[0])
+    thresh = max(1, min(255, int(pixel_threshold)))
+    changed_cells = int(sum(diff.histogram()[thresh:]))
+    return mean_diff, changed_cells
+
+
 def encode_jpeg(
     img: Image.Image,
     max_edge: int = 1280,
