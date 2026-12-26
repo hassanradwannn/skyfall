@@ -334,6 +334,7 @@ _PREWARM_TASKS: dict[tuple[tuple[str, ...], str, str], asyncio.Task[None]] = {}
 _WARM_PROMPTED: set[tuple[tuple[str, ...], str]] = set()
 _WARM_TURN_COUNT: dict[tuple[tuple[str, ...], str], int] = {}
 _WARM_TOTAL_PROMPTS: dict[tuple[tuple[str, ...], str], int] = {}
+_WARM_EPOCH: int = 0
 
 
 def _is_sleep_only_turn(text: str) -> bool:
@@ -372,6 +373,8 @@ async def _shared_client(
 def reset_warm_sessions() -> None:
     """Drop all cached warm ACP session IDs (e.g. on double-Esc) while keeping the fast
     warm subprocess alive so the next command starts a clean new session immediately."""
+    global _WARM_EPOCH
+    _WARM_EPOCH += 1
     _WARM_SESSIONS.clear()
     _PREWARMED_SESSIONS.clear()
     for t in list(_PREWARM_TASKS.values()):
@@ -595,11 +598,12 @@ class AntigravityProvider:
             return
 
         async def _bg() -> None:
+            epoch = _WARM_EPOCH
             try:
                 if client.closed:
                     return
                 sid = await self._create_configured_session(client, argv)
-                if not client.closed:
+                if not client.closed and _WARM_EPOCH == epoch:
                     _PREWARMED_SESSIONS[sess_key] = sid
             except Exception:
                 pass
@@ -642,8 +646,9 @@ class AntigravityProvider:
                 _WARM_SESSIONS[sess_key] = standby
             return standby, True
 
+        epoch = _WARM_EPOCH
         session_id = await self._create_configured_session(client, argv)
-        if self._transport_factory is None:
+        if self._transport_factory is None and _WARM_EPOCH == epoch:
             _WARM_SESSIONS[sess_key] = session_id
         return session_id, True
 

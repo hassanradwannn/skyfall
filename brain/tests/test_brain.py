@@ -2699,3 +2699,57 @@ def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
         agy_mod.reset_warm_sessions()
 
     asyncio.run(_run_acp_rotation())
+
+    # 6. Double-Esc (including Windows `rust_double_escape`!) resets session AND immediately
+    #    pre-warms a fresh session in the background (while `disconnect` does NOT prewarm).
+    prewarm_calls: list[str] = []
+
+    class _PrewarmableProvider:
+        name = "fake:prewarm"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self, spec: str) -> None:
+            self._spec = spec
+            self.timing = StreamTiming()
+
+        async def prewarm(self) -> bool:
+            prewarm_calls.append(self._spec)
+            return True
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            yield "done\n"
+            self.timing.mark_done()
+
+    monkeypatch.setattr(loop_mod, "create_provider", lambda spec, _cfg: _PrewarmableProvider(spec))
+
+    async def _run_double_esc_prewarm():
+        async def emit(_e, _d):
+            pass
+
+        sky = SkyfallLoop(
+            config=Config(mode=ExecutionMode.DRIVE, provider="antigravity:hydrogen"),
+            emit=emit,
+            driver=CuaDriverBridge(dry_fallback=True),
+            frames=FrameRingBuffer(),
+        )
+        sky._session_history.append(Message("user", "old turn"))
+        await sky.cancel("rust_double_escape")
+        assert sky._session_history == []
+        assert sky._prewarm_task is not None
+        await asyncio.wait_for(sky._prewarm_task, timeout=1.0)
+        assert prewarm_calls == ["antigravity:hydrogen"]
+
+        await sky.cancel("double_escape")
+        assert sky._prewarm_task is not None
+        await asyncio.wait_for(sky._prewarm_task, timeout=1.0)
+        assert prewarm_calls == ["antigravity:hydrogen", "antigravity:hydrogen"]
+
+        # Disconnect resets session without spawning a new prewarm!
+        await sky.cancel("disconnect")
+        await asyncio.sleep(0.02)
+        assert len(prewarm_calls) == 2
+
+    asyncio.run(_run_double_esc_prewarm())

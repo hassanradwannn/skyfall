@@ -189,6 +189,9 @@ Rules:
 """
 
 
+_DOUBLE_ESC_REASONS = frozenset({"double_escape", "global_double_escape", "rust_double_escape"})
+
+
 class SkyfallLoop:
     """Manages one interactive Skyfall session."""
 
@@ -212,6 +215,7 @@ class SkyfallLoop:
         self.provider_spec: str = config.provider
         self._cancel_event = asyncio.Event()
         self._active_task: asyncio.Task[None] | None = None
+        self._prewarm_task: asyncio.Task[None] | None = None
         self._pending_confirms: dict[str, asyncio.Future[bool]] = {}
         self._pending_fg: dict[str, asyncio.Future[ForegroundGrant]] = {}
         self._session_fg_grant = False
@@ -456,16 +460,43 @@ class SkyfallLoop:
 
         return False
 
+    def _schedule_post_reset_prewarm(self) -> None:
+        """Immediately pre-warm a fresh provider session in the background after Esc × 2
+        so the next command launches with 0ms session/new latency."""
+        if self._prewarm_task and not self._prewarm_task.done():
+            self._prewarm_task.cancel()
+
+        spec = self.provider_spec
+
+        async def _warm() -> None:
+            try:
+                # Let any cancelled active turn unwind its `session/cancel` first.
+                await asyncio.sleep(0)
+                provider = create_provider(spec, self.config)
+                prewarm = getattr(provider, "prewarm", None)
+                if callable(prewarm):
+                    await prewarm()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+        try:
+            self._prewarm_task = asyncio.create_task(_warm())
+        except RuntimeError:
+            self._prewarm_task = None
+
     async def cancel(self, reason: str = "user") -> None:
         """Double-Esc / Emergency Stop: cancel everything running and return straight to Idle.
         When triggered by double-Esc (or disconnect), also resets session memory so the next
-        command starts a genuinely fresh session."""
+        command starts a genuinely fresh session — and on double-Esc immediately pre-warms a
+        fresh provider session in the background so Skyfall is ready the instant you call it again."""
         self._cancel_event.set()
         self._step_interrupt.set()
         self._last_cancel_reason = reason
         if self._current_goal or self.is_busy:
             self.last_run_summary = {
-                "status": "cancelled_by_user" if reason in ("double_escape", "global_double_escape", "bar_stop", "tray_stop", "escape", "preempted_by_user") else "cancelled",
+                "status": "cancelled_by_user" if reason in (*_DOUBLE_ESC_REASONS, "bar_stop", "tray_stop", "escape", "preempted_by_user") else "cancelled",
                 "reason": reason,
                 "goal": self._current_goal,
                 "replies": [],
@@ -491,8 +522,12 @@ class SkyfallLoop:
         self._pending_guide_renders.clear()
         if self._active_task and not self._active_task.done():
             self._active_task.cancel()
-        if reason in ("double_escape", "global_double_escape", "disconnect"):
+        if reason in _DOUBLE_ESC_REASONS or reason == "disconnect":
+            if self._prewarm_task and not self._prewarm_task.done():
+                self._prewarm_task.cancel()
             self.reset_session()
+            if reason in _DOUBLE_ESC_REASONS:
+                self._schedule_post_reset_prewarm()
         await self.emit("guide.clear", {})
         await self.emit("bubble.clear", {})
         await self.emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
