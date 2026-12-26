@@ -57,8 +57,46 @@ Skyfall stays strictly loopback-only (`127.0.0.1`). Normal voice/typed Skyfall c
 - `type "text"` · `press KEY[+KEY]` (e.g. `press Return`, `press ctrl+l`, `press cmd+t`)
 - `press #N` · `type #N "text"` · `open "App or URL"` · `monitor N` · `wait MS`
 
-### Supported `skyfall_guide` Annotations
-- `point X Y "label"` · `circle X Y R` · `arrow X1 Y1 X2 Y2` · `highlight X Y W H` · `monitor N` · `clear`
+### Supported `skyfall_guide` Demonstrations (Strictly Read-Only, `0..1000` Grid)
+
+All `skyfall_guide` calls are **100% read-only** (real mouse/keyboard stay untouched) and return a paint receipt (`render_id`, `rendered`, `monitor`). Choose the demonstration matching the user's need:
+
+- **Point at a single control:**
+  ```json
+  { "monitor": 1, "point": { "x": 860, "y": 42, "w": 95, "h": 28, "label": "Click Export PNG" } }
+  ```
+- **Demonstrate a box selection (nearest-corner animated marquee):**
+  ```json
+  { "monitor": 1, "box": { "x": 210, "y": 180, "w": 420, "h": 310, "start_corner": "auto", "label": "Drag to select these items" } }
+  ```
+- **Demonstrate dragging an item (curved arc + translucent silhouette ghost):**
+  ```json
+  {
+    "monitor": 1,
+    "drag": {
+      "from": { "x": 80, "y": 210, "w": 140, "h": 36 },
+      "to": { "x": 790, "y": 240, "w": 160, "h": 140 },
+      "label": "Drag hero-banner.png into Release Folder"
+    }
+  }
+  ```
+- **Ordered multi-target sequence (numbered `1..N` badges + Cloud Cursor visits in order):**
+  ```json
+  {
+    "monitor": 1,
+    "sequence": {
+      "targets": [
+        { "x": 80, "y": 255, "w": 140, "h": 34, "label": "Select logo" },
+        { "x": 800, "y": 730, "w": 145, "h": 30, "label": "Enable 2x" },
+        { "x": 800, "y": 820, "w": 145, "h": 34, "label": "Publish" }
+      ],
+      "caption": "1. Select logo -> 2. Enable 2x -> 3. Publish"
+    }
+  }
+  ```
+- **Unordered / legacy DSL marks & clear:**
+  `annotations: ["circle 500 320 45", "arrow 300 200 480 310", "highlight 200 180 140 40"]` or `annotations: ["clear"]`.
+- **Walkthroughs & user-drawn mouse circles:** For multi-step procedures where later controls appear after a menu/dialog opens, guide **one visible step at a time**, wait for the user's progress signal, then call `skyfall_observe` again before showing Step 2. Check `recent_circle` in `skyfall_observe` / `skyfall_status` (12s TTL, active-window scoped) to resolve spatial references like *"this"* or *"these"*.
 
 ---
 

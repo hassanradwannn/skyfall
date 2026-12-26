@@ -195,20 +195,120 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "skyfall_guide",
         "description": (
-            "Draw non-clicking visual Guide Mode annotations on Skyfall's always-on-top overlay without "
-            "moving/clicking the user's cursor. Supported lines: `point X Y \"label\"`, `circle X Y R`, "
-            "`arrow X1 Y1 X2 Y2`, `highlight X Y W H`, `monitor N`, `clear`."
+            "Draw read-only visual Guide Mode demonstrations and annotations on Skyfall's click-through "
+            "overlay without sending any OS mouse or keyboard input. All coordinates use normalized 0..1000 "
+            "monitor space (coord_space='grid_1000'). Supports both structured demonstrations (`point`, "
+            "`box` animated selection marquee, `drag` curved ghost demonstration, `sequence` ordered numbered "
+            "targets visited by Cloud Cursor) AND legacy DSL `annotations` lines (`point`, `box`, `drag_demo`, "
+            "`seq`, `circle`, `arrow`, `highlight`, `monitor N`, `clear`). Returns a render receipt (`render_id`, "
+            "`rendered`, `monitor`) confirming overlay paint."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "monitor": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional 1-based target monitor index (default: current active monitor).",
+                },
+                "clear_first": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Clear previous Guide marks before drawing a structured demonstration (default true).",
+                },
+                "duration_ms": {
+                    "type": "integer",
+                    "minimum": 1500,
+                    "maximum": 30000,
+                    "default": 8500,
+                    "description": "How long to keep the demonstration visible before auto-clearing (default 8500ms).",
+                },
+                "point": {
+                    "type": "object",
+                    "description": "Point Cloud Cursor at one control with a target frame and optional short label (0..1000 grid or #N element).",
+                    "properties": {
+                        "x": {"type": "number"},
+                        "y": {"type": "number"},
+                        "w": {"type": "number"},
+                        "h": {"type": "number"},
+                        "element": {"type": "string", "description": "Optional fresh accessibility ref like '#5'."},
+                        "label": {"type": "string"},
+                    },
+                },
+                "box": {
+                    "type": "object",
+                    "description": "Demonstrate a rubber-band box selection over a target rectangle (0..1000 grid).",
+                    "properties": {
+                        "x": {"type": "number"},
+                        "y": {"type": "number"},
+                        "w": {"type": "number"},
+                        "h": {"type": "number"},
+                        "start_corner": {
+                            "type": "string",
+                            "enum": ["auto", "tl", "tr", "bl", "br"],
+                            "default": "auto",
+                            "description": "Corner to start dragging from ('auto' picks corner nearest current cursor).",
+                        },
+                        "label": {"type": "string"},
+                    },
+                    "required": ["x", "y", "w", "h"],
+                },
+                "drag": {
+                    "type": "object",
+                    "description": "Demonstrate dragging an item from `from` rect to `to` rect with a translucent silhouette ghost (0..1000 grid).",
+                    "properties": {
+                        "from": {
+                            "type": "object",
+                            "properties": {
+                                "x": {"type": "number"},
+                                "y": {"type": "number"},
+                                "w": {"type": "number"},
+                                "h": {"type": "number"},
+                                "element": {"type": "string"},
+                            },
+                        },
+                        "to": {
+                            "type": "object",
+                            "properties": {
+                                "x": {"type": "number"},
+                                "y": {"type": "number"},
+                                "w": {"type": "number"},
+                                "h": {"type": "number"},
+                                "element": {"type": "string"},
+                            },
+                        },
+                        "label": {"type": "string"},
+                    },
+                    "required": ["from", "to"],
+                },
+                "sequence": {
+                    "type": "object",
+                    "description": "Highlight an ordered list of targets with numbered badges (1..N) and sequential Cloud Cursor visits (0..1000 grid or #N).",
+                    "properties": {
+                        "targets": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "x": {"type": "number"},
+                                    "y": {"type": "number"},
+                                    "w": {"type": "number"},
+                                    "h": {"type": "number"},
+                                    "element": {"type": "string"},
+                                    "label": {"type": "string"},
+                                },
+                            },
+                        },
+                        "caption": {"type": "string"},
+                    },
+                    "required": ["targets"],
+                },
                 "annotations": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Guide Mode drawing commands in 0..1000 grid coordinates.",
-                }
+                    "description": "Legacy/unordered Guide DSL commands (`point`, `circle`, `arrow`, `highlight`, `box`, `drag_demo`, `seq`, `monitor N`, `clear`).",
+                },
             },
-            "required": ["annotations"],
         },
     },
     {
@@ -300,9 +400,26 @@ async def dispatch_mcp_tool(loop: Any, name: str, args: dict[str, Any]) -> dict[
             return _pack_tool_result(res, is_error=not res.get("ok", False))
 
         if name == "skyfall_guide":
+            mon_raw = args.get("monitor")
+            mon = int(mon_raw) if mon_raw is not None else None
             raw_ann = args.get("annotations")
-            lines = [str(x) for x in raw_ann] if isinstance(raw_ann, list) else []
-            res = await loop.draw_guide_annotations(lines)
+            lines = [str(x) for x in raw_ann] if isinstance(raw_ann, list) else None
+            point_arg = args.get("point") if isinstance(args.get("point"), dict) else None
+            box_arg = args.get("box") if isinstance(args.get("box"), dict) else None
+            drag_arg = args.get("drag") if isinstance(args.get("drag"), dict) else None
+            seq_arg = args.get("sequence") if isinstance(args.get("sequence"), dict) else None
+            dur_raw = args.get("duration_ms", 8500)
+            dur_ms = int(dur_raw) if dur_raw is not None else 8500
+            res = await loop.run_guide_demo(
+                annotations=lines,
+                point=point_arg,
+                box=box_arg,
+                drag=drag_arg,
+                sequence=seq_arg,
+                monitor=mon,
+                clear_first=bool(args.get("clear_first", True)),
+                duration_ms=dur_ms,
+            )
             return _pack_tool_result(res, is_error=not res.get("ok", False))
 
         if name == "skyfall_set_mode":

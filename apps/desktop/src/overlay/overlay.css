@@ -216,6 +216,120 @@ body,
   z-index: 35;
 }
 
+/* Skyfall Guide Mode Demonstrations (Point, Box Marquee, Drag Ghost, Ordered 1..N) */
+.sf-guide-march {
+  stroke-dasharray: 7 7;
+  animation: sf-guide-marching 0.9s linear infinite;
+}
+
+.sf-guide-pulse {
+  animation: sf-guide-ring-pulse 1.8s ease-in-out infinite;
+}
+
+.sf-guide-ripple {
+  fill: none;
+  stroke: #a8d4ff;
+  animation: sf-guide-ripple-out 620ms ease-out forwards;
+}
+
+.sf-guide-chip {
+  position: fixed;
+  max-width: 280px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: rgba(8, 9, 11, 0.94);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(168, 212, 255, 0.28);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.56);
+  color: #f4f5f7;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  z-index: 46;
+  pointer-events: none;
+  animation: sf-bubble-in 150ms ease-out;
+}
+
+.sf-guide-badge {
+  position: fixed;
+  transform: translate(-50%, -50%);
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 7px;
+  background: #121316;
+  color: #f4f5f7;
+  border: 1.5px solid #2d7ff9;
+  font-size: 12px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.52);
+  z-index: 38;
+  pointer-events: none;
+  transition: transform 170ms ease, background-color 170ms ease, box-shadow 170ms ease;
+}
+
+.sf-guide-badge.active {
+  background: #2d7ff9;
+  border-color: #a8d4ff;
+  box-shadow: 0 0 14px rgba(45, 127, 249, 0.85);
+  transform: translate(-50%, -50%) scale(1.14);
+}
+
+.sf-status-pill.pill-above {
+  top: -34px;
+}
+
+.sf-status-pill.pill-left {
+  left: auto;
+  right: 6px;
+  transform: none;
+}
+
+@keyframes sf-guide-marching {
+  to {
+    stroke-dashoffset: -28;
+  }
+}
+
+@keyframes sf-guide-ring-pulse {
+  0%,
+  100% {
+    stroke-opacity: 0.94;
+    filter: drop-shadow(0 0 6px rgba(45, 127, 249, 0.55));
+  }
+  50% {
+    stroke-opacity: 0.54;
+    filter: drop-shadow(0 0 11px rgba(168, 212, 255, 0.72));
+  }
+}
+
+@keyframes sf-guide-ripple-out {
+  from {
+    r: 5;
+    opacity: 0.9;
+    stroke-width: 2.2;
+  }
+  to {
+    r: 22;
+    opacity: 0;
+    stroke-width: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sf-guide-march,
+  .sf-guide-pulse,
+  .sf-guide-ripple,
+  .sf-guide-chip,
+  .sf-click-ripple {
+    animation: none !important;
+  }
+}
+
 @keyframes sf-bubble-in {
   from {
     opacity: 0;

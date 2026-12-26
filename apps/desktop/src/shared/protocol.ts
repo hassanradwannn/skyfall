@@ -134,6 +134,36 @@ export interface GuideInk {
   createdAt: number;
 }
 
+export interface GuideRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface GuideSeqTarget extends GuideRect {
+  number: number;
+  label?: string;
+}
+
+export interface GuideDemo {
+  render_id: string;
+  shape: "point" | "box" | "drag" | "sequence";
+  pace: CursorPace;
+  duration_ms: number;
+  monitor: number;
+  start_x: number;
+  start_y: number;
+  target?: GuideRect;
+  rect?: GuideRect;
+  start_corner?: "auto" | "tl" | "tr" | "bl" | "br";
+  from?: GuideRect;
+  to?: GuideRect;
+  targets?: GuideSeqTarget[];
+  label?: string;
+  caption?: string;
+}
+
 export interface SomPoint {
   index: number;
   x: number;

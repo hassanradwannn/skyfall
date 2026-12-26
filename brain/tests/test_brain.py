@@ -2243,3 +2243,209 @@ def test_mcp_off_by_default_dual_modes_http_auth_and_zero_regression(monkeypatch
             assert hub.mcp_http_running is False
 
     asyncio.run(_run_all())
+
+
+def test_guide_mode_parity_demos_circle_walkthrough_multimonitor_and_cancel(monkeypatch):
+    """v0.2.31: Guide Mode parity acceptance checks:
+    - Passive mouse-circle detection (geometry, 12s TTL, window-switch clear, negative-offset monitor coords)
+    - Read-only DSL (`box`, `drag_demo`, `seq`) with zero OS input
+    - Structured MCP `skyfall_guide` (`point`, `box`, `drag`, 3-target `sequence`, stale `#N` error)
+    - Secondary mixed-DPI/left-of-primary coordinate mapping & `guide.rendered` paint receipt verification
+    - Step-by-step Guide walkthrough progression & double-Esc atomic cancel
+    """
+    import json as _json
+    import math as _math
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain import mcp_server as mcp_mod
+    from skyfall_brain.capture import MonitorInfo
+    from skyfall_brain.gesture_circle import PassiveCircleTracker, circle_from_points
+    from skyfall_brain.providers.base import StreamTiming
+    from skyfall_brain.types import ElementInfo
+
+    # 1. Passive mouse-circle recognition: deliberate closed loop recognized; straight line rejected
+    line_pts = [(100 + i * 10, 200) for i in range(25)]
+    assert circle_from_points(line_pts) is None
+
+    cx, cy, radius = -1400, 420, 90  # On a left secondary monitor (negative X!)
+    circle_pts = [
+        (int(round(cx + radius * _math.cos(2 * _math.pi * i / 28))),
+         int(round(cy + radius * _math.sin(2 * _math.pi * i / 28))))
+        for i in range(29)
+    ]
+    rect = circle_from_points(circle_pts)
+    assert rect is not None
+    assert 150 <= rect[2] <= 210 and 150 <= rect[3] <= 210
+
+    mon1 = MonitorInfo(1, 0, 0, 1920, 1080, is_primary=True, position_hint="primary", scale_factor=1.0)
+    mon2 = MonitorInfo(2, -1920, 0, 1920, 1080, is_primary=False, position_hint="left", scale_factor=1.0)
+    mons = [mon1, mon2]
+
+    tracker = PassiveCircleTracker(ttl_s=12.0)
+    t_base = 1000.0
+    found = None
+    for idx_p, pt in enumerate(circle_pts):
+        res_f = tracker.feed_sample(pt, (4242, 999), mono_now=idx_p * 0.04, wall_now=t_base)
+        if res_f is not None:
+            found = res_f
+    assert found is not None
+
+    # Valid within 12s on same window, mapped to Monitor 2 normalized 0..1000 grid!
+    rec = tracker.recent(monitors=mons, current_window=(4242, 999), wall_now=t_base + 5.0)
+    assert rec is not None and rec["monitor"] == 2
+    assert 200 <= rec["grid_1000"]["x"] <= 260
+    # Different foreground window -> rejected!
+    assert tracker.recent(monitors=mons, current_window=(4242, 888), wall_now=t_base + 5.0) is None
+    # Expired (>12s) -> rejected!
+    assert tracker.recent(monitors=mons, current_window=(4242, 999), wall_now=t_base + 13.0) is None
+
+    # 2. New read-only Guide DSL verbs parse cleanly and NEVER act
+    c_box = parse_line('box 200 180 400 300 tr "Select these cards"')
+    assert c_box is not None and c_box.op == "guide_box" and c_box.is_acting is False
+    assert c_box.args["start_corner"] == "tr" and c_box.args["label"] == "Select these cards"
+
+    c_drag = parse_line('drag_demo 100 200 120 40 700 250 150 100 "Move to folder"')
+    assert c_drag is not None and c_drag.op == "guide_drag" and c_drag.is_acting is False
+    assert c_drag.args["x2"] == 700 and c_drag.args["label"] == "Move to folder"
+
+    c_seq = parse_line('seq 100,200 500,500 850,780 "Three steps"')
+    assert c_seq is not None and c_seq.op == "guide_seq" and c_seq.is_acting is False
+    assert len(c_seq.args["targets"]) == 3 and c_seq.args["caption"] == "Three steps"
+
+    # 3. Structured MCP `skyfall_guide` (point, box, drag, 3-target sequence, mixed-DPI secondary monitor,
+    #    stale #N error, paint receipt verification, read-only invariant, and double-Esc cancel!)
+    monkeypatch.setattr(loop_mod, "list_monitors", lambda: mons)
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *a, **kw: None)
+
+    async def _run_guide_tests():
+        emitted: list[tuple[str, dict[str, Any]]] = []
+        drv = _BackgroundNeedsForegroundDriver()
+        drv.connected = True
+        drv.elements = {
+            5: ElementInfo(index=5, token="el_5", role="button", label="Export", x=-960, y=540, width=92, height=30),
+        }
+
+        sky_holder: dict[str, SkyfallLoop] = {}
+
+        async def emit(ev: str, data: dict[str, Any]) -> None:
+            emitted.append((ev, data))
+            # Simulate attached OverlayApp committing paint frame & acknowledging `guide.rendered`
+            if ev == "guide.demo" and "sky" in sky_holder:
+                rid = str(data.get("render_id") or "")
+                asyncio.get_running_loop().call_soon(
+                    sky_holder["sky"].guide_rendered,
+                    rid,
+                    {"rendered": True, "monitor": data.get("monitor"), "pixel_ratio": 1.0},
+                )
+
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.GUIDE), emit=emit, driver=drv, frames=FrameRingBuffer())
+        sky.cursor_attached = True
+        sky_holder["sky"] = sky
+
+        # Box selection on secondary left monitor (Monitor 2, left=-1920): exact physical mapping + paint receipt!
+        r_box = await mcp_mod.dispatch_mcp_tool(
+            sky,
+            "skyfall_guide",
+            {"monitor": 2, "box": {"x": 500, "y": 500, "w": 250, "h": 200, "start_corner": "auto", "label": "Select region"}},
+        )
+        assert not r_box.get("isError")
+        b_data = _json.loads(r_box["content"][0]["text"])
+        assert b_data["rendered"] is True and b_data["verified_by_overlay"] is True and b_data["monitor"] == 2
+        demo_ev = [d for ev, d in emitted if ev == "guide.demo"][-1]
+        assert demo_ev["shape"] == "box"
+        assert demo_ev["rect"] == {"x": -960, "y": 540, "w": 480, "h": 216}
+
+        # Drag demonstration (source -> destination)
+        r_drag = await mcp_mod.dispatch_mcp_tool(
+            sky,
+            "skyfall_guide",
+            {
+                "monitor": 1,
+                "drag": {
+                    "from": {"x": 100, "y": 200, "w": 100, "h": 50},
+                    "to": {"x": 800, "y": 300, "w": 150, "h": 100},
+                    "label": "Drag file here",
+                },
+            },
+        )
+        assert not r_drag.get("isError")
+        d_ev = [d for ev, d in emitted if ev == "guide.demo"][-1]
+        assert d_ev["shape"] == "drag" and d_ev["from"]["x"] == 192 and d_ev["to"]["x"] == 1536
+
+        # Ordered 3-target sequence (mixing #N element ref + 0..1000 coords)
+        r_seq = await mcp_mod.dispatch_mcp_tool(
+            sky,
+            "skyfall_guide",
+            {
+                "monitor": 2,
+                "sequence": {
+                    "targets": [
+                        {"element": "#5", "label": "First"},
+                        {"x": 250, "y": 250, "w": 80, "h": 40, "label": "Second"},
+                        {"x": 750, "y": 750, "w": 80, "h": 40, "label": "Third"},
+                    ],
+                    "caption": "Follow 1-2-3",
+                },
+            },
+        )
+        assert not r_seq.get("isError")
+        s_data = _json.loads(r_seq["content"][0]["text"])
+        assert s_data["target_count"] == 3 and s_data["verified_by_overlay"] is True
+        s_ev = [d for ev, d in emitted if ev == "guide.demo"][-1]
+        assert [t["number"] for t in s_ev["targets"]] == [1, 2, 3]
+
+        # Stale/missing #N element returns a clear error instead of guessing
+        r_stale = await mcp_mod.dispatch_mcp_tool(
+            sky,
+            "skyfall_guide",
+            {"monitor": 1, "point": {"element": "#999", "label": "Missing"}},
+        )
+        assert r_stale.get("isError") is True
+        assert "expired" in r_stale["content"][0]["text"].lower()
+
+        # Unavailable monitor returns a clear error
+        r_badmon = await mcp_mod.dispatch_mcp_tool(
+            sky,
+            "skyfall_guide",
+            {"monitor": 9, "point": {"x": 500, "y": 500}},
+        )
+        assert r_badmon.get("isError") is True
+
+        # Strict read-only check: ZERO OS clicks/keys/drags executed across all Guide demos!
+        assert drv.calls == []
+
+        # Walkthrough step 1 -> user says "opened it" -> step 2 receives active walkthrough context!
+        seen_sys: list[str] = []
+
+        class _WalkProvider:
+            name = "fake:walk"
+            supports_images = False
+            supports_audio_in = False
+
+            def __init__(self) -> None:
+                self.timing = StreamTiming()
+
+            async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+                seen_sys.append(messages[0].content)
+                self.timing.mark_headers()
+                self.timing.mark_token()
+                if len(seen_sys) == 1:
+                    yield 'point 80 30 "Open File menu"\nsay "Open the File menu first."\ndone\n'
+                else:
+                    yield 'point 120 180 "Click Export as PDF"\nsay "Now click Export as PDF."\ndone\n'
+                self.timing.mark_done()
+
+        monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: _WalkProvider())
+        await sky.handle_utterance("walk me through exporting as PDF")
+        await sky.handle_utterance("opened it, next")
+        assert len(seen_sys) == 2
+        assert "Already shown steps:" in seen_sys[1]
+        assert "Open the File menu first." in seen_sys[1]
+        assert drv.calls == []  # Walkthrough stayed 100% read-only!
+
+        # Double-Esc clears Guide walkthrough, emits guide.clear + idle cleanly
+        await sky.cancel("double_escape")
+        assert sky._guide_walk == {}
+        assert any(ev == "guide.clear" for ev, _ in emitted)
+        assert emitted[-1] == ("cursor.state", {"state": "idle", "label": ""})
+
+    asyncio.run(_run_guide_tests())

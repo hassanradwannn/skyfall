@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CloudCursor } from "./CloudCursor";
 import { createFlight, sampleFlight, type CursorPace, type FlightPath, type Point } from "../shared/motion";
-import type { BrainEnvelope, CursorState, GuideInk, SomPoint } from "../shared/protocol";
+import type { BrainEnvelope, CursorState, GuideDemo, GuideInk, GuideRect, SomPoint } from "../shared/protocol";
 
 interface ClickRipple {
   id: number;
@@ -12,13 +12,88 @@ interface ClickRipple {
   y: number;
 }
 
+interface GuideFrameState {
+  renderId: string;
+  shape: GuideDemo["shape"];
+  /** Animated marquee rectangle in OS physical pixels (for `box`) */
+  marquee?: { x: number; y: number; w: number; h: number; anchorX: number; anchorY: number; endX?: number; endY?: number; done: boolean };
+  /** Animated drag ghost + curved path in OS physical pixels (for `drag`) */
+  drag?: {
+    from: GuideRect;
+    to: GuideRect;
+    srcX: number;
+    srcY: number;
+    midX: number;
+    midY: number;
+    dstX: number;
+    dstY: number;
+    ghostX: number;
+    ghostY: number;
+    ghostOpacity: number;
+    released: boolean;
+  };
+  /** Ordered sequence active step index (for `sequence`) */
+  seqActiveIdx?: number;
+  seqDone?: boolean;
+  /** Arrival ripple for `point` */
+  pointArrived?: boolean;
+  pointTip?: Point;
+  /** Short edge-clamped Guide label chip anchor (physical pixels) */
+  chipText?: string;
+  chipAnchor?: GuideRect;
+}
+
+function smoothstep(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return c * c * (3 - 2 * c);
+}
+
+function paceMultiplier(pace: CursorPace): number {
+  return pace === "deliberate" ? 1.4 : pace === "fastest" ? 0.58 : 1.0;
+}
+
+function pickBoxCorners(
+  start: Point,
+  rect: GuideRect,
+  explicit: GuideDemo["start_corner"],
+): [Point, Point] {
+  const pad = 4;
+  const l = rect.x - pad;
+  const t = rect.y - pad;
+  const r = rect.x + rect.w + pad;
+  const b = rect.y + rect.h + pad;
+  if (explicit === "tl") return [{ x: l, y: t }, { x: r, y: b }];
+  if (explicit === "tr") return [{ x: r, y: t }, { x: l, y: b }];
+  if (explicit === "bl") return [{ x: l, y: b }, { x: r, y: t }];
+  if (explicit === "br") return [{ x: r, y: b }, { x: l, y: t }];
+  const corners: Point[] = [
+    { x: l, y: t },
+    { x: r, y: t },
+    { x: l, y: b },
+    { x: r, y: b },
+  ];
+  const anchor = corners.reduce((best, c) =>
+    Math.hypot(c.x - start.x, c.y - start.y) < Math.hypot(best.x - start.x, best.y - start.y) ? c : best,
+  );
+  const opposite: Point = {
+    x: anchor.x === l ? r : l,
+    y: anchor.y === t ? b : t,
+  };
+  return [anchor, opposite];
+}
+
+function prefersReducedMotion(): boolean {
+  try {
+    return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+  } catch {
+    return false;
+  }
+}
+
 export const OverlayApp: React.FC = () => {
   const [cursorState, setCursorState] = useState<CursorState>("idle");
   const [statusLabel, setStatusLabel] = useState<string>("");
-  const [pos, setPos] = useState<Point>({
-    x: 240,
-    y: 210,
-  });
+  const [pos, setPos] = useState<Point>({ x: 240, y: 210 });
   const [angleDeg, setAngleDeg] = useState(0);
   const [clicking, setClicking] = useState(false);
   const [parked, setParked] = useState(false);
@@ -30,8 +105,10 @@ export const OverlayApp: React.FC = () => {
   const [bubbleStreaming, setBubbleStreaming] = useState(false);
   const [transcriptText, setTranscriptText] = useState("");
 
-  // Guide ink & Set-of-Mark numbers
+  // Guide ink, rich Guide demonstrations, & Set-of-Mark numbers
   const [inks, setInks] = useState<GuideInk[]>([]);
+  const [guideDemo, setGuideDemo] = useState<GuideDemo | null>(null);
+  const [guideFrame, setGuideFrame] = useState<GuideFrameState | null>(null);
   const [somPoints, setSomPoints] = useState<SomPoint[]>([]);
   const [ripples, setRipples] = useState<ClickRipple[]>([]);
   const [offset, setOffset] = useState<[number, number] | null>(null);
@@ -40,17 +117,46 @@ export const OverlayApp: React.FC = () => {
   const posRef = useRef<Point>(pos);
   const flightRef = useRef<{ path: FlightPath; moveId: string | null } | null>(null);
   const rafIdRef = useRef<number>(0);
+  const guideRafRef = useRef<number>(0);
+  const guideEpochRef = useRef<number>(0);
+  const guideClearTimerRef = useRef<number | null>(null);
   const cursorStateRef = useRef<CursorState>(cursorState);
   const bubbleFadeTimer = useRef<number | null>(null);
+  const offsetRef = useRef<[number, number] | null>(offset);
 
   useEffect(() => {
     cursorStateRef.current = cursorState;
   }, [cursorState]);
 
+  useEffect(() => {
+    offsetRef.current = offset;
+  }, [offset]);
+
   const stopFlightLoop = () => {
     if (rafIdRef.current) {
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = 0;
+    }
+  };
+
+  const stopGuideDemoLoop = (resetCursorIfGuide = false) => {
+    guideEpochRef.current += 1;
+    if (guideRafRef.current) {
+      cancelAnimationFrame(guideRafRef.current);
+      guideRafRef.current = 0;
+    }
+    if (guideClearTimerRef.current !== null) {
+      window.clearTimeout(guideClearTimerRef.current);
+      guideClearTimerRef.current = null;
+    }
+    setGuideDemo(null);
+    setGuideFrame(null);
+    setClicking(false);
+    if (resetCursorIfGuide) {
+      setParked(false);
+      setAngleDeg(0);
+      setCursorState("idle");
+      setStatusLabel("");
     }
   };
 
@@ -78,20 +184,384 @@ export const OverlayApp: React.FC = () => {
     rafIdRef.current = requestAnimationFrame(tick);
   };
 
+  const startGuideDemo = (demo: GuideDemo) => {
+    stopFlightLoop();
+    flightRef.current = null;
+    stopGuideDemoLoop(false);
+    const epoch = guideEpochRef.current;
+    const reduced = prefersReducedMotion();
+    const pMult = paceMultiplier(demo.pace || "balanced");
+    const t0 = performance.now();
+    const startPt: Point = { x: demo.start_x, y: demo.start_y };
+
+    setGuideDemo(demo);
+    setParked(true);
+    setCursorState("working");
+    setStatusLabel(
+      demo.shape === "box"
+        ? "Select"
+        : demo.shape === "drag"
+          ? "Drag"
+          : demo.shape === "sequence"
+            ? "Guide"
+            : "Guide",
+    );
+
+    const scheduleAutoClear = (afterMs: number) => {
+      guideClearTimerRef.current = window.setTimeout(() => {
+        if (guideEpochRef.current !== epoch) return;
+        stopGuideDemoLoop(true);
+      }, Math.max(1500, afterMs));
+    };
+
+    if (demo.shape === "point" && demo.target) {
+      const target = demo.target;
+      const tip: Point = { x: target.x + target.w * 0.55, y: target.y + target.h * 0.65 };
+      const flight = createFlight(startPt, tip, demo.pace || "balanced", t0);
+      const tick = (now: number) => {
+        if (guideEpochRef.current !== epoch) return;
+        const s = reduced ? { point: tip, angleDeg: 0, done: true } : sampleFlight(flight, now);
+        posRef.current = s.point;
+        setPos(s.point);
+        setAngleDeg(s.angleDeg);
+        setGuideFrame({
+          renderId: demo.render_id,
+          shape: "point",
+          pointArrived: s.done,
+          pointTip: tip,
+          chipText: demo.label || "",
+          chipAnchor: target,
+        });
+        if (!s.done) {
+          guideRafRef.current = requestAnimationFrame(tick);
+        } else {
+          guideRafRef.current = 0;
+          scheduleAutoClear(demo.duration_ms || 8500);
+        }
+      };
+      guideRafRef.current = requestAnimationFrame(tick);
+      return;
+    }
+
+    if (demo.shape === "box" && demo.rect) {
+      const rect = demo.rect;
+      const [cornerA, cornerB] = pickBoxCorners(startPt, rect, demo.start_corner || "auto");
+      const approach = createFlight(startPt, cornerA, demo.pace || "balanced", t0);
+      const dragDur = 760 * pMult;
+      const tick = (now: number) => {
+        if (guideEpochRef.current !== epoch) return;
+        if (reduced) {
+          const x = Math.min(cornerA.x, cornerB.x);
+          const y = Math.min(cornerA.y, cornerB.y);
+          const w = Math.abs(cornerB.x - cornerA.x);
+          const h = Math.abs(cornerB.y - cornerA.y);
+          posRef.current = cornerB;
+          setPos(cornerB);
+          setAngleDeg(0);
+          setClicking(false);
+          setGuideFrame({
+            renderId: demo.render_id,
+            shape: "box",
+            marquee: { x, y, w, h, anchorX: cornerA.x, anchorY: cornerA.y, endX: cornerB.x, endY: cornerB.y, done: true },
+            chipText: demo.label || "",
+            chipAnchor: { x, y, w, h },
+          });
+          scheduleAutoClear(demo.duration_ms || 8500);
+          return;
+        }
+        const a = sampleFlight(approach, now);
+        if (!a.done) {
+          posRef.current = a.point;
+          setPos(a.point);
+          setAngleDeg(a.angleDeg);
+          setClicking(false);
+          setGuideFrame({
+            renderId: demo.render_id,
+            shape: "box",
+            marquee: { x: cornerA.x, y: cornerA.y, w: 0, h: 0, anchorX: cornerA.x, anchorY: cornerA.y, done: false },
+            chipText: demo.label || "",
+            chipAnchor: rect,
+          });
+          guideRafRef.current = requestAnimationFrame(tick);
+          return;
+        }
+        const dragStart = approach.startTime + approach.durationMs + 85;
+        const p = smoothstep((now - dragStart) / dragDur);
+        const cx = cornerA.x + (cornerB.x - cornerA.x) * p;
+        const cy = cornerA.y + (cornerB.y - cornerA.y) * p;
+        const bx = Math.min(cornerA.x, cx);
+        const by = Math.min(cornerA.y, cy);
+        const bw = Math.max(2, Math.abs(cx - cornerA.x));
+        const bh = Math.max(2, Math.abs(cy - cornerA.y));
+        posRef.current = { x: cx, y: cy };
+        setPos(posRef.current);
+        setAngleDeg(0);
+        setClicking(p < 1);
+        setStatusLabel(p < 1 ? "Select" : "Guide");
+        setGuideFrame({
+          renderId: demo.render_id,
+          shape: "box",
+          marquee: {
+            x: bx,
+            y: by,
+            w: bw,
+            h: bh,
+            anchorX: cornerA.x,
+            anchorY: cornerA.y,
+            endX: p >= 1 ? cornerB.x : undefined,
+            endY: p >= 1 ? cornerB.y : undefined,
+            done: p >= 1,
+          },
+          chipText: demo.label || "",
+          chipAnchor: rect,
+        });
+        if (p < 1) {
+          guideRafRef.current = requestAnimationFrame(tick);
+        } else {
+          guideRafRef.current = 0;
+          setClicking(false);
+          scheduleAutoClear(demo.duration_ms || 8500);
+        }
+      };
+      guideRafRef.current = requestAnimationFrame(tick);
+      return;
+    }
+
+    if (demo.shape === "drag" && demo.from && demo.to) {
+      const from = demo.from;
+      const to = demo.to;
+      const srcC: Point = { x: from.x + from.w * 0.5, y: from.y + from.h * 0.5 };
+      const dstC: Point = { x: to.x + to.w * 0.5, y: to.y + to.h * 0.5 };
+      const dist = Math.hypot(dstC.x - srcC.x, dstC.y - srcC.y);
+      const lift = Math.min(90, Math.max(36, dist * 0.16));
+      const mid: Point = { x: (srcC.x + dstC.x) * 0.5, y: Math.min(srcC.y, dstC.y) - lift };
+      const approach = createFlight(startPt, srcC, demo.pace || "balanced", t0);
+      const carryDur = Math.min(1300, Math.max(580, (620 + dist * 0.42) * pMult));
+      const unionRect: GuideRect = {
+        x: Math.min(from.x, to.x),
+        y: Math.min(from.y, to.y),
+        w: Math.max(from.x + from.w, to.x + to.w) - Math.min(from.x, to.x),
+        h: Math.max(from.y + from.h, to.y + to.h) - Math.min(from.y, to.y),
+      };
+
+      const quad = (t: number): Point => {
+        const u = 1 - t;
+        return {
+          x: u * u * srcC.x + 2 * u * t * mid.x + t * t * dstC.x,
+          y: u * u * srcC.y + 2 * u * t * mid.y + t * t * dstC.y,
+        };
+      };
+
+      const tick = (now: number) => {
+        if (guideEpochRef.current !== epoch) return;
+        if (reduced) {
+          posRef.current = dstC;
+          setPos(dstC);
+          setAngleDeg(0);
+          setClicking(false);
+          setStatusLabel("Drop");
+          setGuideFrame({
+            renderId: demo.render_id,
+            shape: "drag",
+            drag: {
+              from,
+              to,
+              srcX: srcC.x,
+              srcY: srcC.y,
+              midX: mid.x,
+              midY: mid.y,
+              dstX: dstC.x,
+              dstY: dstC.y,
+              ghostX: dstC.x,
+              ghostY: dstC.y,
+              ghostOpacity: 0.18,
+              released: true,
+            },
+            chipText: demo.label || "",
+            chipAnchor: unionRect,
+          });
+          scheduleAutoClear(demo.duration_ms || 8500);
+          return;
+        }
+        const a = sampleFlight(approach, now);
+        if (!a.done) {
+          posRef.current = a.point;
+          setPos(a.point);
+          setAngleDeg(a.angleDeg);
+          setClicking(false);
+          setStatusLabel("Guide");
+          setGuideFrame({
+            renderId: demo.render_id,
+            shape: "drag",
+            drag: {
+              from,
+              to,
+              srcX: srcC.x,
+              srcY: srcC.y,
+              midX: mid.x,
+              midY: mid.y,
+              dstX: dstC.x,
+              dstY: dstC.y,
+              ghostX: srcC.x,
+              ghostY: srcC.y,
+              ghostOpacity: 0,
+              released: false,
+            },
+            chipText: demo.label || "",
+            chipAnchor: unionRect,
+          });
+          guideRafRef.current = requestAnimationFrame(tick);
+          return;
+        }
+        const carryStart = approach.startTime + approach.durationMs + 120;
+        const rawP = Math.max(0, Math.min(1, (now - carryStart) / carryDur));
+        const p = smoothstep(rawP);
+        const pt = quad(p);
+        const carrying = rawP > 0 && rawP < 1;
+        posRef.current = pt;
+        setPos(pt);
+        setAngleDeg(carrying ? (dstC.x >= srcC.x ? 6 : -6) : 0);
+        setClicking(carrying);
+        setStatusLabel(carrying ? "Drag" : rawP >= 1 ? "Release" : "Pick up");
+        setGuideFrame({
+          renderId: demo.render_id,
+          shape: "drag",
+          drag: {
+            from,
+            to,
+            srcX: srcC.x,
+            srcY: srcC.y,
+            midX: mid.x,
+            midY: mid.y,
+            dstX: dstC.x,
+            dstY: dstC.y,
+            ghostX: pt.x,
+            ghostY: pt.y,
+            ghostOpacity: rawP >= 1 ? 0.14 : 0.34,
+            released: rawP >= 1,
+          },
+          chipText: demo.label || "",
+          chipAnchor: unionRect,
+        });
+        if (rawP < 1) {
+          guideRafRef.current = requestAnimationFrame(tick);
+        } else {
+          guideRafRef.current = 0;
+          setClicking(false);
+          scheduleAutoClear(demo.duration_ms || 8500);
+        }
+      };
+      guideRafRef.current = requestAnimationFrame(tick);
+      return;
+    }
+
+    if (demo.shape === "sequence" && demo.targets && demo.targets.length > 0) {
+      const targets = demo.targets;
+      const pts: Point[] = targets.map((t) => ({ x: t.x + t.w * 0.55, y: t.y + t.h * 0.6 }));
+      const segPause = 340 * pMult;
+      const flights: FlightPath[] = [];
+      let segStart = t0;
+      let prevPt = startPt;
+      for (const dest of pts) {
+        const f = createFlight(prevPt, dest, demo.pace || "balanced", segStart);
+        flights.push(f);
+        segStart = f.startTime + f.durationMs + segPause;
+        prevPt = dest;
+      }
+
+      const tick = (now: number) => {
+        if (guideEpochRef.current !== epoch) return;
+        if (reduced) {
+          const last = pts[pts.length - 1];
+          posRef.current = last;
+          setPos(last);
+          setAngleDeg(0);
+          setStatusLabel(`1–${targets.length}`);
+          setGuideFrame({
+            renderId: demo.render_id,
+            shape: "sequence",
+            seqActiveIdx: targets.length - 1,
+            seqDone: true,
+            chipText: demo.caption || targets[targets.length - 1].label || "",
+            chipAnchor: targets[targets.length - 1],
+          });
+          scheduleAutoClear(demo.duration_ms || 9500);
+          return;
+        }
+        let activeIdx = flights.length - 1;
+        for (let i = 0; i < flights.length; i++) {
+          if (i === flights.length - 1 || now < flights[i + 1].startTime) {
+            activeIdx = i;
+            break;
+          }
+        }
+        const s = sampleFlight(flights[activeIdx], now);
+        const doneAll = activeIdx === flights.length - 1 && s.done;
+        posRef.current = s.point;
+        setPos(s.point);
+        setAngleDeg(s.angleDeg);
+        setStatusLabel(`Step ${activeIdx + 1}/${targets.length}`);
+        setGuideFrame({
+          renderId: demo.render_id,
+          shape: "sequence",
+          seqActiveIdx: activeIdx,
+          seqDone: doneAll,
+          chipText: demo.caption || targets[activeIdx].label || "",
+          chipAnchor: targets[activeIdx],
+        });
+        if (!doneAll) {
+          guideRafRef.current = requestAnimationFrame(tick);
+        } else {
+          guideRafRef.current = 0;
+          scheduleAutoClear(demo.duration_ms || 9500);
+        }
+      };
+      guideRafRef.current = requestAnimationFrame(tick);
+    }
+  };
+
   useEffect(() => {
     if (cursorState !== "done" && cursorState !== "error") return;
+    if (guideDemo) return;
     const timer = window.setTimeout(() => {
       setCursorState("idle");
       setStatusLabel("");
     }, cursorState === "done" ? 3200 : 6500);
     return () => window.clearTimeout(timer);
-  }, [cursorState]);
+  }, [cursorState, guideDemo]);
 
-  useEffect(() => stopFlightLoop, []);
+  useEffect(
+    () => () => {
+      stopFlightLoop();
+      stopGuideDemoLoop(false);
+    },
+    [],
+  );
+
+  // Send DOM paint receipt (`guide.rendered`) back to Brain once a GuideDemo commits to DOM!
+  useLayoutEffect(() => {
+    if (!guideDemo) return;
+    const epoch = guideEpochRef.current;
+    const renderId = guideDemo.render_id;
+    const mon = guideDemo.monitor;
+    const frame = requestAnimationFrame(() => {
+      if (guideEpochRef.current !== epoch) return;
+      invoke("send_brain_event", {
+        eventType: "guide.rendered",
+        data: {
+          render_id: renderId,
+          rendered: true,
+          monitor: mon,
+          offset: offsetRef.current ?? [0, 0],
+          pixel_ratio: window.devicePixelRatio || 1,
+        },
+      }).catch(() => {});
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [guideDemo?.render_id]);
 
   useLayoutEffect(() => {
     if (!arrived || !offset) return;
-    // The position is committed to the DOM; notify Brain on the next paint frame.
     const frame = requestAnimationFrame(() => {
       invoke("send_brain_event", {
         eventType: "cursor.arrived",
@@ -99,9 +569,7 @@ export const OverlayApp: React.FC = () => {
       }).catch(() => {});
       setArrived(null);
     });
-    return () => {
-      cancelAnimationFrame(frame);
-    };
+    return () => cancelAnimationFrame(frame);
   }, [arrived, offset]);
 
   // Type-on character reveal for crisp live Montserrat response bubble
@@ -124,6 +592,7 @@ export const OverlayApp: React.FC = () => {
     const hasVisual = Boolean(
       cursorState !== "idle" ||
         parked ||
+        guideDemo !== null ||
         bubbleTargetText ||
         transcriptText ||
         inks.length > 0 ||
@@ -131,20 +600,24 @@ export const OverlayApp: React.FC = () => {
     );
     invoke("set_overlay_visible", { visible: hasVisual }).catch(() => {});
     invoke("set_overlay_interactive", { interactive: false }).catch(() => {});
-  }, [cursorState, parked, bubbleTargetText, transcriptText, inks.length, somPoints.length]);
+  }, [cursorState, parked, guideDemo, bubbleTargetText, transcriptText, inks.length, somPoints.length]);
 
   useEffect(() => {
     let disposed = false;
     let geometryRequest = 0;
     const refreshOffset = () => {
       const request = ++geometryRequest;
-      invoke<[number, number]>("cursor_overlay_offset").then((value) => {
-        if (!disposed && request === geometryRequest) setOffset(value);
-      }).catch(() => {});
+      invoke<[number, number]>("cursor_overlay_offset")
+        .then((value) => {
+          if (!disposed && request === geometryRequest) setOffset(value);
+        })
+        .catch(() => {});
     };
-    const attachCursor = () => invoke("send_brain_event", {
-      eventType: "cursor.attach", data: {},
-    }).catch(() => {});
+    const attachCursor = () =>
+      invoke("send_brain_event", {
+        eventType: "cursor.attach",
+        data: {},
+      }).catch(() => {});
     const overlayWindow = getCurrentWindow();
     const unlistenGeometry = [
       overlayWindow.onMoved(refreshOffset),
@@ -166,6 +639,7 @@ export const OverlayApp: React.FC = () => {
           if (st === "idle") {
             flightRef.current = null;
             stopFlightLoop();
+            stopGuideDemoLoop(false);
             setArrived(null);
             setAngleDeg(0);
             setParked(false);
@@ -276,7 +750,14 @@ export const OverlayApp: React.FC = () => {
           }, 6500);
           break;
         }
+        case "guide.demo": {
+          refreshOffset();
+          window.setTimeout(refreshOffset, 50);
+          startGuideDemo(d as unknown as GuideDemo);
+          break;
+        }
         case "guide.clear": {
+          stopGuideDemoLoop(true);
           setInks([]);
           setSomPoints([]);
           break;
@@ -300,13 +781,14 @@ export const OverlayApp: React.FC = () => {
         }
       }
     });
-    unlistenBrain.then(() => { if (!disposed) void attachCursor(); });
+    unlistenBrain.then(() => {
+      if (!disposed) void attachCursor();
+    });
 
     const unlistenMicPromise = listen<number>("skyfall://mic-level", (ev) => {
       setMicLevel(Math.max(0, Math.min(1, ev.payload || 0)));
     });
 
-    // Instant <20ms listening cursor wake straight from the Rust global hotkey
     const unlistenVoiceIntent = listen<boolean>("skyfall://voice-intent", (ev) => {
       const wantListen = Boolean(ev.payload);
       if (wantListen) {
@@ -322,10 +804,11 @@ export const OverlayApp: React.FC = () => {
       }
     });
 
-    // Immediate hard reset on double-Esc or bar hide (clears stuck cursor/bubbles in <16ms!)
+    // Immediate hard reset on double-Esc or bar hide (clears stuck cursor/demos/bubbles in <16ms!)
     const unlistenForceIdle = listen("skyfall://force-idle", () => {
       flightRef.current = null;
       stopFlightLoop();
+      stopGuideDemoLoop(false);
       setArrived(null);
       setAngleDeg(0);
       setParked(false);
@@ -342,6 +825,7 @@ export const OverlayApp: React.FC = () => {
     return () => {
       disposed = true;
       stopFlightLoop();
+      stopGuideDemoLoop(false);
       unlistenBrain.then((fn) => fn());
       for (const unlisten of unlistenGeometry) {
         unlisten.then((fn) => fn());
@@ -352,33 +836,52 @@ export const OverlayApp: React.FC = () => {
     };
   }, []);
 
-  // Clamp speech bubble cleanly inside screen viewport (safe fallback if innerWidth is still hydrating)
   const vw = window.innerWidth > 100 ? window.innerWidth : window.screen.width || 1280;
   const vh = window.innerHeight > 100 ? window.innerHeight : window.screen.height || 800;
-  // CUA desktop targets use primary-monitor pixels. The WebView is local to
-  // its own origin and CSS pixels can have a different scale.
   const pixelRatio = window.devicePixelRatio || 1;
   const localX = (x: number) => (x + (offset?.[0] ?? 0)) / pixelRatio;
   const localY = (y: number) => (y + (offset?.[1] ?? 0)) / pixelRatio;
+  const localLen = (len: number) => len / pixelRatio;
+
   const cursorX = localX(pos.x);
   const cursorY = localY(pos.y);
+  const pillAbove = cursorY > vh - 72;
+  const pillLeft = cursorX > vw - 88;
   const bubbleLeft = Math.max(16, Math.min(vw - 380, cursorX - 160));
   const bubbleTop = cursorY + 72 > vh - 140 ? Math.max(16, cursorY - 125) : cursorY + 66;
   const shownBubbleText = bubbleTargetText.slice(0, bubbleVisibleLen);
   const showDot = bubbleStreaming || bubbleVisibleLen < bubbleTargetText.length;
 
+  // Smart edge-clamped placement for Guide Mode label chip (never clips off viewport, never covers target!)
+  let guideChipPos: { left: number; top: number } | null = null;
+  if (guideFrame?.chipText && guideFrame.chipAnchor) {
+    const ax = localX(guideFrame.chipAnchor.x);
+    const ay = localY(guideFrame.chipAnchor.y);
+    const aw = localLen(guideFrame.chipAnchor.w);
+    const ah = localLen(guideFrame.chipAnchor.h);
+    const chipMaxW = 280;
+    const chipEstH = 66;
+    const idealLeft = ax + aw * 0.5 - chipMaxW * 0.5;
+    const clampedLeft = Math.max(16, Math.min(vw - chipMaxW - 16, idealLeft));
+    const belowY = ay + ah + 16;
+    const top = belowY + chipEstH <= vh - 14 ? belowY : Math.max(16, ay - chipEstH - 12);
+    guideChipPos = { left: clampedLeft, top };
+  }
+
   return (
     <div className="sf-overlay-stage">
-      {/* Guide Mode SVG Ink Layer */}
+      {/* Guide Mode SVG Ink & Animated Demonstration Layer */}
       <svg className="sf-ink-layer" width="100%" height="100%">
         <defs>
           <marker id="sfArrowHead" markerWidth="10" markerHeight="10" refX="7" refY="3.5" orient="auto">
             <polygon points="0 0, 8 3.5, 0 7" fill="#2D7FF9" />
           </marker>
         </defs>
+
+        {/* Legacy / unordered marks */}
         {inks.map((ink) => {
           if (ink.shape === "circle" && ink.x !== undefined && ink.y !== undefined) {
-            return <circle key={ink.id} className="sf-ink-circle" cx={localX(ink.x)} cy={localY(ink.y)} r={(ink.r || 36) / pixelRatio} />;
+            return <circle key={ink.id} className="sf-ink-circle" cx={localX(ink.x)} cy={localY(ink.y)} r={localLen(ink.r || 36)} />;
           }
           if (
             ink.shape === "arrow" &&
@@ -406,15 +909,188 @@ export const OverlayApp: React.FC = () => {
                 className="sf-ink-highlight"
                 x={localX(ink.x)}
                 y={localY(ink.y)}
-                width={(ink.w || 120) / pixelRatio}
-                height={(ink.h || 40) / pixelRatio}
+                width={localLen(ink.w || 120)}
+                height={localLen(ink.h || 40)}
                 rx={10}
               />
             );
           }
           return null;
         })}
+
+        {/* Structured 60fps Guide Demonstrations */}
+        {guideDemo?.shape === "point" && guideDemo.target && (
+          <g>
+            <rect
+              className="sf-guide-pulse"
+              x={localX(guideDemo.target.x) - 4}
+              y={localY(guideDemo.target.y) - 4}
+              width={localLen(guideDemo.target.w) + 8}
+              height={localLen(guideDemo.target.h) + 8}
+              rx={8}
+              fill="rgba(45, 127, 249, 0.13)"
+              stroke="#2D7FF9"
+              strokeWidth={2.2}
+            />
+            {guideFrame?.pointArrived && guideFrame.pointTip && (
+              <circle
+                className="sf-guide-ripple"
+                cx={localX(guideFrame.pointTip.x)}
+                cy={localY(guideFrame.pointTip.y)}
+                r={8}
+              />
+            )}
+          </g>
+        )}
+
+        {guideDemo?.shape === "box" && guideFrame?.marquee && (
+          <g>
+            {guideFrame.marquee.w > 1 && guideFrame.marquee.h > 1 && (
+              <rect
+                className={guideFrame.marquee.done ? "" : "sf-guide-march"}
+                x={localX(guideFrame.marquee.x)}
+                y={localY(guideFrame.marquee.y)}
+                width={localLen(guideFrame.marquee.w)}
+                height={localLen(guideFrame.marquee.h)}
+                rx={7}
+                fill="rgba(45, 127, 249, 0.15)"
+                stroke="#2D7FF9"
+                strokeWidth={2.2}
+                strokeDasharray="7 6"
+              />
+            )}
+            <circle
+              cx={localX(guideFrame.marquee.anchorX)}
+              cy={localY(guideFrame.marquee.anchorY)}
+              r={4.5}
+              fill="#A8D4FF"
+              stroke="#2D7FF9"
+              strokeWidth={1.5}
+            />
+            {guideFrame.marquee.endX !== undefined && guideFrame.marquee.endY !== undefined && (
+              <circle
+                cx={localX(guideFrame.marquee.endX)}
+                cy={localY(guideFrame.marquee.endY)}
+                r={4.5}
+                fill="#2D7FF9"
+                stroke="#FFFFFF"
+                strokeWidth={1.5}
+              />
+            )}
+          </g>
+        )}
+
+        {guideDemo?.shape === "drag" && guideFrame?.drag && (
+          <g>
+            {/* Source frame */}
+            <rect
+              x={localX(guideFrame.drag.from.x) - 4}
+              y={localY(guideFrame.drag.from.y) - 4}
+              width={localLen(guideFrame.drag.from.w) + 8}
+              height={localLen(guideFrame.drag.from.h) + 8}
+              rx={7}
+              fill="rgba(45, 127, 249, 0.10)"
+              stroke="#2D7FF9"
+              strokeWidth={2}
+            />
+            {/* Destination frame (remains visible throughout) */}
+            <rect
+              className="sf-guide-pulse"
+              x={localX(guideFrame.drag.to.x) - 4}
+              y={localY(guideFrame.drag.to.y) - 4}
+              width={localLen(guideFrame.drag.to.w) + 8}
+              height={localLen(guideFrame.drag.to.h) + 8}
+              rx={9}
+              fill="rgba(45, 127, 249, 0.13)"
+              stroke="#A8D4FF"
+              strokeWidth={2.2}
+              strokeDasharray="6 4"
+            />
+            {/* Curved direction path */}
+            <path
+              d={`M ${localX(guideFrame.drag.srcX)} ${localY(guideFrame.drag.srcY)} Q ${localX(guideFrame.drag.midX)} ${localY(guideFrame.drag.midY)} ${localX(guideFrame.drag.dstX)} ${localY(guideFrame.drag.dstY)}`}
+              fill="none"
+              stroke="rgba(45, 127, 249, 0.8)"
+              strokeWidth={2.4}
+              strokeDasharray="6 6"
+              markerEnd="url(#sfArrowHead)"
+            />
+            {/* Restrained translucent silhouette ghost */}
+            {guideFrame.drag.ghostOpacity > 0 && (
+              <g opacity={guideFrame.drag.ghostOpacity}>
+                <rect
+                  x={localX(guideFrame.drag.ghostX) - localLen(guideFrame.drag.from.w) * 0.46}
+                  y={localY(guideFrame.drag.ghostY) - localLen(guideFrame.drag.from.h) * 0.46}
+                  width={Math.max(24, localLen(guideFrame.drag.from.w) * 0.92)}
+                  height={Math.max(18, localLen(guideFrame.drag.from.h) * 0.92)}
+                  rx={6}
+                  fill="rgba(45, 127, 249, 0.24)"
+                  stroke="#A8D4FF"
+                  strokeWidth={1.8}
+                />
+              </g>
+            )}
+            {guideFrame.drag.released && (
+              <circle
+                className="sf-guide-ripple"
+                cx={localX(guideFrame.drag.dstX)}
+                cy={localY(guideFrame.drag.dstY)}
+                r={8}
+              />
+            )}
+          </g>
+        )}
+
+        {guideDemo?.shape === "sequence" && guideDemo.targets && (
+          <g>
+            {guideDemo.targets.map((t, idx) => {
+              const isAct = guideFrame?.seqActiveIdx === idx;
+              return (
+                <rect
+                  key={t.number}
+                  x={localX(t.x) - 4}
+                  y={localY(t.y) - 4}
+                  width={localLen(t.w) + 8}
+                  height={localLen(t.h) + 8}
+                  rx={7}
+                  fill={isAct ? "rgba(45, 127, 249, 0.18)" : "rgba(45, 127, 249, 0.08)"}
+                  stroke={isAct ? "#A8D4FF" : "#2D7FF9"}
+                  strokeWidth={isAct ? 2.4 : 1.7}
+                />
+              );
+            })}
+          </g>
+        )}
       </svg>
+
+      {/* Ordered Sequence Numbered Badges (stay visible when motion ends) */}
+      {guideDemo?.shape === "sequence" &&
+        guideDemo.targets?.map((t, idx) => {
+          const isAct = guideFrame?.seqActiveIdx === idx && !guideFrame?.seqDone;
+          return (
+            <div
+              key={t.number}
+              className={`sf-guide-badge ${isAct ? "active" : ""}`}
+              style={{
+                left: Math.max(14, localX(t.x) - 2),
+                top: Math.max(14, localY(t.y) - 2),
+              }}
+            >
+              {t.number}
+            </div>
+          );
+        })}
+
+      {/* Edge-clamped Guide Mode Label Chip */}
+      {guideChipPos && guideFrame?.chipText && (
+        <div
+          className="sf-guide-chip"
+          style={{ left: guideChipPos.left, top: guideChipPos.top }}
+          role="status"
+        >
+          {guideFrame.chipText}
+        </div>
+      )}
 
       {/* Set-of-Mark element number badges */}
       {somPoints.map((pt) => (
@@ -428,8 +1104,8 @@ export const OverlayApp: React.FC = () => {
         <div key={r.id} className="sf-click-ripple" style={{ left: localX(r.x), top: localY(r.y) }} />
       ))}
 
-      {/* Stalkless Cursor + Compact Frosted Status Pill (NEVER rendered when idle!) */}
-      {(cursorState !== "idle" || parked) && (
+      {/* Stalkless Cursor + Edge-Aware Compact Frosted Status Pill (NEVER rendered when idle!) */}
+      {(cursorState !== "idle" || parked || guideDemo !== null) && (
         <div
           className="sf-cursor-anchor"
           style={{ transform: `translate3d(${cursorX}px, ${cursorY}px, 0)` }}
@@ -437,8 +1113,8 @@ export const OverlayApp: React.FC = () => {
           <CloudCursor state={cursorState} angleDeg={angleDeg} clicking={clicking} micLevel={micLevel} />
 
           {cursorState !== "idle" && statusLabel && (
-            <div className="sf-status-pill">
-              {cursorState === "listening" ? (
+            <div className={`sf-status-pill ${pillAbove ? "pill-above" : ""} ${pillLeft ? "pill-left" : ""}`}>
+              {cursorState === "listening" || guideDemo !== null ? (
                 <span className="sf-listen-dot" />
               ) : (
                 <span className="sf-stop-indicator">

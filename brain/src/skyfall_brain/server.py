@@ -266,6 +266,7 @@ async def handle_session(
             pass
 
     loop = SkyfallLoop(config=config, emit=emit, driver=driver, frames=frames)
+    loop.circle_tracker.start()
     if hub is not None:
         hub.register_loop(loop)
         await hub.sync_mcp_http()
@@ -642,6 +643,8 @@ async def handle_session(
                 loop.cursor_attached = True
             elif mtype == "cursor.arrived":
                 loop.cursor_arrived(str(data.get("move_id") or ""))
+            elif mtype == "guide.rendered":
+                loop.guide_rendered(str(data.get("render_id") or ""), data)
             elif mtype == "input.text":
                 text = str(data.get("text") or "").strip()
                 if text:
@@ -877,6 +880,7 @@ async def handle_session(
     finally:
         if hub is not None:
             hub.unregister_loop(loop)
+        loop.circle_tracker.stop()
         await esc_watcher.stop()
         mic.request_stop()
         approval_mic.request_stop()

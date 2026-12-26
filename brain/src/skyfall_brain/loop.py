@@ -32,6 +32,7 @@ from .clock import ActionClock
 from .commands import Command, StreamLineParser
 from .config import Config
 from .driver.cua_bridge import CuaDriverBridge
+from .gesture_circle import PassiveCircleTracker
 from .instant import InstantMatcher
 from .providers import ProviderError, create_provider
 from .providers.antigravity import reset_warm_sessions
@@ -228,6 +229,9 @@ class SkyfallLoop:
         self._current_goal: str = ""
         self._last_cancel_reason: str = ""
         self.last_run_summary: dict[str, Any] = {}
+        self.circle_tracker = PassiveCircleTracker()
+        self._pending_guide_renders: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._guide_walk: dict[str, Any] = {}
 
     @property
     def active_task(self) -> asyncio.Task[None] | None:
@@ -261,6 +265,8 @@ class SkyfallLoop:
         self._last_painted_x = None
         self._last_painted_y = None
         self._session_fg_grant = False
+        self._guide_walk.clear()
+        self.circle_tracker.clear()
         self.instant._last_scroll = None
         reset_warm_sessions()
 
@@ -340,6 +346,11 @@ class SkyfallLoop:
         arrival = self._cursor_arrivals.get(move_id)
         if arrival is not None and not arrival.done():
             arrival.set_result(None)
+
+    def guide_rendered(self, render_id: str, info: dict[str, Any] | None = None) -> None:
+        fut = self._pending_guide_renders.pop(render_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result(dict(info or {"rendered": True}))
 
     async def _move_cursor(self, x: int, y: int, *, wait_for_paint: bool = False) -> bool:
         if self._cancel_event.is_set() or self._step_interrupt.is_set():
@@ -471,6 +482,10 @@ class SkyfallLoop:
             if not fut.done():
                 fut.set_result(ForegroundGrant.DENY)
         self._pending_fg.clear()
+        for fut in list(self._pending_guide_renders.values()):
+            if not fut.done():
+                fut.set_result({"rendered": False, "cancelled": True})
+        self._pending_guide_renders.clear()
         if self._active_task and not self._active_task.done():
             self._active_task.cancel()
         if reason in ("double_escape", "global_double_escape", "disconnect"):
@@ -649,6 +664,15 @@ class SkyfallLoop:
             parts.append(f"Open windows (0..1000 grid bounds per monitor):\n{win_lines}")
         if el_lines:
             parts.append(f"Accessibility elements on Monitor {active_mon.index} (0..1000 grid coords):\n{el_lines}")
+        recent_circle = self.circle_tracker.recent(monitors=monitors)
+        if recent_circle is not None:
+            g = recent_circle["grid_1000"]
+            parts.append(
+                f"Recent user mouse circle (active window, Monitor {recent_circle['monitor']}, "
+                f"grid 0..1000 rect x={g['x']} y={g['y']} w={g['w']} h={g['h']}, "
+                f"age {recent_circle['age_s']}s): use this to resolve \"this\"/\"these\" if the user refers "
+                "to what they circled; ask for clarification if multiple controls fit."
+            )
         return "\n".join(parts)
 
     async def _run_utterance(
@@ -709,7 +733,29 @@ class SkyfallLoop:
             primary=primary,
         )
         if self.mode == ExecutionMode.GUIDE:
-            sys_prompt += "\nCURRENT MODE: GUIDE (read-only! Do NOT click, scroll, zoom, or type; only draw and explain).\n"
+            sys_prompt += (
+                "\nCURRENT MODE: GUIDE (strictly read-only! NEVER emit click, double, drag, scroll, zoom, type, press, or open).\n"
+                "Additional Guide demonstration commands (all 0..1000 active-monitor grid):\n"
+                "  point X Y \"short label\"                     # point Cloud Cursor at one clickable control\n"
+                "  box X Y W H [auto|tl|tr|bl|br] \"short label\" # animated rubber-band marquee over a region/group\n"
+                "  drag_demo X1 Y1 W1 H1 X2 Y2 W2 H2 \"label\"   # read-only curved drag ghost from source to destination\n"
+                "  seq X1,Y1 X2,Y2 X3,Y3 \"caption\"             # ordered numbered badges (1..N) visited sequentially\n"
+                "  circle X Y R / arrow X1 Y1 X2 Y2 / highlight X Y W H / clear\n"
+                "Guide Mode rules:\n"
+                "- Choose `point` for a single clickable control, `box` for selecting a region/group, `drag_demo` for dragging an item, and `seq` for ordered multi-step targets already visible on screen.\n"
+                "- WALKTHROUGHS: For multi-step procedures where later controls only appear after a menu or dialog opens, show ONLY the ONE next visible step now, explain briefly in `say \"...\"`, and end with bare `done`. Wait for the user's progress signal before inspecting again. Confirm completion when the visible screen shows the goal is done.\n"
+                "- Keep labels short and avoid covering controls.\n"
+            )
+            walk = self._guide_walk
+            if walk and (time.time() - float(walk.get("at") or 0)) <= 180.0:
+                done_steps = walk.get("done_steps") or []
+                step_note = f" Already shown steps: {'; '.join(done_steps[-6:])}." if done_steps else ""
+                shape_note = f" Previous guide mark: {walk.get('last_shape')}." if walk.get("last_shape") else ""
+                sys_prompt += (
+                    f"Active Guide walkthrough context (goal: \"{walk.get('goal', '')}\", Monitor {walk.get('active_monitor', active_mon.index)}):{step_note}{shape_note} "
+                    "Inspect the fresh screen now; if the user advanced, show the NEXT visible step (or confirm completion if done). "
+                    "If a menu closed or window moved, resolve the current target freshly before drawing.\n"
+                )
 
         try:
             provider = create_provider(active_provider_spec, self.config)
@@ -1097,6 +1143,23 @@ class SkyfallLoop:
             if all_turn_says:
                 summary_parts.append("Said: " + " ".join(all_turn_says[-2:]))
             self._record_session_turn(text, " | ".join(summary_parts) or "done")
+            if self.mode == ExecutionMode.GUIDE:
+                now_w = time.time()
+                prev_walk = self._guide_walk if (now_w - float(self._guide_walk.get("at") or 0)) <= 180.0 else {}
+                step_desc = (all_turn_says[-1] if all_turn_says else (all_turn_actions[-1] if all_turn_actions else text))[:120]
+                is_followup_progress = bool(
+                    prev_walk and re.search(r"\b(next|done|opened|did\s+it|ok|okay|ready|now\s+what|continue)\b", text, re.I)
+                )
+                done_list = list(prev_walk.get("done_steps") or []) if is_followup_progress else []
+                if step_desc:
+                    done_list.append(step_desc)
+                self._guide_walk = {
+                    "goal": prev_walk.get("goal", text) if is_followup_progress else text,
+                    "done_steps": done_list[-8:],
+                    "active_monitor": active_mon.index,
+                    "last_shape": self._guide_walk.get("last_shape", "point"),
+                    "at": now_w,
+                }
             self.last_run_summary = {
                 "status": "denied" if user_denied else "done",
                 "reason": "denied_by_user" if user_denied else "completed",
@@ -1183,10 +1246,12 @@ class SkyfallLoop:
             for k in ("y", "y1", "y2"):
                 if isinstance(cmd.args.get(k), int):
                     cmd.args[k] = mon.phys_top + round(cmd.args[k] * scale_y)
-            if isinstance(cmd.args.get("w"), int):
-                cmd.args["w"] = round(cmd.args["w"] * scale_x)
-            if isinstance(cmd.args.get("h"), int):
-                cmd.args["h"] = round(cmd.args["h"] * scale_y)
+            for k in ("w", "w1", "w2"):
+                if isinstance(cmd.args.get(k), int):
+                    cmd.args[k] = max(4, round(cmd.args[k] * scale_x))
+            for k in ("h", "h1", "h2"):
+                if isinstance(cmd.args.get(k), int):
+                    cmd.args[k] = max(4, round(cmd.args[k] * scale_y))
 
         if cmd.op == "scroll" and (cmd.args.get("x") is None or cmd.args.get("y") is None):
             cx, cy = mon.center
@@ -1225,21 +1290,106 @@ class SkyfallLoop:
             )
             return _DispatchOutcome(ok=True, acted=False)
 
-        if cmd.op in ("move", "point", "point_el", "circle", "arrow", "highlight"):
+        if cmd.op in ("move", "point", "point_el", "circle", "arrow", "highlight", "guide_box", "guide_drag", "guide_seq"):
             if cmd.op == "point_el":
                 el = self.driver.elements.get(int(cmd.args["index"]))
-                if el:
-                    await self._move_cursor(el.x, el.y)
-                    if lbl := cmd.args.get("label"):
-                        await self.emit("bubble.stream", {"text": lbl, "streaming": False})
+                if not el:
+                    return _DispatchOutcome(ok=False, acted=False, detail=f"Element #{cmd.args['index']} not found or expired")
+                self._guide_walk["last_shape"] = "point"
+                await self._emit_guide_demo(
+                    shape="point",
+                    payload={
+                        "target": {"x": el.x - 18, "y": el.y - 14, "w": 36, "h": 28},
+                        "label": str(cmd.args.get("label") or el.label or ""),
+                    },
+                    mon=mon,
+                    await_receipt=False,
+                )
                 return _DispatchOutcome(ok=True, acted=False)
             if cmd.op == "move":
                 await self._move_cursor(int(cmd.args["x"]), int(cmd.args["y"]))
                 return _DispatchOutcome(ok=True, acted=False)
             if cmd.op == "point":
-                await self._move_cursor(int(cmd.args["x"]), int(cmd.args["y"]))
-                if lbl := cmd.args.get("label"):
-                    await self.emit("bubble.stream", {"text": lbl, "streaming": False})
+                px, py = int(cmd.args["x"]), int(cmd.args["y"])
+                self._guide_walk["last_shape"] = "point"
+                await self._emit_guide_demo(
+                    shape="point",
+                    payload={
+                        "target": {"x": px - 18, "y": py - 14, "w": 36, "h": 28},
+                        "label": str(cmd.args.get("label") or ""),
+                    },
+                    mon=mon,
+                    await_receipt=False,
+                )
+                return _DispatchOutcome(ok=True, acted=False)
+            if cmd.op == "guide_box":
+                self._guide_walk["last_shape"] = "box"
+                await self._emit_guide_demo(
+                    shape="box",
+                    payload={
+                        "rect": {
+                            "x": int(cmd.args["x"]),
+                            "y": int(cmd.args["y"]),
+                            "w": int(cmd.args["w"]),
+                            "h": int(cmd.args["h"]),
+                        },
+                        "start_corner": str(cmd.args.get("start_corner") or "auto"),
+                        "label": str(cmd.args.get("label") or ""),
+                    },
+                    mon=mon,
+                    await_receipt=False,
+                )
+                return _DispatchOutcome(ok=True, acted=False)
+            if cmd.op == "guide_drag":
+                self._guide_walk["last_shape"] = "drag"
+                await self._emit_guide_demo(
+                    shape="drag",
+                    payload={
+                        "from": {
+                            "x": int(cmd.args["x1"]),
+                            "y": int(cmd.args["y1"]),
+                            "w": int(cmd.args["w1"]),
+                            "h": int(cmd.args["h1"]),
+                        },
+                        "to": {
+                            "x": int(cmd.args["x2"]),
+                            "y": int(cmd.args["y2"]),
+                            "w": int(cmd.args["w2"]),
+                            "h": int(cmd.args["h2"]),
+                        },
+                        "label": str(cmd.args.get("label") or ""),
+                    },
+                    mon=mon,
+                    await_receipt=False,
+                )
+                return _DispatchOutcome(ok=True, acted=False)
+            if cmd.op == "guide_seq":
+                scale_x = max(1, mon.phys_width) / 1000.0
+                scale_y = max(1, mon.phys_height) / 1000.0
+                resolved_targets: list[dict[str, Any]] = []
+                for idx_t, item in enumerate(cmd.args.get("targets") or [], start=1):
+                    if "element" in item:
+                        el_idx = int(str(item["element"]).lstrip("#"))
+                        el = self.driver.elements.get(el_idx)
+                        if not el:
+                            return _DispatchOutcome(ok=False, acted=False, detail=f"Element #{el_idx} not found or expired")
+                        resolved_targets.append({"number": idx_t, "x": el.x - 18, "y": el.y - 14, "w": 36, "h": 28, "label": el.label})
+                    else:
+                        tx = mon.phys_left + round(int(item["x"]) * scale_x)
+                        ty = mon.phys_top + round(int(item["y"]) * scale_y)
+                        if "w" in item and "h" in item:
+                            tw = max(12, round(int(item["w"]) * scale_x))
+                            th = max(12, round(int(item["h"]) * scale_y))
+                            resolved_targets.append({"number": idx_t, "x": tx, "y": ty, "w": tw, "h": th, "label": str(item.get("label") or "")})
+                        else:
+                            resolved_targets.append({"number": idx_t, "x": tx - 18, "y": ty - 14, "w": 36, "h": 28, "label": str(item.get("label") or "")})
+                self._guide_walk["last_shape"] = "sequence"
+                await self._emit_guide_demo(
+                    shape="sequence",
+                    payload={"targets": resolved_targets, "caption": str(cmd.args.get("caption") or "")},
+                    mon=mon,
+                    await_receipt=False,
+                )
                 return _DispatchOutcome(ok=True, acted=False)
             await self.emit("guide.draw", {"shape": cmd.op, **cmd.args})
             return _DispatchOutcome(ok=True, acted=False)
@@ -1429,6 +1579,8 @@ class SkyfallLoop:
                 for m in monitors
             ],
             "cursor": cursor_info,
+            "recent_circle": self.circle_tracker.recent(monitors=monitors),
+            "guide_walkthrough": dict(self._guide_walk) if (self._guide_walk and time.time() - float(self._guide_walk.get("at") or 0) <= 180.0) else None,
             "last_run": dict(self.last_run_summary) if self.last_run_summary else None,
         }
 
@@ -1534,6 +1686,7 @@ class SkyfallLoop:
                 for m in monitors
             ],
             "cursor": cursor_info,
+            "recent_circle": self.circle_tracker.recent(monitors=monitors),
             "windows": win_out,
             "elements": el_out,
         }
@@ -1656,8 +1809,263 @@ class SkyfallLoop:
             )
         return payload
 
+    async def _emit_guide_demo(
+        self,
+        *,
+        shape: str,
+        payload: dict[str, Any],
+        mon: MonitorInfo,
+        duration_ms: int = 8500,
+        clear_first: bool = True,
+        await_receipt: bool = True,
+    ) -> dict[str, Any]:
+        """Emit a Skyfall-styled 60fps Guide Mode demonstration to the overlay and optionally
+        await a DOM paint receipt (`guide.rendered`) verifying visibility on the target monitor."""
+        render_id = uuid.uuid4().hex[:10]
+        cx, cy = mon.center
+        cur_pt = (
+            (self._last_cursor_x, self._last_cursor_y)
+            if (self._last_cursor_x is not None and self._last_cursor_y is not None)
+            else _get_os_cursor_pos()
+        )
+        start_x, start_y = cur_pt if cur_pt is not None else (cx, cy)
+
+        # Anchor focus point for Rust multi-monitor overlay placement (`ensure_overlay_visible_sized`)
+        anchor_x, anchor_y = cx, cy
+        if shape == "point" and isinstance(payload.get("target"), dict):
+            t = payload["target"]
+            anchor_x = int(t["x"]) + int(t.get("w", 0)) // 2
+            anchor_y = int(t["y"]) + int(t.get("h", 0)) // 2
+        elif shape == "box" and isinstance(payload.get("rect"), dict):
+            r = payload["rect"]
+            anchor_x = int(r["x"]) + int(r.get("w", 0)) // 2
+            anchor_y = int(r["y"]) + int(r.get("h", 0)) // 2
+        elif shape == "drag" and isinstance(payload.get("from"), dict):
+            f = payload["from"]
+            anchor_x = int(f["x"]) + int(f.get("w", 0)) // 2
+            anchor_y = int(f["y"]) + int(f.get("h", 0)) // 2
+        elif shape == "sequence" and isinstance(payload.get("targets"), list) and payload["targets"]:
+            t0 = payload["targets"][0]
+            anchor_x = int(t0["x"]) + int(t0.get("w", 0)) // 2
+            anchor_y = int(t0["y"]) + int(t0.get("h", 0)) // 2
+
+        await self.emit(
+            "monitor.active",
+            {
+                "index": mon.index,
+                "left": mon.phys_left,
+                "top": mon.phys_top,
+                "width": mon.phys_width,
+                "height": mon.phys_height,
+                "center_x": anchor_x,
+                "center_y": anchor_y,
+            },
+        )
+        if clear_first:
+            await self.emit("guide.clear", {})
+
+        fut: asyncio.Future[dict[str, Any]] | None = None
+        if await_receipt and self.cursor_attached:
+            fut = asyncio.get_running_loop().create_future()
+            self._pending_guide_renders[render_id] = fut
+
+        event_data = {
+            "render_id": render_id,
+            "shape": shape,
+            "pace": self.config.cursor_pace,
+            "duration_ms": max(1500, min(30000, int(duration_ms))),
+            "monitor": mon.index,
+            "x": anchor_x,
+            "y": anchor_y,
+            "start_x": int(start_x),
+            "start_y": int(start_y),
+            **payload,
+        }
+        await self.emit("guide.demo", event_data)
+        self._last_cursor_x = anchor_x
+        self._last_cursor_y = anchor_y
+        self._cursor_on_screen = True
+
+        receipt: dict[str, Any] = {"rendered": not self.cursor_attached, "verified_by_overlay": False}
+        if fut is not None:
+            try:
+                ack = await asyncio.wait_for(fut, timeout=1.5)
+                receipt = {
+                    "rendered": bool(ack.get("rendered", True)),
+                    "verified_by_overlay": bool(ack.get("rendered", True)),
+                    **{k: v for k, v in ack.items() if k != "rendered"},
+                }
+            except TimeoutError:
+                self._pending_guide_renders.pop(render_id, None)
+                receipt = {"rendered": False, "verified_by_overlay": False, "detail": "overlay_paint_timeout"}
+
+        return {
+            "render_id": render_id,
+            "shape": shape,
+            "monitor": mon.index,
+            "coord_space": "grid_1000",
+            **receipt,
+        }
+
+    def _map_grid_rect(self, spec: dict[str, Any], mon: MonitorInfo) -> tuple[dict[str, int] | None, str]:
+        """Map a normalized `0..1000` rect (or `#N` element ref) onto exact physical pixels of `mon`."""
+        scale_x = max(1, mon.phys_width) / 1000.0
+        scale_y = max(1, mon.phys_height) / 1000.0
+        el_ref = spec.get("element")
+        if el_ref is not None and str(el_ref).strip():
+            raw_id = str(el_ref).strip().lstrip("#")
+            if not raw_id.isdigit():
+                return None, f"Invalid element reference: {el_ref}"
+            el = self.driver.elements.get(int(raw_id))
+            if el is None:
+                return None, f"Element #{raw_id} is expired or unavailable; call skyfall_observe to refresh."
+            w_px = max(24, round(int(spec.get("w") or 0) * scale_x)) if spec.get("w") else max(24, int(el.width or 40))
+            h_px = max(20, round(int(spec.get("h") or 0) * scale_y)) if spec.get("h") else max(20, int(el.height or 30))
+            return {"x": el.x - w_px // 2, "y": el.y - h_px // 2, "w": w_px, "h": h_px}, ""
+
+        if "x" not in spec or "y" not in spec:
+            return None, "Target requires either `element` (#N) or `x` and `y` in 0..1000 coordinates."
+        try:
+            gx = float(spec["x"])
+            gy = float(spec["y"])
+        except (TypeError, ValueError):
+            return None, "Coordinates `x` and `y` must be numeric (0..1000)."
+        if not (0.0 <= gx <= 1000.0 and 0.0 <= gy <= 1000.0):
+            return None, f"Coordinates ({gx}, {gy}) out of 0..1000 bounds."
+
+        has_size = spec.get("w") is not None and spec.get("h") is not None
+        if has_size:
+            try:
+                gw = max(2.0, float(spec["w"]))
+                gh = max(2.0, float(spec["h"]))
+            except (TypeError, ValueError):
+                return None, "Dimensions `w` and `h` must be numeric (0..1000)."
+            return {
+                "x": mon.phys_left + round(gx * scale_x),
+                "y": mon.phys_top + round(gy * scale_y),
+                "w": max(8, round(gw * scale_x)),
+                "h": max(8, round(gh * scale_y)),
+            }, ""
+        px = mon.phys_left + round(gx * scale_x)
+        py = mon.phys_top + round(gy * scale_y)
+        return {"x": px - 18, "y": py - 14, "w": 36, "h": 28}, ""
+
+    async def run_guide_demo(
+        self,
+        *,
+        annotations: list[str] | None = None,
+        point: dict[str, Any] | None = None,
+        box: dict[str, Any] | None = None,
+        drag: dict[str, Any] | None = None,
+        sequence: dict[str, Any] | None = None,
+        monitor: int | None = None,
+        clear_first: bool = True,
+        duration_ms: int = 8500,
+    ) -> dict[str, Any]:
+        """Unified read-only Guide Mode entrypoint supporting both legacy DSL `annotations`
+        and structured deterministic demonstrations (`point`, `box`, `drag`, `sequence`)."""
+        monitors = await asyncio.to_thread(list_monitors)
+        if not monitors:
+            return {"ok": False, "error": "No active display available."}
+        if monitor is not None:
+            if monitor < 1 or monitor > len(monitors):
+                return {"ok": False, "error": f"Monitor {monitor} unavailable (connected: 1..{len(monitors)})."}
+            self._active_monitor = monitor
+        active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
+        self._active_monitor = active_mon.index
+        self._cancel_event.clear()
+        self._step_interrupt.clear()
+
+        if box is not None:
+            rect, err = self._map_grid_rect(box, active_mon)
+            if err or rect is None:
+                return {"ok": False, "error": err, "monitor": active_mon.index}
+            sc = str(box.get("start_corner") or "auto").lower()
+            if sc not in ("auto", "tl", "tr", "bl", "br"):
+                sc = "auto"
+            res = await self._emit_guide_demo(
+                shape="box",
+                payload={"rect": rect, "start_corner": sc, "label": str(box.get("label") or "")},
+                mon=active_mon,
+                duration_ms=duration_ms,
+                clear_first=clear_first,
+            )
+            self._guide_walk["last_shape"] = "box"
+            return {"ok": bool(res.get("rendered", True)), **res}
+
+        if drag is not None:
+            src_spec = drag.get("from") if isinstance(drag.get("from"), dict) else None
+            dst_spec = drag.get("to") if isinstance(drag.get("to"), dict) else None
+            if not src_spec or not dst_spec:
+                return {"ok": False, "error": "Drag demonstration requires both `from` and `to` rectangles."}
+            src_rect, err1 = self._map_grid_rect(src_spec, active_mon)
+            if err1 or src_rect is None:
+                return {"ok": False, "error": f"Invalid `from` target: {err1}", "monitor": active_mon.index}
+            dst_rect, err2 = self._map_grid_rect(dst_spec, active_mon)
+            if err2 or dst_rect is None:
+                return {"ok": False, "error": f"Invalid `to` target: {err2}", "monitor": active_mon.index}
+            res = await self._emit_guide_demo(
+                shape="drag",
+                payload={"from": src_rect, "to": dst_rect, "label": str(drag.get("label") or "")},
+                mon=active_mon,
+                duration_ms=duration_ms,
+                clear_first=clear_first,
+            )
+            self._guide_walk["last_shape"] = "drag"
+            return {"ok": bool(res.get("rendered", True)), **res}
+
+        if sequence is not None:
+            raw_targets = sequence.get("targets") if isinstance(sequence.get("targets"), list) else []
+            if not raw_targets:
+                return {"ok": False, "error": "Ordered sequence requires a non-empty `targets` list."}
+            mapped_targets: list[dict[str, Any]] = []
+            for idx_t, tspec in enumerate(raw_targets, start=1):
+                if not isinstance(tspec, dict):
+                    return {"ok": False, "error": f"Target #{idx_t} must be an object."}
+                trect, err = self._map_grid_rect(tspec, active_mon)
+                if err or trect is None:
+                    return {"ok": False, "error": f"Target #{idx_t}: {err}", "monitor": active_mon.index}
+                mapped_targets.append(
+                    {
+                        "number": idx_t,
+                        **trect,
+                        "label": str(tspec.get("label") or ""),
+                    }
+                )
+            res = await self._emit_guide_demo(
+                shape="sequence",
+                payload={"targets": mapped_targets, "caption": str(sequence.get("caption") or "")},
+                mon=active_mon,
+                duration_ms=duration_ms,
+                clear_first=clear_first,
+            )
+            self._guide_walk["last_shape"] = "sequence"
+            return {"ok": bool(res.get("rendered", True)), "target_count": len(mapped_targets), **res}
+
+        if point is not None:
+            trect, err = self._map_grid_rect(point, active_mon)
+            if err or trect is None:
+                return {"ok": False, "error": err, "monitor": active_mon.index}
+            res = await self._emit_guide_demo(
+                shape="point",
+                payload={"target": trect, "label": str(point.get("label") or "")},
+                mon=active_mon,
+                duration_ms=duration_ms,
+                clear_first=clear_first,
+            )
+            self._guide_walk["last_shape"] = "point"
+            return {"ok": bool(res.get("rendered", True)), **res}
+
+        if annotations is not None:
+            return await self.draw_guide_annotations(annotations)
+
+        return {"ok": False, "error": "Provide one of `point`, `box`, `drag`, `sequence`, or `annotations`."}
+
     async def draw_guide_annotations(self, lines: list[str]) -> dict[str, Any]:
-        allowed_ops = {"point", "point_el", "circle", "arrow", "highlight", "clear", "move", "monitor"}
+        allowed_ops = {
+            "point", "point_el", "circle", "arrow", "highlight",
+            "guide_box", "guide_drag", "guide_seq", "clear", "move", "monitor",
+        }
         cleaned = [str(line).strip() for line in lines if str(line).strip()]
         if not cleaned:
             return {"ok": False, "error": "No guide annotations provided."}

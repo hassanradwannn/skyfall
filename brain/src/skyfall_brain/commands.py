@@ -236,6 +236,70 @@ def parse_line(raw_line: str) -> Command | None:
                 raw=line,
             )
 
+    elif op in ("box", "guide_box") and len(rest) >= 4:
+        vals = [_parse_int(v) for v in rest[:4]]
+        if all(v is not None for v in vals):
+            tail = rest[4:]
+            start_corner = "auto"
+            if tail and tail[0].lower() in ("auto", "tl", "tr", "bl", "br"):
+                start_corner = tail[0].lower()
+                tail = tail[1:]
+            return Command(
+                "guide_box",
+                {
+                    "x": vals[0],
+                    "y": vals[1],
+                    "w": max(4, vals[2]),
+                    "h": max(4, vals[3]),
+                    "start_corner": start_corner,
+                    "label": " ".join(tail).strip(),
+                },
+                raw=line,
+            )
+
+    elif op in ("drag_demo", "guide_drag") and len(rest) >= 8:
+        vals = [_parse_int(v) for v in rest[:8]]
+        if all(v is not None for v in vals):
+            return Command(
+                "guide_drag",
+                {
+                    "x1": vals[0],
+                    "y1": vals[1],
+                    "w1": max(4, vals[2]),
+                    "h1": max(4, vals[3]),
+                    "x2": vals[4],
+                    "y2": vals[5],
+                    "w2": max(4, vals[6]),
+                    "h2": max(4, vals[7]),
+                    "label": " ".join(rest[8:]).strip(),
+                },
+                raw=line,
+            )
+
+    elif op in ("seq", "guide_seq") and len(rest) >= 1:
+        targets: list[dict[str, Any]] = []
+        caption_parts: list[str] = []
+        for tok in rest:
+            if not caption_parts:
+                if m := _ELEMENT_RE.match(tok):
+                    targets.append({"element": f"#{int(m.group(1))}"})
+                    continue
+                if "," in tok:
+                    coords = [_parse_int(c) for c in tok.split(",")]
+                    if len(coords) == 2 and all(c is not None for c in coords):
+                        targets.append({"x": coords[0], "y": coords[1]})
+                        continue
+                    if len(coords) == 4 and all(c is not None for c in coords):
+                        targets.append({"x": coords[0], "y": coords[1], "w": max(4, coords[2]), "h": max(4, coords[3])})
+                        continue
+            caption_parts.append(tok)
+        if targets:
+            return Command(
+                "guide_seq",
+                {"targets": targets, "caption": " ".join(caption_parts).strip()},
+                raw=line,
+            )
+
     elif op in ("clear", "numbers"):
         return Command(op, {}, raw=line)
 

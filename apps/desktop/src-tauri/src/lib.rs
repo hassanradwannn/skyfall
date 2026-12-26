@@ -609,6 +609,7 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                                         "cursor.move"
                                         | "cursor.click_fx"
                                         | "guide.draw"
+                                        | "guide.demo"
                                         | "monitor.active" => {
                                             ensure_overlay_visible_sized(&app, pt);
                                         }
