@@ -258,6 +258,230 @@ def grab_screen_thumb(monitor: MonitorInfo | None = None) -> Image.Image | None:
     return frame_luma_thumb(img)
 
 
+_DEFAULT_GRAB_PIL_SYNC = _grab_pil_sync
+
+
+def _grab_monitors_batch(
+    monitors: list[MonitorInfo],
+    sct: Any = None,
+) -> dict[int, Image.Image]:
+    """Grab all requested monitors in one fast pass, reusing a persistent `mss` handle
+    when `_grab_pil_sync` has not been monkeypatched."""
+    out: dict[int, Image.Image] = {}
+    if sct is not None and _grab_pil_sync is _DEFAULT_GRAB_PIL_SYNC:
+        for mon in monitors:
+            try:
+                raw = sct.grab({
+                    "left": mon.left,
+                    "top": mon.top,
+                    "width": mon.width,
+                    "height": mon.height,
+                })
+                out[mon.index] = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+            except Exception:
+                pass
+        if out:
+            return out
+    for mon in monitors:
+        img = _grab_pil_sync(mon)
+        if img is not None:
+            out[mon.index] = img
+    return out
+
+
+def wait_for_monitors_change_sync(
+    active_mon: MonitorInfo | None,
+    monitors: list[MonitorInfo] | None = None,
+    *,
+    baseline_thumbs: dict[int, Image.Image] | None = None,
+    max_edge: int = 1920,
+    quality: int = 72,
+    min_wait_s: float = 0.25,
+    max_wait_s: float = 5.0,
+    poll_s: float = 0.15,
+    post_change_settle_s: float = 0.10,
+    mean_diff_threshold: float = 0.55,
+    changed_cells_threshold: int = 15,
+    pixel_threshold: int = 22,
+    stop_check: Any = None,
+) -> tuple[Frame | None, bool, int | None]:
+    """All-monitor wake-on-change `wait <ms>` (Windows, Linux, macOS):
+    Polls lightweight 96x60 luma thumbnails across ALL connected monitors simultaneously
+    using a single persistent `mss` handle (~6-18ms total). Wakes immediately on real
+    UI/page/window/board changes on ANY monitor while ignoring tiny blinking cursors/clocks
+    and continuous ambient video playing on non-active side monitors.
+
+    Returns `(active_monitor_frame, woke_on_change, changed_monitor_index)`.
+    """
+    t0 = time.monotonic()
+    max_wait_s = max(0.0, float(max_wait_s))
+
+    def _sleep_interruptible(dur_s: float) -> bool:
+        end = time.monotonic() + max(0.0, dur_s)
+        while True:
+            if stop_check is not None and stop_check():
+                return True
+            rem = end - time.monotonic()
+            if rem <= 0:
+                return False
+            time.sleep(min(0.02, rem))
+
+    watch_mons: list[MonitorInfo] = []
+    if monitors:
+        watch_mons = list(monitors)
+    elif active_mon is not None:
+        watch_mons = [active_mon]
+    active_idx = active_mon.index if active_mon is not None else (watch_mons[0].index if watch_mons else 1)
+
+    sct = None
+    if _grab_pil_sync is _DEFAULT_GRAB_PIL_SYNC:
+        try:
+            import mss  # type: ignore[import-not-found]
+
+            sct_cls = getattr(mss, "MSS", mss.mss)
+            sct = sct_cls()
+        except Exception:
+            sct = None
+
+    try:
+        baselines: dict[int, Image.Image] = dict(baseline_thumbs) if baseline_thumbs is not None else {}
+        if baseline_thumbs is None:
+            if watch_mons:
+                init_imgs = _grab_monitors_batch(watch_mons, sct)
+                for idx, im in init_imgs.items():
+                    baselines[idx] = frame_luma_thumb(im)
+            else:
+                im = _grab_pil_sync(active_mon)
+                if im is not None:
+                    baselines[active_idx] = frame_luma_thumb(im)
+
+        # Headless / no-capture fallback: never exit at 0ms when no baseline screen is available
+        if not baselines:
+            if _sleep_interruptible(max_wait_s):
+                return None, False, None
+            img = _grab_pil_sync(active_mon)
+            if img is None:
+                return None, False, None
+            jpeg, w, h = encode_jpeg(img, max_edge, quality)
+            return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0), False, None
+
+        side_ambient: set[int] = set()
+        side_mid_thumbs: dict[int, Image.Image] = {}
+        side_mid_changed: set[int] = set()
+
+        if min_wait_s > 0:
+            eff_min = min(min_wait_s, max_wait_s)
+            if len(watch_mons) > 1 and eff_min >= 0.16:
+                # Sample side monitors halfway through `min_wait_s` so continuous video playback
+                # on a non-active display (moving on both half-intervals) doesn't false-wake.
+                half = eff_min * 0.5
+                if _sleep_interruptible(half):
+                    return None, False, None
+                side_only = [m for m in watch_mons if m.index != active_idx]
+                mid_imgs = _grab_monitors_batch(side_only, sct)
+                for idx, im in mid_imgs.items():
+                    th = frame_luma_thumb(im)
+                    side_mid_thumbs[idx] = th
+                    base_th = baselines.get(idx)
+                    if base_th is not None:
+                        md, cc = luma_thumb_change_metrics(base_th, th, pixel_threshold=pixel_threshold)
+                        if cc >= changed_cells_threshold or md >= mean_diff_threshold:
+                            side_mid_changed.add(idx)
+                if _sleep_interruptible(max(0.0, eff_min - half)):
+                    return None, False, None
+            else:
+                if _sleep_interruptible(eff_min):
+                    return None, False, None
+
+        last_active_img: Image.Image | None = None
+        woke_on_change = False
+        changed_mon_idx: int | None = None
+        first_poll = True
+
+        while True:
+            if stop_check is not None and stop_check():
+                return None, False, None
+
+            if watch_mons:
+                imgs = _grab_monitors_batch(watch_mons, sct)
+            else:
+                im0 = _grab_pil_sync(active_mon)
+                imgs = {active_idx: im0} if im0 is not None else {}
+
+            if active_idx in imgs:
+                last_active_img = imgs[active_idx]
+            elif imgs and last_active_img is None:
+                last_active_img = next(iter(imgs.values()))
+
+            # Check active monitor FIRST (highest priority)
+            if active_idx in imgs and active_idx in baselines:
+                md, cc = luma_thumb_change_metrics(
+                    baselines[active_idx],
+                    frame_luma_thumb(imgs[active_idx]),
+                    pixel_threshold=pixel_threshold,
+                )
+                if cc >= changed_cells_threshold or md >= mean_diff_threshold:
+                    woke_on_change = True
+                    changed_mon_idx = active_idx
+
+            # Check all other monitors (ignoring continuous ambient video on non-active displays)
+            if not woke_on_change:
+                for idx, im in imgs.items():
+                    if idx == active_idx or idx in side_ambient:
+                        continue
+                    base_th = baselines.get(idx)
+                    if base_th is None:
+                        continue
+                    cur_th = frame_luma_thumb(im)
+                    if first_poll and idx in side_mid_changed and idx in side_mid_thumbs:
+                        # If a side monitor changed BOTH from t=0 -> mid AND mid -> min_wait_s,
+                        # it is playing continuous video/animation; exclude it from waking!
+                        md2, cc2 = luma_thumb_change_metrics(
+                            side_mid_thumbs[idx],
+                            cur_th,
+                            pixel_threshold=pixel_threshold,
+                        )
+                        if cc2 >= changed_cells_threshold or md2 >= mean_diff_threshold:
+                            side_ambient.add(idx)
+                            continue
+                    md, cc = luma_thumb_change_metrics(base_th, cur_th, pixel_threshold=pixel_threshold)
+                    if cc >= changed_cells_threshold or md >= mean_diff_threshold:
+                        woke_on_change = True
+                        changed_mon_idx = idx
+                        break
+
+            first_poll = False
+            if woke_on_change:
+                if post_change_settle_s > 0:
+                    if _sleep_interruptible(post_change_settle_s):
+                        return None, False, None
+                    settled = _grab_monitors_batch([active_mon], sct) if active_mon is not None else {}
+                    if active_idx in settled:
+                        last_active_img = settled[active_idx]
+                    else:
+                        im_s = _grab_pil_sync(active_mon)
+                        if im_s is not None:
+                            last_active_img = im_s
+                break
+
+            remaining = max_wait_s - (time.monotonic() - t0)
+            if remaining <= 0:
+                break
+            if _sleep_interruptible(min(poll_s, remaining)):
+                return None, False, None
+
+        if last_active_img is None:
+            return None, woke_on_change, changed_mon_idx
+        jpeg, w, h = encode_jpeg(last_active_img, max_edge, quality)
+        return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0), woke_on_change, changed_mon_idx
+    finally:
+        if sct is not None:
+            try:
+                sct.close()
+            except Exception:
+                pass
+
+
 def wait_for_screen_change_sync(
     baseline_thumb: Image.Image | None,
     monitor: MonitorInfo | None,
@@ -305,6 +529,7 @@ def wait_for_screen_change_or_timeout_sync(
     baseline_thumb: Image.Image | None,
     monitor: MonitorInfo | None,
     *,
+    monitors: list[MonitorInfo] | None = None,
     max_edge: int = 1920,
     quality: int = 72,
     min_wait_s: float = 0.25,
@@ -316,71 +541,42 @@ def wait_for_screen_change_or_timeout_sync(
     pixel_threshold: int = 22,
     stop_check: Any = None,
 ) -> tuple[Frame | None, bool]:
-    """Wake-on-change `wait <ms>`: polls a lightweight 96x60 luma thumbnail every `poll_s`
-    and wakes immediately once a meaningful UI change appears (page load, modal, build output,
-    game move), ignoring tiny blinking cursors or single ticking clock digits.
-
-    Returns `(frame, woke_on_change)` so the caller can reuse the captured Frame directly with
-    zero redundant screenshot grab. Interrupts within <=20ms if `stop_check()` returns True.
-    """
-    t0 = time.monotonic()
-    max_wait_s = max(0.0, float(max_wait_s))
-
-    def _sleep_interruptible(dur_s: float) -> bool:
-        end = time.monotonic() + max(0.0, dur_s)
-        while True:
-            if stop_check is not None and stop_check():
-                return True
-            rem = end - time.monotonic()
-            if rem <= 0:
-                return False
-            time.sleep(min(0.02, rem))
-
-    # Headless / no-capture fallback: never exit at 0ms when no baseline screen is available
-    if baseline_thumb is None:
-        if _sleep_interruptible(max_wait_s):
-            return None, False
-        img = _grab_pil_sync(monitor)
-        if img is None:
-            return None, False
-        jpeg, w, h = encode_jpeg(img, max_edge, quality)
-        return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0), False
-
-    if min_wait_s > 0 and _sleep_interruptible(min(min_wait_s, max_wait_s)):
-        return None, False
-
-    last_img: Image.Image | None = None
-    woke_on_change = False
-    while True:
-        if stop_check is not None and stop_check():
-            return None, False
-        img = _grab_pil_sync(monitor)
-        if img is not None:
-            last_img = img
-            mean_diff, changed_cells = luma_thumb_change_metrics(
-                baseline_thumb,
-                frame_luma_thumb(img),
-                pixel_threshold=pixel_threshold,
-            )
-            if changed_cells >= changed_cells_threshold or mean_diff >= mean_diff_threshold:
-                woke_on_change = True
-                if post_change_settle_s > 0:
-                    if _sleep_interruptible(post_change_settle_s):
-                        return None, False
-                    settled = _grab_pil_sync(monitor)
-                    if settled is not None:
-                        last_img = settled
-                break
-        remaining = max_wait_s - (time.monotonic() - t0)
-        if remaining <= 0:
-            break
-        if _sleep_interruptible(min(poll_s, remaining)):
-            return None, False
-
-    if last_img is None:
-        return None, woke_on_change
-    jpeg, w, h = encode_jpeg(last_img, max_edge, quality)
-    return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0), woke_on_change
+    """Backwards-compatible wrapper around `wait_for_monitors_change_sync`."""
+    if baseline_thumb is None and not monitors:
+        frame, woke, _ = wait_for_monitors_change_sync(
+            monitor,
+            monitors=[],
+            baseline_thumbs={},
+            max_edge=max_edge,
+            quality=quality,
+            min_wait_s=min_wait_s,
+            max_wait_s=max_wait_s,
+            poll_s=poll_s,
+            post_change_settle_s=post_change_settle_s,
+            mean_diff_threshold=mean_diff_threshold,
+            changed_cells_threshold=changed_cells_threshold,
+            pixel_threshold=pixel_threshold,
+            stop_check=stop_check,
+        )
+        return frame, woke
+    active_idx = monitor.index if monitor is not None else 1
+    b_map = {active_idx: baseline_thumb} if baseline_thumb is not None else None
+    frame, woke, _ = wait_for_monitors_change_sync(
+        monitor,
+        monitors=monitors,
+        baseline_thumbs=b_map,
+        max_edge=max_edge,
+        quality=quality,
+        min_wait_s=min_wait_s,
+        max_wait_s=max_wait_s,
+        poll_s=poll_s,
+        post_change_settle_s=post_change_settle_s,
+        mean_diff_threshold=mean_diff_threshold,
+        changed_cells_threshold=changed_cells_threshold,
+        pixel_threshold=pixel_threshold,
+        stop_check=stop_check,
+    )
+    return frame, woke
 
 
 class BackgroundCapturer:

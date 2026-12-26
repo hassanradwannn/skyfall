@@ -23,6 +23,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from collections import deque
 from pathlib import Path
 from weakref import WeakKeyDictionary
@@ -98,6 +99,24 @@ def find_agy(explicit: str = "") -> str | None:
 
     found = shutil.which("agy")
     return found
+
+
+# First-token (TTFT) stall watchdog per effort tier: if upstream `streamGenerateContent`
+# produces ZERO tokens for this duration, cancel and retry once on a fresh ACP session
+# instead of leaving Skyfall stuck on "Working" for a full minute.
+_TTFT_TIMEOUT_BY_EFFORT: dict[str, float] = {
+    "minimal": 22.0,
+    "low": 22.0,
+    "med": 35.0,
+    "medium": 35.0,
+    "high": 60.0,
+    "xhigh": 90.0,
+    "max": 90.0,
+}
+
+
+class _TTFTStallError(Exception):
+    """Internal signal that `session/prompt` produced zero tokens before TTFT watchdog."""
 
 
 class ACPTransport:
@@ -703,13 +722,32 @@ class AntigravityProvider:
 
         client = await self._acquire_turn_lock(client, argv, timeout=8.0)
         try:
-            async for chunk in self._stream_turn(client, argv, messages, images):
-                yield chunk
+            for attempt in range(2):
+                try:
+                    async for chunk in self._stream_turn(
+                        client,
+                        argv,
+                        messages,
+                        images,
+                        allow_ttft_watchdog=(attempt == 0),
+                    ):
+                        yield chunk
+                    return
+                except _TTFTStallError:
+                    if attempt == 0 and self.timing.first_token_at is None:
+                        continue
+                    raise ProviderError("Antigravity timed out before returning a response. Please try again.")
         finally:
             client.turn_lock.release()
 
     async def _stream_turn(
-        self, client: ACPClient, argv: list[str], messages: Sequence[Message], images: Sequence[Frame],
+        self,
+        client: ACPClient,
+        argv: list[str],
+        messages: Sequence[Message],
+        images: Sequence[Frame],
+        *,
+        allow_ttft_watchdog: bool = True,
     ) -> AsyncIterator[str]:
         sess_key = (tuple(argv), self.raw_model, self.effort)
         session_id, _created = await self._get_or_create_session(client, argv)
@@ -756,13 +794,29 @@ class AntigravityProvider:
         get_task: asyncio.Task[dict[str, Any] | None] | None = None
         emitted_chunks: list[str] = []
         turn_completed = False
+        stalled_ttft = False
+        ttft_limit = float(_TTFT_TIMEOUT_BY_EFFORT.get((self.effort or "low").lower().strip(), 25.0))
+        t_prompt_start = time.monotonic()
         try:
             while True:
                 get_task = asyncio.create_task(q.get())
+                wait_timeout: float | None = None
+                if allow_ttft_watchdog and self.timing.first_token_at is None and ttft_limit > 0:
+                    rem = ttft_limit - (time.monotonic() - t_prompt_start)
+                    if rem <= 0:
+                        get_task.cancel()
+                        stalled_ttft = True
+                        raise _TTFTStallError(f"No first token after {ttft_limit:.1f}s")
+                    wait_timeout = rem
                 done, pending = await asyncio.wait(
                     {prompt_task, get_task},
+                    timeout=wait_timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+                if not done:
+                    get_task.cancel()
+                    stalled_ttft = True
+                    raise _TTFTStallError(f"No first token after {ttft_limit:.1f}s")
                 if get_task in done:
                     evt = get_task.result()
                     if evt is None:
@@ -822,7 +876,7 @@ class AntigravityProvider:
                 except Exception:
                     if not prompt_task.done():
                         prompt_task.cancel()
-                if not kept_warm:
+                if not kept_warm or stalled_ttft:
                     _WARM_SESSIONS.pop(sess_key, None)
                     _WARM_PROMPTED.discard(prompt_key)
                     _WARM_TURN_COUNT.pop(prompt_key, None)
@@ -832,6 +886,11 @@ class AntigravityProvider:
                         q.get_nowait()
                     except asyncio.QueueEmpty:
                         break
+            elif stalled_ttft:
+                _WARM_SESSIONS.pop(sess_key, None)
+                _WARM_PROMPTED.discard(prompt_key)
+                _WARM_TURN_COUNT.pop(prompt_key, None)
+                _WARM_TOTAL_PROMPTS.pop(prompt_key, None)
             client.unsubscribe(session_id)
             self.timing.mark_done()
             # Count ONLY active non-sleep turns toward MAX_WARM_ACP_TURNS (10) so pure `wait`

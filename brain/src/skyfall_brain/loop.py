@@ -25,6 +25,7 @@ from .capture import (
     grab_screen_thumb,
     list_monitors,
     monitor_for_point,
+    wait_for_monitors_change_sync,
     wait_for_screen_change_or_timeout_sync,
     wait_for_screen_change_sync,
 )
@@ -160,7 +161,7 @@ Emit ONE command per line using ONLY this grammar (no markdown fences or extra p
   arrow X1 Y1 X2 Y2
   highlight X Y W H
   clear
-  wait MS                                    # waits up to MS, waking immediately when the active monitor changes
+  wait MS                                    # waits up to MS, waking immediately when any monitor changes
   done
 
 Rules:
@@ -216,6 +217,7 @@ class SkyfallLoop:
         self._cancel_event = asyncio.Event()
         self._active_task: asyncio.Task[None] | None = None
         self._prewarm_task: asyncio.Task[None] | None = None
+        self._last_double_esc_ts: float = 0.0
         self._pending_confirms: dict[str, asyncio.Future[bool]] = {}
         self._pending_fg: dict[str, asyncio.Future[ForegroundGrant]] = {}
         self._session_fg_grant = False
@@ -524,11 +526,18 @@ class SkyfallLoop:
         if self._active_task and not self._active_task.done():
             self._active_task.cancel()
         if reason in _DOUBLE_ESC_REASONS or reason == "disconnect":
-            if self._prewarm_task and not self._prewarm_task.done():
-                self._prewarm_task.cancel()
-            self.reset_session()
-            if reason in _DOUBLE_ESC_REASONS:
-                self._schedule_post_reset_prewarm()
+            now_m = time.monotonic()
+            is_dup_double_esc = (
+                reason in _DOUBLE_ESC_REASONS and (now_m - self._last_double_esc_ts) < 0.35
+            )
+            if not is_dup_double_esc:
+                if reason in _DOUBLE_ESC_REASONS:
+                    self._last_double_esc_ts = now_m
+                if self._prewarm_task and not self._prewarm_task.done():
+                    self._prewarm_task.cancel()
+                self.reset_session()
+                if reason in _DOUBLE_ESC_REASONS:
+                    self._schedule_post_reset_prewarm()
         await self.emit("guide.clear", {})
         await self.emit("bubble.clear", {})
         await self.emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
@@ -588,6 +597,134 @@ class SkyfallLoop:
                 if m.index == index:
                     return m
         return monitors[0]
+
+    @staticmethod
+    def _infer_target_monitor_from_windows(
+        utterance: str,
+        windows: list[dict[str, Any]],
+        monitors: list[MonitorInfo],
+        current_mon: MonitorInfo,
+    ) -> MonitorInfo | None:
+        """Dynamically infer if an utterance unambiguously targets an already-open app on
+        another monitor (derived purely from live `windows`, zero hardcoded app lists)."""
+        if len(monitors) <= 1 or not windows or not utterance:
+            return None
+        generic_words = {
+            "open", "close", "click", "double", "play", "pause", "unpause", "stop", "start",
+            "move", "drag", "scroll", "zoom", "type", "press", "check", "show", "hide",
+            "window", "screen", "monitor", "display", "right", "left", "main", "primary",
+            "first", "second", "third", "music", "song", "volume", "increase", "decrease",
+            "little", "more", "less", "please", "this", "that", "with", "from", "into",
+            "onto", "over", "back", "next", "file", "folder", "page", "site", "game",
+            "video", "chat", "message", "email", "search", "find", "switch", "turn",
+        }
+        generic_app_tokens = {
+            "exe", "root", "application", "helper", "host", "frame", "desktop", "client",
+            "server", "launcher", "runtime", "service", "process", "system", "windows",
+            "microsoft", "bin", "app", "gui", "core", "main", "shell", "browser",
+        }
+        utt_words = {
+            w for w in re.findall(r"[a-z0-9]+", utterance.lower())
+            if len(w) >= 4 and w not in generic_words
+        }
+        if not utt_words:
+            return None
+
+        matched_mons: set[int] = set()
+        for w in windows[:18]:
+            if not isinstance(w, dict):
+                continue
+            app_raw = str(w.get("app_name") or "").lower()
+            app_tokens = {
+                t for t in re.split(r"[^a-z0-9]+", app_raw)
+                if len(t) >= 4 and t not in generic_app_tokens
+            }
+            if not (app_tokens & utt_words):
+                continue
+            b = w.get("bounds") or w
+            wx = int(b.get("x") or 0)
+            wy = int(b.get("y") or 0)
+            ww = max(1, int(b.get("width") or 1))
+            wh = max(1, int(b.get("height") or 1))
+            w_mon = monitor_for_point(wx + ww // 2, wy + wh // 2, monitors)
+            matched_mons.add(w_mon.index)
+
+        if len(matched_mons) == 1:
+            target_idx = next(iter(matched_mons))
+            if target_idx != current_mon.index:
+                for m in monitors:
+                    if m.index == target_idx:
+                        return m
+        return None
+
+    async def _wait_for_launched_window(
+        self,
+        target: str,
+        pre_open_wids: set[int],
+        *,
+        launched_pid: int | None = None,
+        max_wait_s: float = 3.5,
+        poll_s: float = 0.20,
+    ) -> dict[str, Any] | None:
+        """Poll `refresh_windows()` briefly after a cold `open "<App>"` launch until the app's
+        window appears, so Skyfall immediately follows it onto its monitor without wasting
+        extra `wait` + `monitor N` LLM round-trips."""
+        tokens = [
+            t for t in re.split(r"[^a-z0-9]+", target.lower().replace(".exe", "").replace(".app", ""))
+            if len(t) >= 3
+        ]
+        deadline = time.monotonic() + max(0.0, float(max_wait_s))
+
+        def _has_bounds(w: dict[str, Any], min_w: int = 80, min_h: int = 60) -> bool:
+            b = w.get("bounds") or w
+            return int(b.get("width") or 0) >= min_w and int(b.get("height") or 0) >= min_h
+
+        def _matches_target(w: dict[str, Any]) -> bool:
+            if not tokens:
+                return False
+            hay = f"{w.get('app_name', '')} {w.get('title', '')}".lower()
+            return any(tok in hay for tok in tokens)
+
+        while True:
+            if self._cancel_event.is_set() or self._step_interrupt.is_set():
+                return None
+            try:
+                wins = await self.driver.refresh_windows()
+            except Exception:
+                wins = []
+
+            if launched_pid is not None:
+                for w in wins:
+                    if isinstance(w, dict) and w.get("pid") == launched_pid and _has_bounds(w):
+                        return w
+            # Prefer newly appeared window matching the target name
+            for w in wins:
+                if not isinstance(w, dict) or not _has_bounds(w):
+                    continue
+                wid = w.get("window_id")
+                is_new = wid is not None and int(wid) not in pre_open_wids
+                if is_new and _matches_target(w):
+                    return w
+            # Next, any visible window matching the target name (single-instance apps like Spotify/Discord)
+            for w in wins:
+                if isinstance(w, dict) and _has_bounds(w) and _matches_target(w):
+                    return w
+            # Fallback: any substantial brand-new window that appeared right after launch
+            for w in wins:
+                if not isinstance(w, dict) or not _has_bounds(w, min_w=200, min_h=150):
+                    continue
+                wid = w.get("window_id")
+                if wid is not None and int(wid) not in pre_open_wids:
+                    return w
+
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            try:
+                await asyncio.wait_for(self._step_interrupt.wait(), timeout=min(poll_s, rem))
+                return None
+            except TimeoutError:
+                pass
 
     async def _bounded_refresh_elements(self, budget_s: float = AX_REFRESH_BUDGET_SEC) -> list[ElementInfo]:
         """Refresh accessibility `#N` elements within a strict time budget (`200ms` default).
@@ -761,9 +898,38 @@ class SkyfallLoop:
             await self.emit("telemetry.clock", clock.to_payload())
             return
 
-        # Tier 1/2: Observe active monitor + windows + elements immediately
+        # Tier 1/2: Observe active monitor + windows + elements immediately.
+        # On multi-monitor setups, dynamically pre-route Turn 1 onto the monitor hosting an
+        # explicitly mentioned open app (derived purely from live `Open windows`, zero hardcoding!)
+        # so commands like "unpause Spotify" or "check Discord" finish in 1 turn instead of 2!
         t_obs = time.monotonic()
-        latest_frame, windows, elements, monitors, active_mon = await self._observe_screen(refresh_ax=False)
+        monitors_pre = await asyncio.to_thread(list_monitors)
+        active_mon_pre = self._resolve_monitor(monitors_pre, index=self._active_monitor)
+        prefetched_wins_t1: list[dict[str, Any]] | None = None
+        if len(monitors_pre) > 1 and self.driver.connected:
+            prefetched_wins_t1 = await self.driver.refresh_windows()
+            inferred_mon = self._infer_target_monitor_from_windows(
+                text, prefetched_wins_t1, monitors_pre, active_mon_pre
+            )
+            if inferred_mon is not None and inferred_mon.index != self._active_monitor:
+                self._active_monitor = inferred_mon.index
+                cx, cy = inferred_mon.center
+                await self.emit(
+                    "monitor.active",
+                    {
+                        "index": inferred_mon.index,
+                        "left": inferred_mon.phys_left,
+                        "top": inferred_mon.phys_top,
+                        "width": inferred_mon.phys_width,
+                        "height": inferred_mon.phys_height,
+                        "center_x": cx,
+                        "center_y": cy,
+                    },
+                )
+        latest_frame, windows, elements, monitors, active_mon = await self._observe_screen(
+            refresh_ax=False,
+            prefetched_windows=prefetched_wins_t1,
+        )
         await self.emit("cursor.state", {"state": CursorState.THINKING.value, "label": "Thinking"})
         clock.observe_ms = round((time.monotonic() - t_obs) * 1000.0, 2)
 
@@ -912,11 +1078,13 @@ class SkyfallLoop:
                     ):
                         pre_action_thumb = await asyncio.to_thread(grab_screen_thumb, active_mon)
                     outcome = await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors)
-                    if cmd.op == "monitor" and outcome.ok:
-                        active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
-                        pre_action_thumb = None
-                        wait_prefetched_frame = None
-                        wait_woke_on_change = False
+                    if cmd.op in ("monitor", "open") and outcome.ok:
+                        new_mon = self._resolve_monitor(monitors, index=self._active_monitor)
+                        if new_mon.index != active_mon.index or cmd.op == "monitor":
+                            active_mon = new_mon
+                            pre_action_thumb = None
+                            wait_prefetched_frame = None
+                            wait_woke_on_change = False
                     if outcome.acted:
                         acted_in_step = True
                         # Immediately invalidate old `#N` accessibility elements whenever an action ran
@@ -1152,7 +1320,7 @@ class SkyfallLoop:
                 # After a pure `wait` with no screen change, skip the 450ms AX crawl completely; if `wait`
                 # woke early on a screen change, use a snappy 150ms AX budget so heavy browser DOMs never stall.
                 do_refresh_ax = not bool(post_steers) and (last_op != "wait" or wait_woke_on_change)
-                obs_ax_budget = 0.15 if last_op == "wait" else AX_REFRESH_BUDGET_SEC
+                obs_ax_budget = 0.15 if last_op in ("wait", "open", "monitor") else AX_REFRESH_BUDGET_SEC
                 latest_frame, windows, elements, monitors, active_mon = await self._observe_screen(
                     refresh_ax=do_refresh_ax,
                     bg_refresh_ax=do_refresh_ax,
@@ -1362,11 +1530,10 @@ class SkyfallLoop:
                     pass
                 return _DispatchOutcome(ok=True, acted=True)
             t_wait0 = time.monotonic()
-            baseline = await asyncio.to_thread(grab_screen_thumb, mon)
-            frame, woke = await asyncio.to_thread(
-                wait_for_screen_change_or_timeout_sync,
-                baseline,
+            frame, woke, changed_mon = await asyncio.to_thread(
+                wait_for_monitors_change_sync,
                 mon,
+                mons,
                 max_edge=DEFAULT_CAPTURE_EDGE,
                 max_wait_s=wait_s,
                 stop_check=lambda: self._step_interrupt.is_set() or self._cancel_event.is_set(),
@@ -1374,10 +1541,17 @@ class SkyfallLoop:
             if self._cancel_event.is_set() or self._step_interrupt.is_set():
                 return _DispatchOutcome(ok=False, detail="cancelled")
             elapsed_ms = round((time.monotonic() - t_wait0) * 1000)
+            if woke:
+                if changed_mon is not None and len(mons) > 1 and changed_mon != mon.index:
+                    detail_txt = f"Monitor {changed_mon} changed after {elapsed_ms}ms"
+                else:
+                    detail_txt = f"screen changed after {elapsed_ms}ms"
+            else:
+                detail_txt = ""
             return _DispatchOutcome(
                 ok=True,
                 acted=True,
-                detail=f"screen changed after {elapsed_ms}ms" if woke else "",
+                detail=detail_txt,
                 prefetched_frame=frame,
                 woke_on_change=woke,
             )
@@ -1531,6 +1705,14 @@ class SkyfallLoop:
                 await self.emit("cursor.click_fx", {"x": tx, "y": ty})
             return _DispatchOutcome(ok=True, acted=True)
 
+        pre_open_wids: set[int] = set()
+        if cmd.op == "open" and self.driver.connected:
+            pre_open_wids = {
+                int(w["window_id"])
+                for w in self.driver.windows
+                if isinstance(w, dict) and w.get("window_id") is not None
+            }
+
         delivery = (
             "foreground"
             if (
@@ -1576,25 +1758,61 @@ class SkyfallLoop:
             await self.emit("cursor.click_fx", {"x": x, "y": y})
         elif cmd.op == "drag":
             await self._move_cursor(cmd.args["x2"], cmd.args["y2"], wait_for_paint=True)
-        elif cmd.op == "open" and result.target_x is not None and result.target_y is not None:
-            # Automatically follow activated windows onto their monitor!
-            dest_mon = monitor_for_point(result.target_x, result.target_y, mons)
-            if dest_mon.index != self._active_monitor:
-                self._active_monitor = dest_mon.index
-                cx, cy = dest_mon.center
-                await self.emit(
-                    "monitor.active",
-                    {
-                        "index": dest_mon.index,
-                        "left": dest_mon.phys_left,
-                        "top": dest_mon.phys_top,
-                        "width": dest_mon.phys_width,
-                        "height": dest_mon.phys_height,
-                        "center_x": cx,
-                        "center_y": cy,
-                    },
-                )
-            await self._move_cursor(result.target_x, result.target_y)
+        elif cmd.op == "open":
+            tx_open, ty_open = result.target_x, result.target_y
+            # Cold-launch window wait: apps like Spotify/Discord/VS Code/browsers often return
+            # from `launch_app` before their window materializes. Poll `refresh_windows()` up to
+            # 3.5s (interruptible by steer/Esc) so we immediately follow the launched window onto
+            # its monitor instead of burning wasted `wait` + `monitor N` LLM round-trips!
+            if (tx_open is None or ty_open is None) and self.driver.connected:
+                target_str = str(cmd.args.get("target") or "").strip()
+                if target_str and not target_str.startswith(("http://", "https://", "mailto:")):
+                    launched_pid = None
+                    if isinstance(result.detail, dict) and result.detail.get("pid"):
+                        try:
+                            launched_pid = int(result.detail["pid"])
+                        except (TypeError, ValueError):
+                            launched_pid = None
+                    found_win = await self._wait_for_launched_window(
+                        target_str, pre_open_wids, launched_pid=launched_pid, max_wait_s=3.5
+                    )
+                    if found_win is not None:
+                        b = found_win.get("bounds") or found_win
+                        wx = int(b.get("x") or 0)
+                        wy = int(b.get("y") or 0)
+                        ww = max(1, int(b.get("width") or 1))
+                        wh = max(1, int(b.get("height") or 1))
+                        tx_open = wx + ww // 2
+                        ty_open = wy + wh // 2
+                        if found_win.get("pid"):
+                            try:
+                                self.driver.active_pid = int(found_win["pid"])
+                            except (TypeError, ValueError):
+                                pass
+                        if found_win.get("window_id"):
+                            try:
+                                self.driver.active_window_id = int(found_win["window_id"])
+                            except (TypeError, ValueError):
+                                pass
+            if tx_open is not None and ty_open is not None:
+                # Automatically follow activated or newly launched windows onto their monitor!
+                dest_mon = monitor_for_point(tx_open, ty_open, mons)
+                if dest_mon.index != self._active_monitor:
+                    self._active_monitor = dest_mon.index
+                    cx, cy = dest_mon.center
+                    await self.emit(
+                        "monitor.active",
+                        {
+                            "index": dest_mon.index,
+                            "left": dest_mon.phys_left,
+                            "top": dest_mon.phys_top,
+                            "width": dest_mon.phys_width,
+                            "height": dest_mon.phys_height,
+                            "center_x": cx,
+                            "center_y": cy,
+                        },
+                    )
+                await self._move_cursor(tx_open, ty_open)
         return _DispatchOutcome(ok=True, acted=True, detail=result.message)
 
     async def _ask_confirm(self, *, summary: str, require_physical: bool = False) -> bool:

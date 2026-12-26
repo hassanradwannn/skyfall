@@ -2572,13 +2572,13 @@ def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
 
     wait_stage = {"call": 0}
 
-    def _fake_wait_or_timeout(baseline, mon, **kw):
+    def _fake_wait_monitors(active_mon, mons, **kw):
         wait_stage["call"] += 1
-        waited_monitors.append((mon.index, mon.left))
+        waited_monitors.append((active_mon.index, active_mon.left))
         frame = Frame(jpeg=b"\xff\xd8\xff\xd9", width=640, height=360, ts=time.monotonic(), seq=wait_stage["call"])
         if wait_stage["call"] == 1:
-            return frame, True   # woke early on screen change!
-        return frame, False      # static timeout
+            return frame, True, active_mon.index   # woke early on screen change!
+        return frame, False, None      # static timeout
 
     def _fake_cap(edge=1920, _m=None, **_kw):
         cap_calls.append(edge)
@@ -2586,7 +2586,7 @@ def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
 
     monkeypatch.setattr(loop_mod, "list_monitors", lambda: mons3)
     monkeypatch.setattr(loop_mod, "grab_screen_thumb", lambda _m=None: base_thumb)
-    monkeypatch.setattr(loop_mod, "wait_for_screen_change_or_timeout_sync", _fake_wait_or_timeout)
+    monkeypatch.setattr(loop_mod, "wait_for_monitors_change_sync", _fake_wait_monitors)
     monkeypatch.setattr(loop_mod, "capture_frame_now", _fake_cap)
     monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: _WaitLoopProvider())
 
@@ -2742,6 +2742,13 @@ def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
         await asyncio.wait_for(sky._prewarm_task, timeout=1.0)
         assert prewarm_calls == ["antigravity:hydrogen"]
 
+        # Duplicate Esc x 2 within 350ms is debounced (no second redundant prewarm!)
+        await sky.cancel("global_double_escape")
+        await asyncio.sleep(0.02)
+        assert prewarm_calls == ["antigravity:hydrogen"]
+
+        # After debounce window passes, a fresh Esc x 2 triggers a clean prewarm
+        sky._last_double_esc_ts = 0.0
         await sky.cancel("double_escape")
         assert sky._prewarm_task is not None
         await asyncio.wait_for(sky._prewarm_task, timeout=1.0)
@@ -2869,3 +2876,268 @@ def test_v0234_double_esc_never_leaks_turn_lock_and_auto_evicts_wedged_lock(monk
             got.turn_lock.release()
 
     asyncio.run(_run_auto_evict())
+
+
+def test_v0235_all_monitor_wait_open_autofollow_preroute_ttft_and_debounce(monkeypatch):
+    """v0.2.35 speedups:
+    1. All-monitor wake-on-change `wait` wakes immediately when a non-active display changes
+       while ignoring continuous ambient video playback on another side display.
+    2. Cold-launch `open "<App>"` polls `refresh_windows()` until the window appears and
+       automatically switches `active_mon` to that window's monitor (cutting 4 turns -> 2!).
+    3. Dynamic Turn-1 active-monitor pre-routing routes onto the monitor hosting a mentioned
+       already-open app (zero hardcoded app names; cuts 2 turns -> 1!).
+    4. First-token (TTFT) stall watchdog cancels a silent upstream stall and retries once on a
+       fresh ACP session instead of hanging for 57s.
+    """
+    import time
+    from PIL import Image, ImageDraw
+    from skyfall_brain import capture as cap_mod
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.providers import antigravity as agy_mod
+    from skyfall_brain.providers.base import StreamTiming
+    from skyfall_brain.types import ActionResult, Frame
+
+    m1 = cap_mod.MonitorInfo(1, 0, 0, 1920, 1080, is_primary=True, position_hint="primary")
+    m2 = cap_mod.MonitorInfo(2, 1920, 0, 1920, 1080, is_primary=False, position_hint="right")
+    m3 = cap_mod.MonitorInfo(3, -1920, 0, 1920, 1080, is_primary=False, position_hint="left")
+    mons3 = [m1, m2, m3]
+
+    # 1. All-monitor `wait`: Monitor 3 plays continuous ambient video (changes every frame),
+    #    Monitor 1 stays static, Monitor 2 opens a popup on poll #2 -> wakes immediately with changed_mon=2!
+    img_static = Image.new("RGB", (640, 360), (30, 34, 40))
+    img_popup = img_static.copy()
+    ImageDraw.Draw(img_popup).rectangle([120, 80, 420, 260], fill=(230, 230, 235))
+    video_frames = [
+        Image.new("RGB", (640, 360), (20, 20, 20)),
+        Image.new("RGB", (640, 360), (160, 40, 40)),
+        Image.new("RGB", (640, 360), (40, 180, 90)),
+        Image.new("RGB", (640, 360), (60, 80, 220)),
+    ]
+    grab_counts = {1: 0, 2: 0, 3: 0}
+
+    def _fake_grab_multi(mon=None):
+        idx = mon.index if mon is not None else 1
+        grab_counts[idx] += 1
+        if idx == 3:
+            return video_frames[grab_counts[3] % len(video_frames)]
+        if idx == 2:
+            # Quiet at baseline (1) and mid-check (2) and first poll (3), then popup appears on grab 4!
+            return img_popup if grab_counts[2] >= 4 else img_static
+        return img_static
+
+    monkeypatch.setattr(cap_mod, "_grab_pil_sync", _fake_grab_multi)
+    t0 = time.monotonic()
+    f_all, woke_all, changed_idx = cap_mod.wait_for_monitors_change_sync(
+        m1, mons3, max_edge=640, min_wait_s=0.18, max_wait_s=4.0, poll_s=0.04, post_change_settle_s=0.02
+    )
+    dt_all = time.monotonic() - t0
+    assert f_all is not None and woke_all is True
+    assert changed_idx == 2, f"Expected Monitor 2 wakeup (ignoring Monitor 3 video), got {changed_idx}"
+    assert dt_all < 1.2
+
+    # 2. Cold-launch `open "Spotify"` waits briefly for window on Monitor 2 and auto-follows
+    #    -> Turn 2 immediately captures Monitor 2 without wasting `wait` or `monitor 2` turns!
+    captured_mons_open: list[int] = []
+
+    class _ColdLaunchDriver(CuaDriverBridge):
+        def __init__(self) -> None:
+            super().__init__(dry_fallback=True)
+            self.connected = True
+            self.refreshes = 0
+            self.windows = [
+                {"window_id": 10, "pid": 100, "app_name": "WhatsApp.Root.exe", "title": "WhatsApp",
+                 "bounds": {"x": 0, "y": 0, "width": 1920, "height": 1030}},
+            ]
+
+        async def refresh_windows(self):
+            self.refreshes += 1
+            if self.refreshes >= 3:
+                self.windows = [
+                    {"window_id": 10, "pid": 100, "app_name": "WhatsApp.Root.exe", "title": "WhatsApp",
+                     "bounds": {"x": 0, "y": 0, "width": 1920, "height": 1030}},
+                    {"window_id": 22, "pid": 222, "app_name": "Spotify.exe", "title": "Spotify Premium",
+                     "bounds": {"x": 1920, "y": 0, "width": 1920, "height": 1030}},
+                ]
+            return list(self.windows)
+
+        async def refresh_elements(self, query=None):
+            return []
+
+        async def execute(self, cmd, *, delivery_mode: str = "background") -> ActionResult:
+            if cmd.op == "open":
+                # Cold launch returns ok with target_x=None before window appears!
+                return ActionResult(ok=True, route="foreground", effect="confirmed", detail={"pid": 222})
+            return ActionResult(ok=True, route=delivery_mode, effect="confirmed")
+
+    class _TwoTurnSpotifyProvider:
+        name = "fake:open-follow"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+            self.turn = 0
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            self.turn += 1
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            if self.turn == 1:
+                yield 'open "Spotify"\n'
+            else:
+                assert "Active Monitor: 2" in messages[-1].content
+                yield "click 500 905 left\ndone\n"
+            self.timing.mark_done()
+
+    def _cap_track(edge=1920, mon=None, **_kw):
+        captured_mons_open.append(mon.index if mon else 1)
+        return Frame(jpeg=b"\xff\xd8\xff\xd9", width=640, height=360, ts=time.monotonic(), seq=0)
+
+    monkeypatch.setattr(loop_mod, "list_monitors", lambda: mons3)
+    monkeypatch.setattr(loop_mod, "capture_frame_now", _cap_track)
+    monkeypatch.setattr(loop_mod, "STEP_SETTLE_SEC", 0.0)
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: _TwoTurnSpotifyProvider())
+
+    async def _run_open_follow():
+        async def emit(_e, _d):
+            pass
+
+        drv = _ColdLaunchDriver()
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=drv, frames=FrameRingBuffer())
+        await sky.handle_utterance("open Spotify and unpause my music")
+        # Turn 1 captured Monitor 1, `open "Spotify"` waited for window & auto-followed to Monitor 2,
+        # and Turn 2 immediately captured Monitor 2 (only 2 turns total instead of 4!)
+        assert captured_mons_open == [1, 2]
+        assert sky._active_monitor == 2
+
+    asyncio.run(_run_open_follow())
+
+    # 3. Dynamic Turn-1 pre-routing: Spotify is ALREADY open on Monitor 2 while active_mon=1 ->
+    #    "unpause Spotify" immediately captures Monitor 2 on Turn 1 (1 turn instead of 2)!
+    captured_mons_pre: list[int] = []
+
+    class _AlreadyOpenDriver(CuaDriverBridge):
+        def __init__(self) -> None:
+            super().__init__(dry_fallback=True)
+            self.connected = True
+            self.windows = [
+                {"window_id": 10, "pid": 100, "app_name": "WhatsApp.Root.exe", "title": "WhatsApp",
+                 "bounds": {"x": 0, "y": 0, "width": 1920, "height": 1030}},
+                {"window_id": 22, "pid": 222, "app_name": "Spotify.exe", "title": "Spotify Premium",
+                 "bounds": {"x": 1920, "y": 0, "width": 1920, "height": 1030}},
+            ]
+
+        async def refresh_windows(self):
+            return list(self.windows)
+
+        async def refresh_elements(self, query=None):
+            return []
+
+        async def execute(self, cmd, *, delivery_mode: str = "background") -> ActionResult:
+            return ActionResult(ok=True, route=delivery_mode, effect="confirmed")
+
+    class _OneTurnProvider:
+        name = "fake:preroute"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+            self.calls = 0
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            self.calls += 1
+            self.timing.mark_headers()
+            self.timing.mark_token()
+            assert "Active Monitor: 2" in messages[-1].content
+            yield "click 500 905 left\ndone\n"
+            self.timing.mark_done()
+
+    p_one = _OneTurnProvider()
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda edge=1920, mon=None, **_kw: (captured_mons_pre.append(mon.index if mon else 1), Frame(jpeg=b"\xff\xd8\xff\xd9", width=640, height=360, ts=time.monotonic(), seq=0))[1])
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: p_one)
+
+    async def _run_preroute():
+        async def emit(_e, _d):
+            pass
+
+        sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=_AlreadyOpenDriver(), frames=FrameRingBuffer())
+        assert sky._active_monitor == 1
+        await sky.handle_utterance("unpause Spotify")
+        assert captured_mons_pre == [2]
+        assert p_one.calls == 1
+
+    asyncio.run(_run_preroute())
+
+    # 4. TTFT stall watchdog: Attempt 1 stalls with 0 tokens -> cancels stalled session and
+    #    automatically retries on a fresh session (sess-2) and succeeds!
+    monkeypatch.setitem(agy_mod._TTFT_TIMEOUT_BY_EFFORT, "low", 0.12)
+
+    class _StallThenFastClient:
+        def __init__(self) -> None:
+            self.closed = False
+            self.supports_images = True
+            self.turn_lock = asyncio.Lock()
+            self.sessions: list[str] = []
+            self.cancelled_sessions: list[str] = []
+            self._queues: dict[str, asyncio.Queue[dict[str, Any] | None]] = {}
+
+            class _T:
+                def __init__(self, outer):
+                    self._outer = outer
+
+                async def send(self, msg):
+                    if msg.get("method") == "session/cancel":
+                        self._outer.cancelled_sessions.append(str((msg.get("params") or {}).get("sessionId")))
+
+            self.t = _T(self)
+
+        def subscribe(self, sid: str):
+            q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+            self._queues[sid] = q
+            return q
+
+        def unsubscribe(self, sid: str):
+            self._queues.pop(sid, None)
+
+        async def request(self, method: str, params: dict[str, Any], timeout: float = 30.0):
+            if method == "session/new":
+                sid = f"ttft-sess-{len(self.sessions) + 1}"
+                self.sessions.append(sid)
+                return {"sessionId": sid}
+            if method == "session/prompt":
+                sid = params["sessionId"]
+                if sid == "ttft-sess-1":
+                    # Simulate 57s silent upstream stall!
+                    await asyncio.sleep(5.0)
+                    return {"stopReason": "end_turn"}
+                q = self._queues.get(sid)
+                if q is not None:
+                    q.put_nowait({
+                        "sessionId": sid,
+                        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "click 935 915\ndone\n"}},
+                    })
+                return {"stopReason": "end_turn"}
+            return {}
+
+    async def _run_ttft_watchdog():
+        agy_mod.reset_warm_sessions()
+        argv = ["agy", "acp", "--stdio", "--include-default-customizations=false", "--disable-telemetry"]
+        cli = _StallThenFastClient()
+        prov = AntigravityProvider("hydrogen", effort="low")
+        monkeypatch.setattr(prov, "_build_argv", lambda: argv)
+
+        async def _fake_shared(_a, _tf=None):
+            return cli
+
+        monkeypatch.setattr(agy_mod, "_shared_client", _fake_shared)
+
+        chunks = []
+        async for ch in prov.stream([Message("system", "sys"), Message("user", "decrease volume")]):
+            chunks.append(ch)
+        assert "".join(chunks) == "click 935 915\ndone\n"
+        assert cli.sessions == ["ttft-sess-1", "ttft-sess-2"]
+        assert cli.cancelled_sessions == ["ttft-sess-1"]
+        agy_mod.reset_warm_sessions()
+
+    asyncio.run(_run_ttft_watchdog())
