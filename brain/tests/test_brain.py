@@ -2753,3 +2753,119 @@ def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
         assert len(prewarm_calls) == 2
 
     asyncio.run(_run_double_esc_prewarm())
+
+
+def test_v0234_double_esc_never_leaks_turn_lock_and_auto_evicts_wedged_lock(monkeypatch):
+    """v0.2.34 regression:
+    1. Double-Esc (`_active_task.cancel()` fired twice 20ms apart like rust_double_escape +
+       global_double_escape) while a slow provider stream is awaiting tokens MUST cancel
+       `next_task`, run `aiter.aclose()` cleanly (no swallowed RuntimeError), release
+       `turn_lock`, and allow the very next normal request to finish immediately!
+    2. If `client.turn_lock` is ever wedged beyond timeout, `_acquire_turn_lock` automatically
+       evicts and respawns a fresh ACP client instead of hanging forever.
+    """
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain.providers import antigravity as agy_mod
+    from skyfall_brain.providers.base import StreamTiming
+
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *_a, **_kw: None)
+
+    turn_lock = asyncio.Lock()
+    stream_entered = asyncio.Event()
+    cleanup_ran = {"closed": False}
+
+    class _LockHoldingProvider:
+        name = "fake:lock-holder"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+            self.turn = 0
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            self.turn += 1
+            self.timing.mark_headers()
+            await turn_lock.acquire()
+            try:
+                if self.turn == 1:
+                    stream_entered.set()
+                    await asyncio.sleep(30.0)
+                    yield "wait 5000\n"
+                else:
+                    self.timing.mark_token()
+                    yield 'say "Instant response after double-Esc!"\ndone\n'
+                    self.timing.mark_done()
+            finally:
+                cleanup_ran["closed"] = True
+                turn_lock.release()
+
+    prov = _LockHoldingProvider()
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: prov)
+
+    async def _run_cancel_lock():
+        bubbles: list[str] = []
+
+        async def emit(ev, data):
+            if ev == "bubble.stream" and not data.get("streaming"):
+                bubbles.append(str(data.get("text") or ""))
+
+        sky = SkyfallLoop(
+            config=Config(mode=ExecutionMode.DRIVE),
+            emit=emit,
+            driver=CuaDriverBridge(dry_fallback=True),
+            frames=FrameRingBuffer(),
+        )
+        t1 = sky.start_utterance_background("play chess")
+        assert t1 is not None
+        await asyncio.wait_for(stream_entered.wait(), timeout=2.0)
+
+        # Simulate Windows double-fire: rust_double_escape followed 15ms later by global_double_escape!
+        await sky.cancel("rust_double_escape")
+        await asyncio.sleep(0.015)
+        await sky.cancel("global_double_escape")
+        await asyncio.sleep(0.05)
+
+        assert cleanup_ran["closed"] is True
+        assert not turn_lock.locked(), "turn_lock leaked after double-Esc!"
+
+        # Next normal request must NOT hang — must complete in < 1.0s!
+        await asyncio.wait_for(sky.handle_utterance("normal quick request"), timeout=1.5)
+        assert any("Instant response" in b for b in bubbles)
+
+    asyncio.run(_run_cancel_lock())
+
+    # Defense in depth: wedged turn_lock auto-evicts & respawns a fresh ACP client
+    async def _run_auto_evict():
+        agy_mod.reset_warm_sessions()
+        argv = ["agy", "acp", "--stdio"]
+        evicted: list[list[str]] = []
+
+        class _StubClient:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+                self.closed = False
+                self.turn_lock = asyncio.Lock()
+
+        wedged = _StubClient("wedged")
+        fresh = _StubClient("fresh")
+        await wedged.turn_lock.acquire()  # permanently held!
+
+        async def _fake_evict(a):
+            evicted.append(list(a))
+
+        async def _fake_shared(_a, _tf=None):
+            return fresh
+
+        monkeypatch.setattr(agy_mod, "_evict_client", _fake_evict)
+        monkeypatch.setattr(agy_mod, "_shared_client", _fake_shared)
+
+        p = AntigravityProvider("hydrogen", effort="low")
+        got = await p._acquire_turn_lock(wedged, argv, timeout=0.05)  # type: ignore[arg-type]
+        try:
+            assert got is fresh
+            assert len(evicted) == 1
+        finally:
+            got.turn_lock.release()
+
+    asyncio.run(_run_auto_evict())

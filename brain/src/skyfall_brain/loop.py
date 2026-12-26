@@ -491,10 +491,11 @@ class SkyfallLoop:
         When triggered by double-Esc (or disconnect), also resets session memory so the next
         command starts a genuinely fresh session — and on double-Esc immediately pre-warms a
         fresh provider session in the background so Skyfall is ready the instant you call it again."""
+        was_cancelled = self._cancel_event.is_set()
         self._cancel_event.set()
         self._step_interrupt.set()
         self._last_cancel_reason = reason
-        if self._current_goal or self.is_busy:
+        if self._current_goal or (self.is_busy and not was_cancelled):
             self.last_run_summary = {
                 "status": "cancelled_by_user" if reason in (*_DOUBLE_ESC_REASONS, "bar_stop", "tray_stop", "escape", "preempted_by_user") else "cancelled",
                 "reason": reason,
@@ -948,6 +949,7 @@ class SkyfallLoop:
                 # instead of waiting for the entire old step to finish!
                 aiter = stream_with_screen(provider, turn_messages, latest_frame).__aiter__()
                 interrupt_task = asyncio.create_task(self._wait_any_interrupt())
+                next_task: asyncio.Task[str] | None = None
                 try:
                     while not self._cancel_event.is_set() and not self._step_interrupt.is_set() and not user_denied:
                         next_task = asyncio.create_task(aiter.__anext__())
@@ -961,11 +963,14 @@ class SkyfallLoop:
                                 await next_task
                             except (asyncio.CancelledError, StopAsyncIteration):
                                 pass
+                            next_task = None
                             break
                         try:
                             delta = next_task.result()
                         except StopAsyncIteration:
+                            next_task = None
                             break
+                        next_task = None
                         if self._cancel_event.is_set() or self._step_interrupt.is_set():
                             break
                         raw_accum += delta
@@ -982,9 +987,19 @@ class SkyfallLoop:
                 finally:
                     if not interrupt_task.done():
                         interrupt_task.cancel()
+                    # CRITICAL: Always cancel and drain `next_task` BEFORE `aiter.aclose()`!
+                    # On double-Esc (`_active_task.cancel()`), skipping this leaves `aiter.__anext__()`
+                    # still running, causing `aiter.aclose()` to raise `RuntimeError: asynchronous
+                    # generator is already running` and permanently leaking `ACPClient.turn_lock`!
+                    if next_task is not None and not next_task.done():
+                        next_task.cancel()
+                        try:
+                            await asyncio.wait_for(asyncio.shield(next_task), timeout=2.0)
+                        except BaseException:
+                            pass
                     try:
-                        await aiter.aclose()  # type: ignore[attr-defined]
-                    except Exception:
+                        await asyncio.wait_for(asyncio.shield(aiter.aclose()), timeout=2.5)  # type: ignore[attr-defined]
+                    except BaseException:
                         pass
 
                 if not self._cancel_event.is_set() and not self._step_interrupt.is_set() and not user_denied:

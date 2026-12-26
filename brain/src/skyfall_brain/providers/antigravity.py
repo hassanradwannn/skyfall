@@ -170,7 +170,10 @@ class ProcessACPTransport(ACPTransport):
         data = (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
         self.proc.stdin.write(data)
         try:
-            await self.proc.stdin.drain()
+            async with asyncio.timeout(5.0):
+                await self.proc.stdin.drain()
+        except TimeoutError as exc:
+            raise ProviderError("The ACP agent stdin pipe stalled") from exc
         except (BrokenPipeError, ConnectionResetError) as exc:
             raise ProviderError("The ACP agent closed stdin") from exc
 
@@ -557,19 +560,19 @@ class AntigravityProvider:
             sess = await client.request(
                 "session/new",
                 {"cwd": tempfile.gettempdir(), "mcpServers": []},
-                timeout=30.0,
+                timeout=10.0,
             )
         except ProviderError as exc:
             msg_low = str(exc).lower()
             if self._transport_factory is None and (
-                (client.antigravity and "auth" in msg_low) or "timed out" in msg_low
+                (client.antigravity and "auth" in msg_low) or "timed out" in msg_low or "stalled" in msg_low
             ):
                 await _evict_client(argv)
                 client = await _shared_client(argv, self._transport_factory)
                 sess = await client.request(
                     "session/new",
                     {"cwd": tempfile.gettempdir(), "mcpServers": []},
-                    timeout=30.0,
+                    timeout=10.0,
                 )
             else:
                 raise
@@ -652,13 +655,35 @@ class AntigravityProvider:
             _WARM_SESSIONS[sess_key] = session_id
         return session_id, True
 
+    async def _acquire_turn_lock(
+        self,
+        client: ACPClient,
+        argv: list[str],
+        *,
+        timeout: float = 8.0,
+    ) -> ACPClient:
+        """Acquire `client.turn_lock` with a bounded timeout; if a wedged/orphaned turn or
+        stalled pipe holds the lock longer than `timeout`, automatically evict & respawn a
+        fresh ACP client instead of deadlocking future requests forever."""
+        try:
+            await asyncio.wait_for(client.turn_lock.acquire(), timeout=timeout)
+            return client
+        except TimeoutError:
+            await _evict_client(argv)
+            fresh = await _shared_client(argv, self._transport_factory)
+            await asyncio.wait_for(fresh.turn_lock.acquire(), timeout=timeout)
+            return fresh
+
     async def prewarm(self) -> bool:
         """Pre-boot the warm `agy acp` subprocess + session in the background so Turn 1 is instant."""
         try:
             argv = self._build_argv()
             client = await _shared_client(argv, self._transport_factory)
-            async with client.turn_lock:
+            client = await self._acquire_turn_lock(client, argv, timeout=8.0)
+            try:
                 await self._get_or_create_session(client, argv)
+            finally:
+                client.turn_lock.release()
             return True
         except Exception:
             return False
@@ -676,9 +701,12 @@ class AntigravityProvider:
         client = await _shared_client(argv, self._transport_factory)
         self.timing.mark_headers()
 
-        async with client.turn_lock:
+        client = await self._acquire_turn_lock(client, argv, timeout=8.0)
+        try:
             async for chunk in self._stream_turn(client, argv, messages, images):
                 yield chunk
+        finally:
+            client.turn_lock.release()
 
     async def _stream_turn(
         self, client: ACPClient, argv: list[str], messages: Sequence[Message], images: Sequence[Frame],
