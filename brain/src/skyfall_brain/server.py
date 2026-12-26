@@ -85,6 +85,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
         config.ask_before_foreground = ui_settings["ask_before_foreground"]
     if isinstance(ui_settings.get("speak_replies"), bool):
         config.speak_replies = ui_settings["speak_replies"]
+    if isinstance(ui_settings.get("listen_for_steers"), bool):
+        config.listen_for_steers = ui_settings["listen_for_steers"]
     if isinstance(ui_settings.get("stt"), str):
         config.stt = ui_settings["stt"]
     if isinstance(ui_settings.get("stt_language"), str):
@@ -114,6 +116,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
     approval_mic = MicRecorder(preferred_device=config.mic_device)
     approval_mic_task: asyncio.Task[None] | None = None
     voice_session_active = False
+    manual_steer_requested = False
+    steer_wake_event = asyncio.Event()
     installing_vendors: set[str] = set()
     pcm_buffer = bytearray()
 
@@ -133,8 +137,10 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
     loop = SkyfallLoop(config=config, emit=emit, driver=driver, frames=frames)
 
     async def _on_global_double_esc() -> None:
-        nonlocal voice_session_active
+        nonlocal voice_session_active, manual_steer_requested
         voice_session_active = False
+        manual_steer_requested = False
+        steer_wake_event.set()
         mic.request_stop()
         approval_mic.request_stop()
         pcm_buffer.clear()
@@ -271,6 +277,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
     await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
 
     def _can_auto_steer_voice() -> bool:
+        if not config.listen_for_steers:
+            return False
         if not mic.backend:
             return False
         spec = (stt.spec or "").lower()
@@ -281,25 +289,53 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
         vm = voice_models_status()
         return bool(vm.get("stt_ready"))
 
-    def _start_native_mic_session(*, start_turn: int = 0) -> None:
-        nonlocal voice_session_active, mic_task
+    def _start_native_mic_session(*, start_turn: int = 0, manual_steer: bool = False) -> None:
+        nonlocal voice_session_active, manual_steer_requested, mic_task
+        if manual_steer:
+            manual_steer_requested = True
+            steer_wake_event.set()
         if mic_task and not mic_task.done():
             return
         voice_session_active = True
 
         async def _run_native_mic() -> None:
-            nonlocal voice_session_active
+            nonlocal voice_session_active, manual_steer_requested
             turn = start_turn
             empty_initial_retries = 0
             try:
                 while voice_session_active:
                     active_task = loop.active_task
                     if active_task is not None and not active_task.done():
-                        # CONCURRENT STEERING MODE: stay listening while Skyfall works!
+                        # Only keep the mic open while working if auto-steer is enabled in Settings
+                        # OR the user explicitly pressed the listen shortcut/button to steer!
+                        if not config.listen_for_steers and not manual_steer_requested:
+                            steer_wake_event.clear()
+                            wake_task = asyncio.create_task(steer_wake_event.wait())
+                            try:
+                                await asyncio.wait(
+                                    {active_task, wake_task},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                            finally:
+                                if not wake_task.done():
+                                    wake_task.cancel()
+                            if not voice_session_active:
+                                break
+                            if active_task.done() and not manual_steer_requested:
+                                await loop.tts.wait_until_done()
+                                if not voice_session_active:
+                                    break
+                                await asyncio.sleep(0.25)
+                                turn += 1
+                            continue
+
+                        # CONCURRENT STEERING MODE (auto-steer ON or user pressed shortcut while working!)
+                        is_manual = manual_steer_requested
                         await loop.tts.wait_until_done()
                         if not voice_session_active:
                             break
                         if active_task.done():
+                            manual_steer_requested = False
                             continue
                         await emit(
                             "voice.listening",
@@ -316,26 +352,40 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
 
                             pcm = await mic.record(
                                 on_level=_on_lvl_steer,
-                                max_seconds=45.0,
-                                silence_seconds=0.75,
-                                no_speech_timeout=0.0,
-                                speech_threshold=0.018,
-                                min_speech_ms=180.0,
+                                max_seconds=15.0 if is_manual else 45.0,
+                                silence_seconds=0.80 if is_manual else 0.75,
+                                no_speech_timeout=8.0 if is_manual else 0.0,
+                                speech_threshold=0.008 if is_manual else 0.018,
+                                min_speech_ms=100.0 if is_manual else 180.0,
                                 require_speech=True,
                             )
                         except Exception:
                             pcm = b""
                         finally:
                             active_task.remove_done_callback(_wake_on_task_done)
+                            if is_manual:
+                                manual_steer_requested = False
 
                         if not voice_session_active:
                             break
+                        if is_manual and not config.listen_for_steers:
+                            # Close manual steer mic indicator immediately (before transcription/continue)
+                            # so Rust voice_listening always resets cleanly even if active_task finishes mid-STT.
+                            await emit(
+                                "voice.listening",
+                                {
+                                    "active": False,
+                                    "status": "Transcribing…" if (pcm and len(pcm) >= 3200) else "",
+                                },
+                            )
                         if pcm and len(pcm) >= 3200:
                             try:
                                 heard = await stt.transcribe(pcm)
                             except Exception:
                                 heard = ""
-                            if voice_session_active and heard and _is_meaningful_steer(heard):
+                            if is_manual and not config.listen_for_steers:
+                                await emit("voice.listening", {"active": False, "status": ""})
+                            if voice_session_active and heard and (is_manual or _is_meaningful_steer(heard)):
                                 await emit("bubble.transcript", {"text": heard, "final": True})
                                 if loop.is_busy or loop.has_pending_prompt:
                                     await loop.handle_utterance(heard)
@@ -508,20 +558,31 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
 
                         approval_mic_task = asyncio.create_task(_run_approval_mic())
                 elif mic_task and not mic_task.done():
-                    # Strictly idempotent: duplicate start events (OS hotkey repeat, UI race)
-                    # must never toggle listening OFF — only `input.voice.stop` stops listening.
-                    await emit(
-                        "voice.listening",
-                        {
-                            "active": True,
-                            "status": "Listening to steer…" if loop.is_busy else "Listening…",
-                            "steering": loop.is_busy,
-                        },
-                    )
+                    if loop.is_busy and not mic.active:
+                        # Pressing the listen shortcut while working (with auto-steer off) immediately
+                        # engages voice steering for this task!
+                        manual_steer_requested = True
+                        steer_wake_event.set()
+                    else:
+                        # Strictly idempotent: duplicate start events (OS hotkey repeat, UI race)
+                        # must never toggle listening OFF — only `input.voice.stop` stops listening.
+                        await emit(
+                            "voice.listening",
+                            {
+                                "active": True,
+                                "status": "Listening to steer…" if loop.is_busy else "Listening…",
+                                "steering": loop.is_busy,
+                            },
+                        )
                 else:
-                    _start_native_mic_session(start_turn=0)
+                    _start_native_mic_session(
+                        start_turn=1 if loop.is_busy else 0,
+                        manual_steer=loop.is_busy,
+                    )
             elif mtype == "input.voice.stop":
                 voice_session_active = False
+                manual_steer_requested = False
+                steer_wake_event.set()
                 mic.request_stop()
                 approval_mic.request_stop()
             elif mtype == "input.voice.partial":
@@ -550,6 +611,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                     )
             elif mtype == "input.cancel":
                 voice_session_active = False
+                manual_steer_requested = False
+                steer_wake_event.set()
                 mic.request_stop()
                 approval_mic.request_stop()
                 pcm_buffer.clear()
@@ -595,6 +658,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                     asyncio.create_task(stt.prewarm())
                 mic.set_preferred_device(config.mic_device)
                 approval_mic.set_preferred_device(config.mic_device)
+                if "listen_for_steers" in data and config.listen_for_steers and loop.is_busy:
+                    steer_wake_event.set()
                 await emit("settings.state", redact_settings_for_ui(updated))
                 schedule_diagnostics(force=bool({"provider", "api_keys", "stt", "tts", "mic_device"} & data.keys()))
             elif mtype == "diagnostics.get":

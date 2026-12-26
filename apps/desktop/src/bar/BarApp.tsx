@@ -30,6 +30,7 @@ const INITIAL_SETTINGS: SkyfallSettings = {
   mode: "drive",
   cursor_pace: "balanced",
   speak_replies: false,
+  listen_for_steers: false,
   stt: "parakeet:v3",
   stt_language: "",
   mic_device: "auto",
@@ -67,6 +68,7 @@ export const BarApp: React.FC = () => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<any>(null);
   const listeningRef = useRef(false);
+  const cursorStateRef = useRef<CursorState>("idle");
   const connectedRef = useRef(false);
   const diagnosticsRef = useRef<DiagnosticsState | null>(null);
   const pendingPatchesRef = useRef<Record<string, unknown>[]>([]);
@@ -79,6 +81,10 @@ export const BarApp: React.FC = () => {
   useEffect(() => {
     listeningRef.current = listening;
   }, [listening]);
+
+  useEffect(() => {
+    cursorStateRef.current = cursorState;
+  }, [cursorState]);
 
   useEffect(() => {
     connectedRef.current = connected;
@@ -281,10 +287,11 @@ export const BarApp: React.FC = () => {
     const unlistenVoiceIntent = listen<boolean>("skyfall://voice-intent", (ev) => {
       const wantListen = Boolean(ev.payload);
       if (wantListen) {
+        const busy = cursorStateRef.current === "working" || cursorStateRef.current === "thinking";
         setView("bar");
         setListening(true);
         setHeardText("");
-        setVoiceStatus("Listening…");
+        setVoiceStatus(busy ? "Listening to steer…" : "Listening…");
       } else {
         setListening(false);
         setVoiceStatus("");
@@ -371,9 +378,10 @@ export const BarApp: React.FC = () => {
       window.setTimeout(() => setVoiceStatus((cur) => (cur === "Connecting to Brain…" ? "" : cur)), 2500);
       return;
     }
+    const busy = cursorStateRef.current === "working" || cursorStateRef.current === "thinking";
     setListening(true);
     setHeardText("");
-    setVoiceStatus(reason ? "Say Allow or Cancel…" : "Listening…");
+    setVoiceStatus(reason ? "Say Allow or Cancel…" : busy ? "Listening to steer…" : "Listening…");
     // Always prefer native Brain MicRecorder + bundled offline Parakeet v3 STT (works on
     // Windows WebView2 where webkitSpeechRecognition immediately errors with `network`,
     // Linux WebKit2GTK, and macOS, AND supports continuous follow-up listening!).
@@ -644,7 +652,11 @@ export const BarApp: React.FC = () => {
         type="button"
         className={`sf-bar-icon ${listening ? "listening" : ""}`}
         onClick={() => (listening ? stopVoice() : startVoice())}
-        title={`Speak to Skyfall (${settings.shortcuts.toggle_listen})`}
+        title={
+          isWorking
+            ? `Speak to steer (${settings.shortcuts.toggle_listen})`
+            : `Speak to Skyfall (${settings.shortcuts.toggle_listen})`
+        }
         aria-label="Toggle microphone"
       >
         <Mic size={14} />

@@ -754,6 +754,25 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                 />
               </div>
 
+              <label className="sf-toggle-card">
+                <div>
+                  <div className="sf-row-title">Auto-listen for mid-task steers</div>
+                  <div className="sf-row-sub">
+                    Keep the mic open while Skyfall works so you can interrupt anytime. When off, press{" "}
+                    <strong>{settings.shortcuts.toggle_listen}</strong> while working to steer by voice.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.listen_for_steers)}
+                  onChange={async (e) => {
+                    const next = e.target.checked;
+                    await onSavePatch({ listen_for_steers: next });
+                    flash(next ? "Auto-steer listening on" : "Auto-steer listening off");
+                  }}
+                />
+              </label>
+
               <div className="sf-divider" />
 
               <div className="sf-update-box">

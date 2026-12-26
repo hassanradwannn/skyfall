@@ -22,6 +22,7 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
         "mode": cfg.mode.value,
         "cursor_pace": cfg.cursor_pace,
         "speak_replies": cfg.speak_replies,
+        "listen_for_steers": cfg.listen_for_steers,
         "stt": cfg.stt,
         "stt_language": cfg.stt_language,
         "mic_device": cfg.mic_device,
@@ -97,6 +98,8 @@ def save_ui_settings(patch: dict[str, Any], cfg: Config) -> dict[str, Any]:
         cfg.ask_before_foreground = current["ask_before_foreground"]
     if isinstance(current.get("speak_replies"), bool):
         cfg.speak_replies = current["speak_replies"]
+    if isinstance(current.get("listen_for_steers"), bool):
+        cfg.listen_for_steers = current["listen_for_steers"]
     if isinstance(current.get("stt"), str):
         cfg.stt = current["stt"]
     if isinstance(current.get("stt_language"), str):

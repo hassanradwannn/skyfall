@@ -69,6 +69,7 @@ class Config:
     mic_device: str = "auto"
     tts: str = "kokoro"          # "kokoro" | "cartesia" | "none"
     speak_replies: bool = False  # Text bubbles always shown; voice replies opt-in
+    listen_for_steers: bool = False  # Off by default; press listen shortcut while working to steer by voice
     cursor_pace: str = "balanced"  # "deliberate" | "balanced" | "fastest"
     host: str = "127.0.0.1"
     port: int = 8765
@@ -102,6 +103,7 @@ class Config:
                 "mic_device",
                 "tts",
                 "speak_replies",
+                "listen_for_steers",
                 "cursor_pace",
                 "host",
                 "port",

@@ -1778,3 +1778,195 @@ def test_v0227_cursor_context_skip_redundant_glide_and_unprimed_coord_space(monk
         assert fired == [True]
 
     asyncio.run(_run_esc())
+
+
+def test_listen_for_steers_off_by_default_and_manual_shortcut_triggers_steer(monkeypatch, tmp_path):
+    """v0.2.28: Auto-listening for mid-task steers is OFF by default, toggleable in settings,
+    and pressing the listen shortcut (`input.voice.start`) while a task is running engages
+    one-shot voice steering immediately."""
+    import json as _json
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain import server as server_mod
+    from skyfall_brain import settings_store as ss
+    from skyfall_brain.providers.base import StreamTiming
+
+    monkeypatch.setattr(ss, "settings_json_path", lambda: tmp_path / "settings.json")
+    cfg = Config()
+    assert cfg.listen_for_steers is False
+
+    defaults = ss.load_ui_settings(cfg)
+    assert defaults["listen_for_steers"] is False
+
+    updated = ss.save_ui_settings({"listen_for_steers": True}, cfg)
+    assert updated["listen_for_steers"] is True
+    assert cfg.listen_for_steers is True
+    updated_off = ss.save_ui_settings({"listen_for_steers": False}, cfg)
+    assert updated_off["listen_for_steers"] is False
+    assert cfg.listen_for_steers is False
+
+    # End-to-end handle_session test:
+    # 1) Typed task with listen_for_steers=False never auto-opens steering mic.
+    # 2) Sending input.voice.start while the task is running immediately opens "Listening to steer…",
+    #    records the manual steer, delivers it to the running task, and resets voice.listening=False!
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *a, **kw: None)
+
+    class _FakeDriver(_BackgroundNeedsForegroundDriver):
+        connected = True
+
+        async def start(self) -> bool:
+            return True
+
+        async def stop(self) -> None:
+            pass
+
+    class _SteerableProvider:
+        name = "fake:steerable"
+        supports_images = False
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+            self.calls = 0
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            self.calls += 1
+            self.timing.mark_headers()
+            if self.calls == 1:
+                await asyncio.sleep(5.0)
+                yield 'say "Original"\ndone\n'
+                return
+            self.timing.mark_token()
+            yield 'say "Steered!"\ndone\n'
+            self.timing.mark_done()
+
+    class _FakeMic:
+        backend = "sounddevice"
+        preferred_device = "auto"
+
+        def __init__(self, preferred_device: str = "auto") -> None:
+            self.active = False
+            self.record_calls = 0
+
+        def set_preferred_device(self, dev: str) -> None:
+            self.preferred_device = dev
+
+        def request_stop(self) -> None:
+            pass
+
+        async def record(self, **_kw) -> bytes:
+            self.active = True
+            self.record_calls += 1
+            try:
+                await asyncio.sleep(0.03)
+                return b"\x01\x02" * 2000 if self.record_calls == 1 else b""
+            finally:
+                self.active = False
+
+    class _FakeSTT:
+        spec = "parakeet:v3"
+
+        def __init__(self, spec: str = "parakeet:v3", **_kw) -> None:
+            self.spec = spec
+
+        async def prewarm(self) -> bool:
+            return True
+
+        async def transcribe(self, _pcm: bytes) -> str:
+            return "actually open terminal"
+
+    class _FakeWS:
+        def __init__(self, incoming: list[tuple[float, dict[str, Any]]]) -> None:
+            self._incoming = list(incoming)
+            self.sent: list[dict[str, Any]] = []
+
+        async def send(self, raw: str) -> None:
+            self.sent.append(_json.loads(raw))
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> str:
+            if not self._incoming:
+                raise StopAsyncIteration
+            delay, payload = self._incoming.pop(0)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            return _json.dumps(payload)
+
+    class _FakeUpdater:
+        class _Status:
+            def to_dict(self) -> dict[str, Any]:
+                return {"state": "idle"}
+
+        status = _Status()
+
+        def set_listener(self, _cb) -> None:
+            pass
+
+    class _NoopEscWatcher:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self) -> bool:
+            return False
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(server_mod, "CuaDriverBridge", lambda **_kw: _FakeDriver())
+    monkeypatch.setattr(server_mod, "MicRecorder", _FakeMic)
+    monkeypatch.setattr(server_mod, "SpeechRecognizer", _FakeSTT)
+    monkeypatch.setattr(server_mod, "DoubleEscapeWatcher", _NoopEscWatcher)
+    monkeypatch.setattr(server_mod, "voice_models_status", lambda: {"stt_ready": True, "tts_ready": True})
+    monkeypatch.setattr(server_mod, "discover_all_providers", lambda _c: {})
+    monkeypatch.setattr(server_mod, "list_audio_inputs", lambda **_kw: [])
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: _SteerableProvider())
+
+    async def _run_session():
+        # Step 1: Send typed task, wait 0.25s (must NOT auto-open steering mic!),
+        # Step 2: Send input.voice.start while busy (MUST open "Listening to steer…" and steer!),
+        # Step 3: Wait for steered task to finish cleanly.
+        ws = _FakeWS(
+            [
+                (0.02, {"type": "input.text", "data": {"text": "open settings"}}),
+                (0.28, {"type": "input.voice.start", "data": {}}),
+                (0.45, {"type": "input.voice.stop", "data": {}}),
+            ]
+        )
+        await server_mod.handle_session(ws, Config(mode=ExecutionMode.DRIVE), _FakeUpdater())  # type: ignore[arg-type]
+
+        # Collect voice.listening events BEFORE vs AFTER manual input.voice.start
+        voice_events = [m["data"] for m in ws.sent if m.get("type") == "voice.listening"]
+        # First active voice event must be the manual steer (steering=True)
+        active_voice = [v for v in voice_events if v.get("active") is True]
+        assert active_voice, f"Expected manual steer voice.listening event, got: {voice_events}"
+        assert active_voice[0].get("steering") is True
+        assert "steer" in str(active_voice[0].get("status", "")).lower()
+        # Steered transcript and steered reply must have arrived!
+        assert any(
+            m.get("type") == "bubble.transcript" and "actually open terminal" in str(m["data"].get("text"))
+            for m in ws.sent
+        )
+        assert any(
+            m.get("type") == "bubble.stream" and "Steered!" in str(m["data"].get("text"))
+            for m in ws.sent
+        )
+        # Final voice.listening state is inactive
+        assert voice_events[-1].get("active") is False
+
+        # Now verify that WITHOUT input.voice.start, typed task NEVER opens steering mic at all
+        ws_quiet = _FakeWS(
+            [
+                (0.02, {"type": "input.text", "data": {"text": "open settings"}}),
+                (0.30, {"type": "input.cancel", "data": {"reason": "test"}}),
+            ]
+        )
+        await server_mod.handle_session(ws_quiet, Config(mode=ExecutionMode.DRIVE), _FakeUpdater())  # type: ignore[arg-type]
+        quiet_voice = [
+            m["data"]
+            for m in ws_quiet.sent
+            if m.get("type") == "voice.listening" and m["data"].get("active") is True
+        ]
+        assert quiet_voice == [], f"Auto-steer mic should stay OFF by default, got: {quiet_voice}"
+
+    asyncio.run(_run_session())

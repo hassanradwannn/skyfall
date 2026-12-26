@@ -30,6 +30,7 @@ export interface SkyfallSettings {
   mode: ExecutionMode;
   cursor_pace: CursorPace;
   speak_replies: boolean;
+  listen_for_steers?: boolean;
   stt: string;
   stt_language: string;
   mic_device?: string;
