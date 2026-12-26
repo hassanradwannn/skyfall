@@ -23,6 +23,15 @@ In **Settings → Providers → Custom ACP**, enter the launch command as a JSON
 
 Vision-capable models receive a desktop image. Models that cannot accept images receive local screen text and accessibility observations. Source installs can add local screen text recognition with `uv pip install -e '.[screen-ocr]'` from the `brain` directory.
 
+## Optional External Agent MCP & Portable Skill
+
+External agents (Antigravity, Claude Code, Codex, Cursor, Hermes, etc.) can optionally connect to a running Skyfall instance over **strictly loopback-only (`127.0.0.1`) MCP** without affecting Skyfall's normal voice, typed, or `agy` CLI workflow:
+
+- **Delegation (`skyfall_do`, `skyfall_steer`, `skyfall_status`, `skyfall_stop`):** Delegate full multi-step visual tasks to Skyfall's own configured backend.
+- **Direct Computer Use (`skyfall_observe`, `skyfall_act`, `skyfall_guide`, `skyfall_say`, `skyfall_set_mode`):** Let vision-capable agents read the live `0..1000` gridded screen, windows, monitors, cursor position, and `#N` AX elements and execute batched actions or non-clicking Guide annotations directly through Skyfall's `cua-driver` + Cloud Cursor.
+- **Setup:** Use stdio (`skyfall-brain mcp`) on demand, or opt in to the loopback-only Bearer-authenticated HTTP endpoint (`http://127.0.0.1:8766/mcp`, off by default) under **Settings → Agents / MCP**.
+- **Portable Agent Skill:** Drop [`skills/skyfall-computer-use/SKILL.md`](skills/skyfall-computer-use/SKILL.md) into any agent's skills directory (or click **Copy Agent Skill** in Settings).
+
 ## Keyboard Shortcuts
 
 | Shortcut (Win/Linux · macOS) | Action |

@@ -48,7 +48,9 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("doctor", help="Inspect providers, Antigravity CLI, cua-driver, and API keys")
     sub.add_parser("models", help="List supported vendor:model families")
-    sub.add_parser("mcp", help="Run Skyfall MCP server over stdio")
+    p_mcp = sub.add_parser("mcp", help="Run Skyfall MCP server over stdio (connects to running Skyfall on 127.0.0.1)")
+    p_mcp.add_argument("--port", type=int, default=None, help="Skyfall Brain loopback port (default 8765)")
+    p_mcp.add_argument("--url", default=None, help="Explicit loopback control WS URL (default ws://127.0.0.1:<port>/v1/control)")
 
     p_dl = sub.add_parser("download-models", help="Download offline STT (Parakeet v3) and TTS (Kokoro-82M) models")
     p_dl.add_argument("--dest", default=None, help="Destination directory (defaults to Skyfall user models dir)")
@@ -84,7 +86,9 @@ def main(argv: list[str] | None = None) -> int:
             print(v)
         return 0
     if args.cmd == "mcp":
-        asyncio.run(run_mcp_stdio(cfg))
+        if args.port:
+            cfg.port = args.port
+        asyncio.run(run_mcp_stdio(cfg, control_url=args.url))
         return 0
     if args.cmd == "serve":
         if args.host:

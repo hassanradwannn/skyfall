@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Keyboard, Layers, Mic, MousePointer, RefreshCw, X } from "lucide-react";
+import { Copy, Keyboard, Layers, Mic, MousePointer, Plug, RefreshCw, X } from "lucide-react";
+import SKYFALL_SKILL_MD from "../../../../skills/skyfall-computer-use/SKILL.md?raw";
 import { SkyfallLogo } from "../shared/SkyfallLogo";
 import { CustomSelect } from "../shared/CustomSelect";
 import { startWindowDrag } from "../shared/windowDrag";
@@ -24,7 +25,7 @@ import {
   type UpdaterState,
 } from "../shared/protocol";
 
-export type TabId = "providers" | "shortcuts" | "cursor" | "voice" | "system";
+export type TabId = "providers" | "shortcuts" | "cursor" | "voice" | "agents" | "system";
 
 interface SettingsPaneProps {
   settings: SkyfallSettings;
@@ -183,6 +184,17 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   const [shortcutError, setShortcutError] = useState("");
   const [autostartEnabled, setAutostartEnabled] = useState<boolean>(Boolean(settings.start_on_login));
   const [autostartError, setAutostartError] = useState("");
+  const [mcpConfigMode, setMcpConfigMode] = useState<"http" | "stdio">("http");
+  const [showMcpToken, setShowMcpToken] = useState(false);
+
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      flash(`Copied ${label}`);
+    } catch {
+      flash(`Could not copy ${label}`);
+    }
+  };
 
   useEffect(() => {
     invoke<boolean>("get_autostart")
@@ -312,6 +324,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               ["shortcuts", "Shortcuts", Keyboard],
               ["cursor", "Cursor & Mode", MousePointer],
               ["voice", "Voice", Mic],
+              ["agents", "Agents / MCP", Plug],
               ["system", "Updates", RefreshCw],
             ] as [TabId, string, React.FC<{ size?: number }>][]
           ).map(([id, label, Icon]) => (
@@ -824,6 +837,182 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               </div>
             </div>
           )}
+
+          {tab === "agents" && (() => {
+            const mcpEnabled = Boolean(settings.mcp_http_enabled);
+            const mcpPort = settings.mcp_http_port || 8766;
+            const mcpUrl = diagnostics?.mcp_http_url || `http://127.0.0.1:${mcpPort}/mcp`;
+            const mcpToken = settings.mcp_token || "";
+            const brainPath = diagnostics?.skyfall_brain_path || "skyfall-brain";
+            const httpSnippet = JSON.stringify(
+              {
+                mcpServers: {
+                  skyfall: {
+                    url: mcpUrl,
+                    headers: {
+                      Authorization: `Bearer ${mcpToken || "<ENABLE_LOCAL_MCP_TO_GENERATE_TOKEN>"}`,
+                    },
+                  },
+                },
+              },
+              null,
+              2,
+            );
+            const stdioSnippet = JSON.stringify(
+              {
+                mcpServers: {
+                  skyfall: {
+                    command: brainPath,
+                    args: ["mcp"],
+                  },
+                },
+              },
+              null,
+              2,
+            );
+            const activeSnippet = mcpConfigMode === "http" ? httpSnippet : stdioSnippet;
+
+            return (
+              <div className="sf-pane">
+                <h2>External Agents &amp; MCP</h2>
+                <p className="sf-sub">
+                  Optional loopback-only (<code>127.0.0.1</code>) Computer-Use bridge so external agents (Antigravity,
+                  Claude Code, Codex, Cursor, Hermes) can delegate tasks to Skyfall or drive the screen directly.
+                  Does not affect normal voice or typed commands.
+                </p>
+
+                <label className="sf-toggle-card">
+                  <div>
+                    <div className="sf-row-title">Enable Local MCP Server (HTTP)</div>
+                    <div className="sf-row-sub">
+                      Binds strictly to <code>127.0.0.1:{mcpPort}/mcp</code> with Bearer auth (never exposed to the
+                      network). Off by default; <code>skyfall-brain mcp</code> stdio works on demand either way.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={mcpEnabled}
+                    onChange={async (e) => {
+                      const next = e.target.checked;
+                      await onSavePatch({ mcp_http_enabled: next });
+                      flash(next ? "Local MCP server enabled" : "Local MCP server stopped");
+                    }}
+                  />
+                </label>
+
+                {diagnostics?.mcp_http_error && <div className="sf-err">{diagnostics.mcp_http_error}</div>}
+
+                <div className="sf-update-box" style={{ marginTop: 12 }}>
+                  <div className="sf-diag">
+                    <div className="sf-diag-line">
+                      <span>Local HTTP endpoint</span>
+                      <span className={`sf-prov-badge ${diagnostics?.mcp_http_running ? "ready" : ""}`}>
+                        <span className={`sf-prov-dot ${diagnostics?.mcp_http_running ? "ready" : ""}`} />
+                        {diagnostics?.mcp_http_running ? `Listening (${mcpUrl})` : "Off"}
+                      </span>
+                    </div>
+                    <div className="sf-diag-line">
+                      <span>Stdio command</span>
+                      <strong style={{ fontSize: 11, opacity: 0.85 }}>{brainPath} mcp</strong>
+                    </div>
+                  </div>
+
+                  {mcpToken && (
+                    <div className="sf-field" style={{ marginTop: 12, marginBottom: 0 }}>
+                      <label className="sf-label">Local Bearer Token</label>
+                      <div className="sf-inline-row">
+                        <input
+                          className="sf-input"
+                          readOnly
+                          type={showMcpToken ? "text" : "password"}
+                          value={mcpToken}
+                        />
+                        <button
+                          type="button"
+                          className="sf-btn-secondary"
+                          onClick={() => setShowMcpToken((v) => !v)}
+                        >
+                          {showMcpToken ? "Hide" : "Show"}
+                        </button>
+                        <button
+                          type="button"
+                          className="sf-btn-secondary"
+                          onClick={() => copyText(mcpToken, "Bearer token")}
+                        >
+                          <Copy size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="sf-btn-secondary"
+                          onClick={async () => {
+                            await onSavePatch({ regenerate_mcp_token: true });
+                            flash("Regenerated MCP token");
+                          }}
+                        >
+                          Rotate
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="sf-field" style={{ marginTop: 14 }}>
+                  <div className="sf-label-row">
+                    <label className="sf-label">MCP Client Configuration</label>
+                    <div className="sf-inline-row" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className={mcpConfigMode === "http" ? "sf-btn-primary" : "sf-btn-secondary"}
+                        style={{ padding: "4px 10px", fontSize: 11 }}
+                        onClick={() => setMcpConfigMode("http")}
+                      >
+                        Local HTTP
+                      </button>
+                      <button
+                        type="button"
+                        className={mcpConfigMode === "stdio" ? "sf-btn-primary" : "sf-btn-secondary"}
+                        style={{ padding: "4px 10px", fontSize: 11 }}
+                        onClick={() => setMcpConfigMode("stdio")}
+                      >
+                        Stdio
+                      </button>
+                    </div>
+                  </div>
+                  <pre
+                    style={{
+                      margin: "6px 0 8px",
+                      padding: "10px 12px",
+                      borderRadius: 8,
+                      background: "rgba(0,0,0,0.35)",
+                      border: "1px solid rgba(255,255,255,0.08)",
+                      fontSize: 11,
+                      lineHeight: 1.45,
+                      overflowX: "auto",
+                      color: "#d6e0f0",
+                    }}
+                  >
+                    {activeSnippet}
+                  </pre>
+                  <div className="sf-inline-row">
+                    <button
+                      type="button"
+                      className="sf-btn-secondary"
+                      onClick={() => copyText(activeSnippet, "MCP config")}
+                    >
+                      Copy MCP Config
+                    </button>
+                    <button
+                      type="button"
+                      className="sf-btn-secondary"
+                      onClick={() => copyText(SKYFALL_SKILL_MD, "Agent Skill (SKILL.md)")}
+                    >
+                      Copy Agent Skill (SKILL.md)
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {tab === "system" && (
             <div className="sf-pane">

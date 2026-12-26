@@ -1970,3 +1970,272 @@ def test_listen_for_steers_off_by_default_and_manual_shortcut_triggers_steer(mon
         assert quiet_voice == [], f"Auto-steer mic should stay OFF by default, got: {quiet_voice}"
 
     asyncio.run(_run_session())
+
+
+def test_mcp_off_by_default_dual_modes_http_auth_and_zero_regression(monkeypatch, tmp_path):
+    """v0.2.29: Local MCP server is OFF by default, strictly 127.0.0.1 loopback-only with Bearer auth,
+    exposes both Delegation (skyfall_do/steer/status/stop) and Direct CUA (observe/act/guide/say/set_mode),
+    never disrupts the desktop UI session on control disconnect, and keeps user commands top priority."""
+    import base64 as _b64
+    import json as _json
+    import socket as _socket
+    import httpx
+    from PIL import Image as _Image
+    from skyfall_brain import loop as loop_mod
+    from skyfall_brain import mcp_server as mcp_mod
+    from skyfall_brain import server as server_mod
+    from skyfall_brain import settings_store as ss
+    from skyfall_brain.capture_gate import encode_jpeg
+    from skyfall_brain.providers.base import StreamTiming
+    from skyfall_brain.types import Frame
+
+    # 0. Regression lock: core Skyfall accuracy/speed constants & defaults untouched
+    assert loop_mod.DEFAULT_CAPTURE_EDGE == 1920
+    assert loop_mod.HIGH_RES_CAPTURE_EDGE == 2560
+    assert loop_mod.AX_REFRESH_BUDGET_SEC == 0.45
+
+    monkeypatch.setattr(ss, "settings_json_path", lambda: tmp_path / "settings.json")
+    cfg = Config()
+    assert cfg.mcp_http_enabled is False
+    assert cfg.listen_for_steers is False
+
+    ui_defaults = ss.load_ui_settings(cfg)
+    assert ui_defaults["mcp_http_enabled"] is False
+    assert ui_defaults["mcp_token"] == ""
+
+    # Enabling local HTTP MCP auto-generates a strong Bearer token; rotating changes it
+    saved_on = ss.save_ui_settings({"mcp_http_enabled": True}, cfg)
+    tok1 = saved_on["mcp_token"]
+    assert isinstance(tok1, str) and len(tok1) >= 24
+    assert cfg.mcp_http_enabled is True and cfg.mcp_token == tok1
+
+    saved_rot = ss.save_ui_settings({"regenerate_mcp_token": True}, cfg)
+    tok2 = saved_rot["mcp_token"]
+    assert tok2 and tok2 != tok1
+    assert "regenerate_mcp_token" not in saved_rot
+
+    # Prepare tiny valid JPEG frame for capture_frame_now
+    img = _Image.new("RGB", (640, 360), (24, 32, 48))
+    jpg, jw, jh = encode_jpeg(img, 640, 75, coord_grid=True)
+    fake_frame = Frame(jpeg=jpg, width=jw, height=jh, ts=1.0, seq=1)
+    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *a, **kw: fake_frame)
+
+    class _MockDelegateProvider:
+        name = "fake:delegate"
+        supports_images = True
+        supports_audio_in = False
+
+        def __init__(self) -> None:
+            self.timing = StreamTiming()
+            self.calls = 0
+
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
+            self.calls += 1
+            self.timing.mark_headers()
+            txt = messages[-1].content
+            if "HIGHEST-PRIORITY STEER OVERRIDE" in txt:
+                self.timing.mark_token()
+                yield 'say "Steered cleanly"\ndone\n'
+                self.timing.mark_done()
+                return
+            if "slow task" in txt.lower() and self.calls == 1:
+                await asyncio.sleep(5.0)
+                yield 'say "Too slow"\ndone\n'
+                return
+            self.timing.mark_token()
+            yield 'click 500 500 left\nsay "Delegated done"\ndone\n'
+            self.timing.mark_done()
+
+    monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: _MockDelegateProvider())
+
+    # Pick an unused ephemeral loopback port for HTTP MCP test
+    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        free_port = s.getsockname()[1]
+
+    async def _run_all():
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        async def emit(ev: str, data: dict[str, Any]) -> None:
+            events.append((ev, data))
+
+        drv = _BackgroundNeedsForegroundDriver()
+        drv.connected = True
+        run_cfg = Config(mode=ExecutionMode.DRIVE, mcp_http_enabled=False, mcp_http_port=free_port, mcp_token=tok2)
+        sky = SkyfallLoop(config=run_cfg, emit=emit, driver=drv, frames=FrameRingBuffer())
+
+        # 1. BrainHub opens ZERO sockets when mcp_http_enabled=False
+        hub = server_mod.BrainHub(run_cfg)
+        hub.register_loop(sky)
+        await hub.sync_mcp_http()
+        assert hub.mcp_http_running is False
+        assert hub.mcp_http is None
+
+        # 2. Turning ON starts strictly 127.0.0.1 HTTP server with Bearer auth
+        run_cfg.mcp_http_enabled = True
+        await hub.sync_mcp_http()
+        assert hub.mcp_http_running is True
+        assert hub.mcp_http is not None and hub.mcp_http.host == "127.0.0.1"
+        url = hub.mcp_http_url
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                # Health check ok, no auth leaked
+                h = await client.get(f"http://127.0.0.1:{free_port}/health")
+                assert h.status_code == 200 and h.json()["ok"] is True
+
+                # Missing / bad Bearer token -> 401
+                r_unauth = await client.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+                assert r_unauth.status_code == 401
+                r_bad = await client.post(
+                    url,
+                    headers={"Authorization": "Bearer wrong-token"},
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                )
+                assert r_bad.status_code == 401
+
+                auth_h = {"Authorization": f"Bearer {tok2}"}
+
+                # initialize + notification (202) + tools/list (all 9 tools!)
+                r_init = await client.post(
+                    url,
+                    headers=auth_h,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+                )
+                assert r_init.status_code == 200
+                assert r_init.json()["result"]["serverInfo"]["name"] == "skyfall"
+
+                r_notif = await client.post(
+                    url,
+                    headers=auth_h,
+                    json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                )
+                assert r_notif.status_code == 202
+
+                r_list = await client.post(
+                    url,
+                    headers=auth_h,
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                )
+                names = {t["name"] for t in r_list.json()["result"]["tools"]}
+                assert names == {
+                    "skyfall_do",
+                    "skyfall_steer",
+                    "skyfall_status",
+                    "skyfall_stop",
+                    "skyfall_observe",
+                    "skyfall_act",
+                    "skyfall_guide",
+                    "skyfall_say",
+                    "skyfall_set_mode",
+                }
+
+                async def _mcp_call(tool_name: str, arguments: dict[str, Any], rid: int = 10) -> dict[str, Any]:
+                    resp = await client.post(
+                        url,
+                        headers=auth_h,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "method": "tools/call",
+                            "params": {"name": tool_name, "arguments": arguments},
+                        },
+                    )
+                    assert resp.status_code == 200
+                    return resp.json()["result"]
+
+                # Direct CUA: skyfall_observe returns clean metadata JSON + native JPEG image block
+                obs_res = await _mcp_call("skyfall_observe", {"include_grid": True, "include_image": True})
+                assert not obs_res.get("isError")
+                assert len(obs_res["content"]) == 2
+                obs_meta = _json.loads(obs_res["content"][0]["text"])
+                assert "image_jpeg_b64" not in obs_meta
+                assert obs_meta["coordinate_grid"] == "0..1000"
+                assert obs_res["content"][1]["type"] == "image"
+                assert obs_res["content"][1]["mimeType"] == "image/jpeg"
+                assert len(_b64.b64decode(obs_res["content"][1]["data"])) > 100
+
+                # Direct CUA: skyfall_act executes batch + temporary mode override restores original mode
+                drv.calls.clear()
+                act_res = await _mcp_call(
+                    "skyfall_act",
+                    {"actions": ["click 400 300 left", 'type "hello"', "press Return"], "mode": "drive", "observe_after": True},
+                )
+                assert not act_res.get("isError")
+                act_data = _json.loads(act_res["content"][0]["text"])
+                assert act_data["ok"] is True
+                assert len(act_data["results"]) == 3
+                assert len(act_res["content"]) == 2 and act_res["content"][1]["type"] == "image"
+                assert [op for op, _ in drv.calls] == ["click", "type", "press"]
+                assert sky.mode == ExecutionMode.DRIVE
+
+                # Guide Mode: draws circle/arrow, refuses click!
+                guide_ok = await _mcp_call("skyfall_guide", {"annotations": ["circle 500 500 40", "clear"]})
+                assert not guide_ok.get("isError")
+                assert any(ev == "guide.draw" for ev, _ in events)
+                guide_bad = await _mcp_call("skyfall_guide", {"annotations": ["click 500 500 left"]})
+                assert guide_bad.get("isError") is True
+
+                # skyfall_say emits bubble silently by default
+                say_res = await _mcp_call("skyfall_say", {"text": "Ready!"})
+                assert not say_res.get("isError")
+                assert any(ev == "bubble.stream" and d.get("text") == "Ready!" for ev, d in events)
+
+                # Delegation: skyfall_do runs full Skyfall loop and returns replies + actions
+                drv.calls.clear()
+                do_res = await _mcp_call("skyfall_do", {"goal": "click center", "wait": True})
+                assert not do_res.get("isError")
+                do_data = _json.loads(do_res["content"][0]["text"])
+                assert do_data["status"] == "done"
+                assert "Delegated done" in do_data["replies"]
+                assert any("click 500 500 left" in a for a in do_data["actions"])
+
+                # Async delegation + mid-task steer via skyfall_steer
+                start_res = await _mcp_call("skyfall_do", {"goal": "do a slow task", "wait": False})
+                assert _json.loads(start_res["content"][0]["text"])["status"] == "started"
+                await asyncio.sleep(0.08)
+                steer_res = await _mcp_call("skyfall_steer", {"instruction": "switch to quick finish"})
+                assert not steer_res.get("isError")
+                if sky.active_task:
+                    await asyncio.wait_for(sky.active_task, timeout=2.0)
+                st_res = await _mcp_call("skyfall_status", {})
+                st_data = _json.loads(st_res["content"][0]["text"])
+                assert st_data["busy"] is False
+                assert "Steered cleanly" in (st_data["last_run"] or {}).get("replies", [])
+
+                # User priority: user-initiated command ALWAYS blocks MCP from hijacking!
+                u_task = sky.start_utterance_background("do a slow task", source="user")
+                assert u_task is not None
+                await asyncio.sleep(0.05)
+                blocked = await _mcp_call("skyfall_act", {"actions": ["click 100 100 left"]})
+                assert blocked.get("isError") is True
+                assert _json.loads(blocked["content"][0]["text"])["status"] == "busy_with_user"
+                await sky.cancel("double_escape")
+                await asyncio.sleep(0.05)
+
+            # Control WS disconnect NEVER cancels or disrupts the desktop SkyfallLoop!
+            class _FakeControlWS:
+                def __init__(self) -> None:
+                    self._msgs = [_json.dumps({"type": "mcp.call", "id": "c1", "name": "skyfall_status", "arguments": {}})]
+                    self.sent: list[dict[str, Any]] = []
+
+                async def send(self, raw: str) -> None:
+                    self.sent.append(_json.loads(raw))
+
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self) -> str:
+                    if not self._msgs:
+                        raise StopAsyncIteration
+                    return self._msgs.pop(0)
+
+            ctrl_ws = _FakeControlWS()
+            await server_mod.handle_control(ctrl_ws, hub)
+            assert len(ctrl_ws.sent) == 1 and ctrl_ws.sent[0]["type"] == "mcp.result"
+            assert hub.active_loop is sky  # desktop session untouched!
+        finally:
+            await hub.close()
+            assert hub.mcp_http_running is False
+
+    asyncio.run(_run_all())

@@ -31,6 +31,9 @@ export interface SkyfallSettings {
   cursor_pace: CursorPace;
   speak_replies: boolean;
   listen_for_steers?: boolean;
+  mcp_http_enabled?: boolean;
+  mcp_http_port?: number;
+  mcp_token?: string;
   stt: string;
   stt_language: string;
   mic_device?: string;
@@ -90,6 +93,10 @@ export interface DiagnosticsState {
   cua_driver_path: string;
   agy_cli_path: string;
   codex_cli_path?: string;
+  skyfall_brain_path?: string;
+  mcp_http_running?: boolean;
+  mcp_http_url?: string;
+  mcp_http_error?: string;
   mic_backend?: string;
   mic_devices?: AudioInputDevice[];
   voice_models?: VoiceModelsStatus;

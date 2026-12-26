@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,9 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
         "cursor_pace": cfg.cursor_pace,
         "speak_replies": cfg.speak_replies,
         "listen_for_steers": cfg.listen_for_steers,
+        "mcp_http_enabled": cfg.mcp_http_enabled,
+        "mcp_http_port": cfg.mcp_http_port,
+        "mcp_token": cfg.mcp_token,
         "stt": cfg.stt,
         "stt_language": cfg.stt_language,
         "mic_device": cfg.mic_device,
@@ -82,8 +86,21 @@ def save_ui_settings(patch: dict[str, Any], cfg: Config) -> dict[str, Any]:
         elif k == "acp_command":
             if isinstance(v, list) and all(isinstance(arg, str) and "\0" not in arg for arg in v):
                 current[k] = v
+        elif k == "regenerate_mcp_token":
+            if bool(v):
+                current["mcp_token"] = secrets.token_urlsafe(24)
+        elif k == "mcp_http_port":
+            try:
+                pnum = int(v)
+                if 1024 <= pnum <= 65535 and pnum != cfg.port:
+                    current["mcp_http_port"] = pnum
+            except (TypeError, ValueError):
+                pass
         else:
             current[k] = v
+
+    if bool(current.get("mcp_http_enabled")) and not str(current.get("mcp_token") or "").strip():
+        current["mcp_token"] = secrets.token_urlsafe(24)
 
     # Apply live to runtime Config
     if isinstance(current.get("provider"), str):
@@ -100,6 +117,12 @@ def save_ui_settings(patch: dict[str, Any], cfg: Config) -> dict[str, Any]:
         cfg.speak_replies = current["speak_replies"]
     if isinstance(current.get("listen_for_steers"), bool):
         cfg.listen_for_steers = current["listen_for_steers"]
+    if isinstance(current.get("mcp_http_enabled"), bool):
+        cfg.mcp_http_enabled = current["mcp_http_enabled"]
+    if isinstance(current.get("mcp_http_port"), int):
+        cfg.mcp_http_port = current["mcp_http_port"]
+    if isinstance(current.get("mcp_token"), str):
+        cfg.mcp_token = current["mcp_token"]
     if isinstance(current.get("stt"), str):
         cfg.stt = current["stt"]
     if isinstance(current.get("stt_language"), str):

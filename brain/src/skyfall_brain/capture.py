@@ -232,13 +232,14 @@ def capture_frame_now(
     monitor: MonitorInfo | None = None,
     *,
     quality: int = 72,
+    coord_grid: bool = True,
 ) -> Frame | None:
-    """Synchronous one-shot screen capture of a monitor (1280px default for fast VLM loops,
-    1920px when high-res precision escalation is requested)."""
+    """Synchronous one-shot screen capture of a monitor (1920px default for crisp VLM loops,
+    2560px when high-res precision escalation is requested)."""
     img = _grab_pil_sync(monitor)
     if img is None:
         return None
-    jpeg, w, h = encode_jpeg(img, max_edge, quality)
+    jpeg, w, h = encode_jpeg(img, max_edge, quality, coord_grid=coord_grid)
     return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0)
 
 

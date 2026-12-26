@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import ctypes
 import math
 import re
@@ -223,6 +224,10 @@ class SkyfallLoop:
         self._cursor_on_screen: bool = False
         self._steer_queue: asyncio.Queue[str] = asyncio.Queue()
         self._step_interrupt = asyncio.Event()
+        self._active_source: str = ""
+        self._current_goal: str = ""
+        self._last_cancel_reason: str = ""
+        self.last_run_summary: dict[str, Any] = {}
 
     @property
     def active_task(self) -> asyncio.Task[None] | None:
@@ -277,18 +282,29 @@ class SkyfallLoop:
         pointer_x: int | None = None,
         pointer_y: int | None = None,
         provider_override: str | None = None,
+        source: str = "user",
     ) -> asyncio.Task[None] | None:
         """Launch or steer an utterance synchronously without awaiting completion
         so `self.active_task` is immediately populated for concurrent voice steering."""
         if self._try_resolve_pending_by_voice(text):
             return self._active_task
         if self._active_task and not self._active_task.done() and not provider_override:
-            asyncio.create_task(self.steer(text))
-            return self._active_task
+            if source == "user" and self._active_source == "mcp":
+                # User always takes immediate priority over an external MCP agent run!
+                self._cancel_event.set()
+                self._step_interrupt.set()
+                self._last_cancel_reason = "preempted_by_user"
+                self._active_task.cancel()
+            else:
+                asyncio.create_task(self.steer(text))
+                return self._active_task
         self._cancel_event.clear()
         self._step_interrupt.clear()
         self._drain_steers()
         self._task_fg_grant = False
+        self._active_source = source
+        self._current_goal = text.strip()
+        self._last_cancel_reason = ""
         self._active_task = asyncio.create_task(
             self._run_utterance(
                 text,
@@ -432,6 +448,19 @@ class SkyfallLoop:
         command starts a genuinely fresh session."""
         self._cancel_event.set()
         self._step_interrupt.set()
+        self._last_cancel_reason = reason
+        if self._current_goal or self.is_busy:
+            self.last_run_summary = {
+                "status": "cancelled_by_user" if reason in ("double_escape", "global_double_escape", "bar_stop", "tray_stop", "escape", "preempted_by_user") else "cancelled",
+                "reason": reason,
+                "goal": self._current_goal,
+                "replies": [],
+                "actions": [],
+                "steps": 0,
+                "monitor": self._active_monitor,
+            }
+        self._current_goal = ""
+        self._active_source = ""
         self._drain_steers()
         self.tts.stop()
         for fut in list(self._pending_confirms.values()):
@@ -457,6 +486,7 @@ class SkyfallLoop:
         pointer_x: int | None = None,
         pointer_y: int | None = None,
         provider_override: str | None = None,
+        source: str = "user",
     ) -> None:
         # 1. Hands-free voice/text approval check BEFORE steering or starting a new task
         if self._try_resolve_pending_by_voice(text):
@@ -465,8 +495,11 @@ class SkyfallLoop:
         # 2. Live mid-task steering: if a workflow is actively running (and not an explicit
         #    provider demo override), steer it live instead of killing its progress!
         if self._active_task and not self._active_task.done() and not provider_override:
-            await self.steer(text)
-            return
+            if source == "user" and self._active_source == "mcp":
+                await self.cancel("preempted_by_user")
+            else:
+                await self.steer(text)
+                return
 
         if self._active_task and not self._active_task.done():
             await self.cancel("replaced")
@@ -474,6 +507,9 @@ class SkyfallLoop:
         self._step_interrupt.clear()
         self._drain_steers()
         self._task_fg_grant = False
+        self._active_source = source
+        self._current_goal = text.strip()
+        self._last_cancel_reason = ""
         self._active_task = asyncio.create_task(
             self._run_utterance(
                 text,
@@ -646,6 +682,17 @@ class SkyfallLoop:
             summary = "\n".join(match.lines)
             self._record_session_turn(text, summary)
             self._pending_local_notes.append(f'User asked "{text}" -> ran locally: {"; ".join(match.lines)}')
+            self.last_run_summary = {
+                "status": "done",
+                "reason": "tier0_instant",
+                "goal": text,
+                "replies": [],
+                "actions": list(match.lines),
+                "steps": 1,
+                "monitor": active_mon.index,
+            }
+            self._current_goal = ""
+            self._active_source = ""
             await self.emit("cursor.state", {"state": CursorState.DONE.value, "label": "Done"})
             await self.emit("telemetry.clock", clock.to_payload())
             return
@@ -1050,14 +1097,47 @@ class SkyfallLoop:
             if all_turn_says:
                 summary_parts.append("Said: " + " ".join(all_turn_says[-2:]))
             self._record_session_turn(text, " | ".join(summary_parts) or "done")
+            self.last_run_summary = {
+                "status": "denied" if user_denied else "done",
+                "reason": "denied_by_user" if user_denied else "completed",
+                "goal": text,
+                "replies": list(all_turn_says),
+                "actions": list(all_turn_actions),
+                "steps": step_idx,
+                "monitor": active_mon.index,
+            }
+            self._current_goal = ""
+            self._active_source = ""
 
             await self.emit("cursor.state", {"state": CursorState.DONE.value, "label": "Done"})
             await self.emit("telemetry.clock", clock.to_payload())
 
         except ProviderError as exc:
+            self.last_run_summary = {
+                "status": "error",
+                "reason": str(exc),
+                "goal": text,
+                "replies": [],
+                "actions": [],
+                "steps": 0,
+                "monitor": self._active_monitor,
+            }
+            self._current_goal = ""
+            self._active_source = ""
             await self.emit("cursor.state", {"state": CursorState.ERROR.value, "label": "Error"})
             await self.emit("bubble.stream", {"text": str(exc), "streaming": False})
         except Exception as exc:
+            self.last_run_summary = {
+                "status": "error",
+                "reason": f"Unexpected error: {exc}",
+                "goal": text,
+                "replies": [],
+                "actions": [],
+                "steps": 0,
+                "monitor": self._active_monitor,
+            }
+            self._current_goal = ""
+            self._active_source = ""
             await self.emit("cursor.state", {"state": CursorState.ERROR.value, "label": "Error"})
             await self.emit("bubble.stream", {"text": f"Unexpected error: {exc}", "streaming": False})
 
@@ -1305,6 +1385,423 @@ class SkyfallLoop:
         except TimeoutError:
             self._pending_fg.pop(req_id, None)
             return ForegroundGrant.DENY
+
+    # ── Optional External-Agent / MCP Control Interface ─────────────────────
+    # Purely additive methods used when external agents connect via MCP.
+    # Zero overhead on normal Skyfall voice/typed operation.
+
+    async def agent_status(self) -> dict[str, Any]:
+        monitors = await asyncio.to_thread(list_monitors)
+        active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
+        cur_pt = (
+            (self._last_cursor_x, self._last_cursor_y)
+            if (self._last_cursor_x is not None and self._last_cursor_y is not None)
+            else _get_os_cursor_pos()
+        )
+        cursor_info: dict[str, Any] | None = None
+        if cur_pt is not None:
+            cx, cy = cur_pt
+            c_mon = monitor_for_point(cx, cy, monitors)
+            cursor_info = {
+                "x": max(0, min(1000, round((cx - c_mon.phys_left) * 1000 / max(1, c_mon.phys_width)))),
+                "y": max(0, min(1000, round((cy - c_mon.phys_top) * 1000 / max(1, c_mon.phys_height)))),
+                "monitor": c_mon.index,
+            }
+        return {
+            "busy": self.is_busy,
+            "active_source": self._active_source or ("user" if self.is_busy else "idle"),
+            "current_goal": self._current_goal if self.is_busy else "",
+            "mode": self.mode.value,
+            "provider": self.provider_spec,
+            "platform": self.config.platform,
+            "driver_connected": self.driver.connected,
+            "active_monitor": active_mon.index,
+            "monitors": [
+                {
+                    "index": m.index,
+                    "primary": m.is_primary,
+                    "position": m.position_hint,
+                    "width": m.phys_width,
+                    "height": m.phys_height,
+                    "left": m.phys_left,
+                    "top": m.phys_top,
+                }
+                for m in monitors
+            ],
+            "cursor": cursor_info,
+            "last_run": dict(self.last_run_summary) if self.last_run_summary else None,
+        }
+
+    async def observe_for_agent(
+        self,
+        *,
+        monitor: int | None = None,
+        high_res: bool = False,
+        include_grid: bool = True,
+        refresh_ax: bool = True,
+        include_image: bool = True,
+    ) -> dict[str, Any]:
+        monitors = await asyncio.to_thread(list_monitors)
+        if monitor is not None:
+            target = self._resolve_monitor(monitors, index=monitor)
+            self._active_monitor = target.index
+        active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
+        self._active_monitor = active_mon.index
+
+        edge = HIGH_RES_CAPTURE_EDGE if high_res else DEFAULT_CAPTURE_EDGE
+        frame_coro = (
+            asyncio.to_thread(capture_frame_now, edge, active_mon, coord_grid=include_grid)
+            if include_image
+            else asyncio.sleep(0, result=None)
+        )
+        win_coro = self.driver.refresh_windows()
+        if refresh_ax and self.driver.connected:
+            frame, windows, elements = await asyncio.gather(
+                frame_coro,
+                win_coro,
+                self._bounded_refresh_elements(budget_s=AX_REFRESH_BUDGET_SEC),
+            )
+        else:
+            frame, windows = await asyncio.gather(frame_coro, win_coro)
+            elements = list(self.driver.elements.values())
+
+        if include_image and frame is None and active_mon.is_primary:
+            frame = await self.driver.capture_desktop()
+
+        cur_pt = (
+            (self._last_cursor_x, self._last_cursor_y)
+            if (self._last_cursor_x is not None and self._last_cursor_y is not None)
+            else _get_os_cursor_pos()
+        )
+        cursor_info: dict[str, Any] | None = None
+        if cur_pt is not None:
+            cx, cy = cur_pt
+            c_mon = monitor_for_point(cx, cy, monitors)
+            cursor_info = {
+                "x": max(0, min(1000, round((cx - c_mon.phys_left) * 1000 / max(1, c_mon.phys_width)))),
+                "y": max(0, min(1000, round((cy - c_mon.phys_top) * 1000 / max(1, c_mon.phys_height)))),
+                "monitor": c_mon.index,
+            }
+
+        win_out: list[dict[str, Any]] = []
+        for w in windows[:20]:
+            b = w.get("bounds") or w
+            wx = int(b.get("x") or 0)
+            wy = int(b.get("y") or 0)
+            ww = max(1, int(b.get("width") or 1))
+            wh = max(1, int(b.get("height") or 1))
+            w_mon = monitor_for_point(wx + ww // 2, wy + wh // 2, monitors)
+            win_out.append(
+                {
+                    "app": str(w.get("app_name") or "?"),
+                    "title": str(w.get("title") or ""),
+                    "monitor": w_mon.index,
+                    "x1": round((wx - w_mon.phys_left) * 1000 / max(1, w_mon.phys_width)),
+                    "y1": round((wy - w_mon.phys_top) * 1000 / max(1, w_mon.phys_height)),
+                    "x2": round((wx + ww - w_mon.phys_left) * 1000 / max(1, w_mon.phys_width)),
+                    "y2": round((wy + wh - w_mon.phys_top) * 1000 / max(1, w_mon.phys_height)),
+                }
+            )
+
+        el_out = [
+            {
+                "id": f"#{e.index}",
+                "role": e.role,
+                "label": e.label,
+                "x": round((e.x - active_mon.phys_left) * 1000 / max(1, active_mon.phys_width)),
+                "y": round((e.y - active_mon.phys_top) * 1000 / max(1, active_mon.phys_height)),
+            }
+            for e in elements[:30]
+            if not e.is_password
+        ]
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "active_monitor": active_mon.index,
+            "coordinate_grid": "0..1000",
+            "grid_overlay": include_grid,
+            "mode": self.mode.value,
+            "driver_connected": self.driver.connected,
+            "busy": self.is_busy,
+            "monitors": [
+                {
+                    "index": m.index,
+                    "primary": m.is_primary,
+                    "position": m.position_hint,
+                    "width": m.phys_width,
+                    "height": m.phys_height,
+                }
+                for m in monitors
+            ],
+            "cursor": cursor_info,
+            "windows": win_out,
+            "elements": el_out,
+        }
+        if include_image and frame is not None:
+            out["image_jpeg_b64"] = base64.b64encode(frame.jpeg).decode("ascii")
+            out["image_width"] = frame.width
+            out["image_height"] = frame.height
+        return out
+
+    async def execute_direct_actions(
+        self,
+        lines: list[str],
+        *,
+        mode: str | None = None,
+        observe_after: bool = False,
+        high_res: bool = False,
+        include_grid: bool = True,
+    ) -> dict[str, Any]:
+        if self.is_busy and self._active_source == "user":
+            return {
+                "ok": False,
+                "status": "busy_with_user",
+                "error": "Skyfall is currently running a user-initiated command. Wait until idle or let the user finish.",
+            }
+        cleaned = [str(line).strip() for line in lines if str(line).strip()]
+        if not cleaned:
+            return {"ok": False, "status": "invalid", "error": "No actions provided."}
+
+        prev_mode = self.mode
+        temp_mode: ExecutionMode | None = None
+        if mode:
+            try:
+                temp_mode = ExecutionMode(mode.strip().lower())
+            except ValueError:
+                return {"ok": False, "status": "invalid", "error": f"Unknown mode: {mode}"}
+
+        self._cancel_event.clear()
+        self._step_interrupt.clear()
+        self._last_cancel_reason = ""
+        monitors = await asyncio.to_thread(list_monitors)
+        active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
+        results: list[dict[str, Any]] = []
+        any_error = False
+        user_denied = False
+        acted_any = False
+        last_op = ""
+
+        if temp_mode is not None:
+            self.mode = temp_mode
+        await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Agent"})
+        try:
+            parser = StreamLineParser()
+            for raw_line in cleaned:
+                if self._cancel_event.is_set():
+                    break
+                parsed_cmds = parser.feed(raw_line + "\n")
+                if not parsed_cmds:
+                    any_error = True
+                    results.append({"line": raw_line, "ok": False, "detail": "unrecognized Skyfall DSL syntax"})
+                    continue
+                for cmd in parsed_cmds:
+                    if self._cancel_event.is_set():
+                        break
+                    if last_op in ("click", "double", "press_el") and cmd.op in ("type", "type_el", "press"):
+                        await asyncio.sleep(0.09)
+                    active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
+                    outcome = await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors)
+                    last_op = cmd.op
+                    if outcome.acted:
+                        acted_any = True
+                        self.driver.invalidate_elements()
+                    if outcome.denied_by_user:
+                        user_denied = True
+                    if not outcome.ok:
+                        any_error = True
+                    results.append(
+                        {
+                            "line": raw_line,
+                            "op": cmd.op,
+                            "ok": outcome.ok,
+                            "acted": outcome.acted,
+                            "detail": outcome.detail,
+                        }
+                    )
+                    if user_denied or self._cancel_event.is_set():
+                        break
+                if user_denied or self._cancel_event.is_set():
+                    break
+        finally:
+            if temp_mode is not None:
+                self.mode = prev_mode
+            if not self._cancel_event.is_set() and not self.is_busy:
+                await self.emit("cursor.state", {"state": CursorState.DONE.value, "label": "Done"})
+
+        cancelled = self._cancel_event.is_set()
+        payload: dict[str, Any] = {
+            "ok": not any_error and not cancelled and not user_denied,
+            "status": (
+                "cancelled_by_user"
+                if cancelled
+                else "denied_by_user"
+                if user_denied
+                else "error"
+                if any_error
+                else "done"
+            ),
+            "cancelled_by_user": cancelled,
+            "denied_by_user": user_denied,
+            "active_monitor": self._active_monitor,
+            "results": results,
+        }
+        if observe_after and not cancelled:
+            if acted_any:
+                await asyncio.sleep(0.18)
+            payload["observation"] = await self.observe_for_agent(
+                high_res=high_res,
+                include_grid=include_grid,
+                refresh_ax=True,
+                include_image=True,
+            )
+        return payload
+
+    async def draw_guide_annotations(self, lines: list[str]) -> dict[str, Any]:
+        allowed_ops = {"point", "point_el", "circle", "arrow", "highlight", "clear", "move", "monitor"}
+        cleaned = [str(line).strip() for line in lines if str(line).strip()]
+        if not cleaned:
+            return {"ok": False, "error": "No guide annotations provided."}
+        monitors = await asyncio.to_thread(list_monitors)
+        active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
+        parser = StreamLineParser()
+        results: list[dict[str, Any]] = []
+        any_error = False
+        self._cancel_event.clear()
+        self._step_interrupt.clear()
+        for raw_line in cleaned:
+            cmds = parser.feed(raw_line + "\n")
+            if not cmds:
+                any_error = True
+                results.append({"line": raw_line, "ok": False, "detail": "unrecognized annotation syntax"})
+                continue
+            for cmd in cmds:
+                if cmd.op not in allowed_ops:
+                    any_error = True
+                    results.append({"line": raw_line, "ok": False, "detail": f"op '{cmd.op}' is not allowed in skyfall_guide"})
+                    continue
+                active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
+                outcome = await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors)
+                results.append({"line": raw_line, "op": cmd.op, "ok": outcome.ok, "detail": outcome.detail})
+                if not outcome.ok:
+                    any_error = True
+        return {"ok": not any_error, "active_monitor": self._active_monitor, "results": results}
+
+    async def show_agent_bubble(self, text: str, *, speak: bool = False) -> dict[str, Any]:
+        msg = text.strip()
+        if not msg:
+            return {"ok": False, "error": "Empty text."}
+        await self.emit("bubble.stream", {"text": msg, "streaming": False})
+        if speak:
+            await self.tts.speak(msg)
+        return {"ok": True, "text": msg, "spoken": bool(speak)}
+
+    async def run_delegated_task(
+        self,
+        goal: str,
+        *,
+        wait: bool = True,
+        mode: str | None = None,
+        monitor: int | None = None,
+        include_screenshot: bool = False,
+        timeout_s: float = 300.0,
+    ) -> dict[str, Any]:
+        cleaned = goal.strip()
+        if not cleaned:
+            return {"ok": False, "status": "invalid", "error": "Goal cannot be empty."}
+        if self.is_busy:
+            who = "user" if self._active_source == "user" else "agent"
+            return {
+                "ok": False,
+                "status": f"busy_with_{who}",
+                "current_goal": self._current_goal,
+                "error": (
+                    "Skyfall is busy with a user command."
+                    if who == "user"
+                    else "Skyfall is already running a delegated task. Use `skyfall_steer` to adjust it or `skyfall_stop` to cancel it."
+                ),
+            }
+
+        prev_mode = self.mode
+        temp_mode: ExecutionMode | None = None
+        if mode:
+            try:
+                temp_mode = ExecutionMode(mode.strip().lower())
+            except ValueError:
+                return {"ok": False, "status": "invalid", "error": f"Unknown mode: {mode}"}
+
+        if monitor is not None:
+            monitors = await asyncio.to_thread(list_monitors)
+            target = self._resolve_monitor(monitors, index=monitor)
+            self._active_monitor = target.index
+
+        if temp_mode is not None:
+            self.mode = temp_mode
+
+        task = self.start_utterance_background(cleaned, source="mcp")
+        if task is None:
+            if temp_mode is not None:
+                self.mode = prev_mode
+            return {"ok": True, "status": "resolved_prompt", "goal": cleaned}
+
+        if not wait:
+            if temp_mode is not None:
+                def _restore(_t: asyncio.Task[None]) -> None:
+                    self.mode = prev_mode
+
+                task.add_done_callback(_restore)
+            return {
+                "ok": True,
+                "status": "started",
+                "goal": cleaned,
+                "provider": self.provider_spec,
+                "mode": self.mode.value,
+                "active_monitor": self._active_monitor,
+            }
+
+        timed_out = False
+        try:
+            if timeout_s and timeout_s > 0:
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
+            else:
+                await task
+        except TimeoutError:
+            timed_out = True
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if temp_mode is not None:
+                self.mode = prev_mode
+
+        if timed_out:
+            return {
+                "ok": True,
+                "status": "still_running",
+                "goal": cleaned,
+                "provider": self.provider_spec,
+                "active_monitor": self._active_monitor,
+                "note": "Task is still running in Skyfall. Call `skyfall_status`, `skyfall_steer`, or `skyfall_stop`.",
+            }
+
+        summary = dict(self.last_run_summary or {})
+        status = str(summary.get("status") or ("cancelled_by_user" if self._cancel_event.is_set() else "done"))
+        out: dict[str, Any] = {
+            "ok": status == "done",
+            "status": status,
+            "reason": str(summary.get("reason") or self._last_cancel_reason or ""),
+            "goal": cleaned,
+            "provider": self.provider_spec,
+            "active_monitor": summary.get("monitor", self._active_monitor),
+            "replies": summary.get("replies", []),
+            "actions": summary.get("actions", []),
+            "steps": summary.get("steps", 0),
+        }
+        if include_screenshot and status != "cancelled_by_user":
+            obs = await self.observe_for_agent(refresh_ax=False, include_image=True)
+            if "image_jpeg_b64" in obs:
+                out["image_jpeg_b64"] = obs["image_jpeg_b64"]
+                out["image_width"] = obs.get("image_width")
+                out["image_height"] = obs.get("image_height")
+        return out
 
 
 def _extract_live_say_preview(raw_accum: str) -> str | None:

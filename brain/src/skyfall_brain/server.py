@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import struct
 import sys
 import time
@@ -28,6 +29,7 @@ from .config import Config
 from .driver.cua_bridge import CuaDriverBridge, find_cua_driver
 from .esc_watcher import DoubleEscapeWatcher
 from .loop import SkyfallLoop
+from .mcp_server import LocalMCPHttpServer, dispatch_mcp_tool
 from .providers import create_provider
 from .providers.antigravity import find_agy
 from .providers.catalog import list_models_for_vendor
@@ -60,7 +62,118 @@ def _is_meaningful_steer(text: str) -> bool:
     return True
 
 
-async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> None:
+def _resolve_brain_cli_path() -> str:
+    if getattr(sys, "frozen", False):
+        return sys.executable
+    return shutil.which("skyfall-brain") or "skyfall-brain"
+
+
+class BrainHub:
+    """Shared registry linking the live desktop SkyfallLoop to optional local MCP clients.
+
+    When `mcp_http_enabled` is False (default), zero extra ports or tasks are created.
+    """
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.active_loop: SkyfallLoop | None = None
+        self.mcp_http: LocalMCPHttpServer | None = None
+        self.mcp_error: str = ""
+
+    def register_loop(self, loop: SkyfallLoop) -> None:
+        self.active_loop = loop
+
+    def unregister_loop(self, loop: SkyfallLoop) -> None:
+        if self.active_loop is loop:
+            self.active_loop = None
+
+    @property
+    def mcp_http_running(self) -> bool:
+        return bool(self.mcp_http and self.mcp_http.running)
+
+    @property
+    def mcp_http_url(self) -> str:
+        if self.mcp_http and self.mcp_http.running:
+            return self.mcp_http.url
+        return f"http://127.0.0.1:{int(self.config.mcp_http_port or 8766)}/mcp"
+
+    async def sync_mcp_http(self) -> None:
+        self.mcp_error = ""
+        want = bool(self.config.mcp_http_enabled)
+        want_port = int(self.config.mcp_http_port or 8766)
+        want_token = str(self.config.mcp_token or "").strip()
+
+        if not want:
+            if self.mcp_http is not None:
+                await self.mcp_http.stop()
+                self.mcp_http = None
+            return
+
+        if (
+            self.mcp_http is not None
+            and self.mcp_http.running
+            and self.mcp_http.port == want_port
+        ):
+            self.mcp_http.token = want_token
+            return
+
+        if self.mcp_http is not None:
+            await self.mcp_http.stop()
+            self.mcp_http = None
+
+        srv = LocalMCPHttpServer(
+            port=want_port,
+            token=want_token,
+            get_loop=lambda: self.active_loop,
+        )
+        try:
+            await srv.start()
+            self.mcp_http = srv
+            print(f"skyfall-mcp listening on {srv.url} (loopback-only)", flush=True)
+        except Exception as exc:
+            self.mcp_error = str(exc)
+            print(f"[skyfall-mcp] Failed to start on 127.0.0.1:{want_port}: {exc}", flush=True)
+
+    async def close(self) -> None:
+        if self.mcp_http is not None:
+            await self.mcp_http.stop()
+            self.mcp_http = None
+
+
+async def handle_control(ws: Any, hub: BrainHub) -> None:
+    """Loopback control WebSocket (`/v1/control`) for `skyfall-brain mcp` stdio bridges.
+
+    Never spawns a duplicate cua-driver, never opens the mic, and never cancels tasks
+    when the MCP bridge disconnects.
+    """
+    async for raw in ws:
+        if isinstance(raw, (bytes, bytearray)):
+            continue
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("type") == "mcp.call":
+            req_id = msg.get("id")
+            name = str(msg.get("name") or "")
+            args = msg.get("arguments") if isinstance(msg.get("arguments"), dict) else {}
+            res = await dispatch_mcp_tool(hub.active_loop, name, args)
+            try:
+                await ws.send(
+                    json.dumps({"type": "mcp.result", "id": req_id, "result": res}, ensure_ascii=False)
+                )
+            except Exception:
+                break
+
+
+async def handle_session(
+    ws: Any,
+    config: Config,
+    updater: SkyfallUpdater,
+    hub: BrainHub | None = None,
+) -> None:
     session_id = uuid.uuid4().hex[:10]
 
     # Load persisted UI settings & apply saved values to runtime config
@@ -87,6 +200,12 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
         config.speak_replies = ui_settings["speak_replies"]
     if isinstance(ui_settings.get("listen_for_steers"), bool):
         config.listen_for_steers = ui_settings["listen_for_steers"]
+    if isinstance(ui_settings.get("mcp_http_enabled"), bool):
+        config.mcp_http_enabled = ui_settings["mcp_http_enabled"]
+    if isinstance(ui_settings.get("mcp_http_port"), int):
+        config.mcp_http_port = ui_settings["mcp_http_port"]
+    if isinstance(ui_settings.get("mcp_token"), str):
+        config.mcp_token = ui_settings["mcp_token"]
     if isinstance(ui_settings.get("stt"), str):
         config.stt = ui_settings["stt"]
     if isinstance(ui_settings.get("stt_language"), str):
@@ -135,6 +254,9 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
             pass
 
     loop = SkyfallLoop(config=config, emit=emit, driver=driver, frames=frames)
+    if hub is not None:
+        hub.register_loop(loop)
+        await hub.sync_mcp_http()
 
     async def _on_global_double_esc() -> None:
         nonlocal voice_session_active, manual_steer_requested
@@ -228,6 +350,10 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
             "cua_driver_path": find_cua_driver(config.cua_driver_bin) or "",
             "agy_cli_path": find_agy(config.agy_bin) or "",
             "codex_cli_path": find_codex(config.codex_bin) or "",
+            "skyfall_brain_path": _resolve_brain_cli_path(),
+            "mcp_http_running": hub.mcp_http_running if hub is not None else False,
+            "mcp_http_url": hub.mcp_http_url if hub is not None else f"http://127.0.0.1:{int(config.mcp_http_port or 8766)}/mcp",
+            "mcp_http_error": hub.mcp_error if hub is not None else "",
             "mic_backend": detect_mic_backend() or "",
             "mic_devices": await asyncio.to_thread(list_audio_inputs, refresh=refresh_audio),
             "voice_models": voice_models_status(),
@@ -660,8 +786,16 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
                 approval_mic.set_preferred_device(config.mic_device)
                 if "listen_for_steers" in data and config.listen_for_steers and loop.is_busy:
                     steer_wake_event.set()
+                mcp_changed = bool({"mcp_http_enabled", "mcp_http_port", "regenerate_mcp_token"} & data.keys())
+                if mcp_changed and hub is not None:
+                    await hub.sync_mcp_http()
                 await emit("settings.state", redact_settings_for_ui(updated))
-                schedule_diagnostics(force=bool({"provider", "api_keys", "stt", "tts", "mic_device"} & data.keys()))
+                schedule_diagnostics(
+                    force=bool(
+                        {"provider", "api_keys", "stt", "tts", "mic_device", "mcp_http_enabled", "mcp_http_port", "regenerate_mcp_token"}
+                        & data.keys()
+                    )
+                )
             elif mtype == "diagnostics.get":
                 schedule_diagnostics(force=True, refresh_audio=True)
             elif mtype == "session.sync":
@@ -729,6 +863,8 @@ async def handle_session(ws: Any, config: Config, updater: SkyfallUpdater) -> No
             elif mtype == "foreground.reply":
                 loop.resolve_foreground(str(data.get("id") or ""), str(data.get("scope") or "deny"))
     finally:
+        if hub is not None:
+            hub.unregister_loop(loop)
         await esc_watcher.stop()
         mic.request_stop()
         approval_mic.request_stop()
@@ -747,16 +883,38 @@ async def serve(config: Config) -> None:
     if sys.platform.startswith("linux"):
         # Keep AT-SPI IsEnabled active for CUA without ever flipping ScreenReaderEnabled/Orca.
         os.environ["CUA_DRIVER_RS_A11Y_ADVERTISE_MODE"] = "is_enabled_only"
+    saved_ui = load_ui_settings(config)
+    if isinstance(saved_ui.get("mcp_http_enabled"), bool):
+        config.mcp_http_enabled = saved_ui["mcp_http_enabled"]
+    if isinstance(saved_ui.get("mcp_http_port"), int):
+        config.mcp_http_port = saved_ui["mcp_http_port"]
+    if isinstance(saved_ui.get("mcp_token"), str):
+        config.mcp_token = saved_ui["mcp_token"]
+
     updater = SkyfallUpdater()
+    hub = BrainHub(config)
+    await hub.sync_mcp_http()
+
+    async def _route(ws: Any) -> None:
+        req = getattr(ws, "request", None)
+        path = str(getattr(req, "path", None) or getattr(ws, "path", "/v1/session") or "/v1/session").split("?", 1)[0]
+        if path == "/v1/control":
+            await handle_control(ws, hub)
+        else:
+            await handle_session(ws, config, updater, hub=hub)
+
     print(
         f"skyfall-brain listening on ws://{config.host}:{config.port}/v1/session "
         f"provider={config.provider} mode={config.mode.value}",
         flush=True,
     )
-    async with websockets.serve(
-        lambda ws: handle_session(ws, config, updater),
-        config.host,
-        config.port,
-        max_size=16 * 1024 * 1024,
-    ):
-        await asyncio.Future()
+    try:
+        async with websockets.serve(
+            _route,
+            config.host,
+            config.port,
+            max_size=16 * 1024 * 1024,
+        ):
+            await asyncio.Future()
+    finally:
+        await hub.close()

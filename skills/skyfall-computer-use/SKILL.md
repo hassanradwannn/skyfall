@@ -1,0 +1,106 @@
+---
+name: skyfall-computer-use
+description: Control or visually inspect the user's live desktop (Windows, Linux, macOS) through an already-running Skyfall instance via MCP — either delegating multi-step visual tasks to Skyfall's own AI backend (skyfall_do) or directly observing and driving the screen yourself (skyfall_observe + skyfall_act + skyfall_guide).
+---
+
+# Skyfall Computer Use (MCP)
+
+Use this skill when the user wants you to inspect, point at, or operate applications on their desktop using their running **Skyfall** stack (`cua-driver` + animated Cloud Cursor + Guide Mode + multi-monitor capture + `Esc × 2` user safety stop).
+
+Skyfall stays strictly loopback-only (`127.0.0.1`). Normal voice/typed Skyfall commands and the user's configured backend (e.g. `agy` CLI) continue working independently, and the user can press **`Esc × 2`** at any time to immediately stop any agent action.
+
+---
+
+## 1. Choosing Between Delegation vs. Direct Control
+
+**Always honor the user's explicit instruction first:**
+
+1. **User asks to delegate to Skyfall** (e.g., *"tell Skyfall to…"*, *"delegate this to Skyfall"*, *"have Skyfall handle…"*):
+   - Call **`skyfall_do(goal=...)`**.
+   - Skyfall's own configured AI backend (`agy` CLI / Codex / etc.) runs the full multi-step visual loop and reports back the final outcome (`replies`, `actions`, `steps`).
+   - Use **`skyfall_steer(instruction=...)`** to redirect an active delegated run mid-task, **`skyfall_status()`** to check progress, and **`skyfall_stop()`** to cancel.
+2. **User asks YOU to do it directly** (e.g., *"do it yourself"*, *"click X yourself"*, *"look at my screen and verify…"*, *"inspect the UI directly"*):
+   - Call **`skyfall_observe()`** to receive the live screenshot + windows + monitors + cursor `(x, y)` + fresh `#N` accessibility elements.
+   - Call **`skyfall_act(actions=[...], observe_after=true)`** to execute batched clicks, typing, scrolling, zooming, or app opens directly through Skyfall's `cua-driver` + Cloud Cursor — with **zero** second LLM call inside Skyfall.
+3. **User asks to point / show / explain without clicking** (e.g., *"show me where that button is"*, *"highlight the export menu"*):
+   - Call **`skyfall_observe()`**, then **`skyfall_guide(annotations=[...])`** (`point`, `circle`, `arrow`, `highlight`, `clear`) and optionally **`skyfall_say(text=...)`**. Never click in Guide requests.
+4. **When the user does not specify how to execute:**
+   - **Prefer `skyfall_do`** for open-ended, multi-step UI workflows (playing a game, navigating unfamiliar apps, filling multi-dialog wizards) or whenever you are running without vision input (text-only / messaging agent).
+   - **Prefer `skyfall_observe` + `skyfall_act`** when you have vision and need fast, exact inspection, UI verification of something you just built, or 1–2 precise deterministic interactions.
+
+---
+
+## 2. Coordinate System, Multi-Monitor & Batching Rules (Direct CUA)
+
+- **Cyan `0..1000` grid:** By default `skyfall_observe(include_grid=true)` overlays a labeled cyan `0..1000` coordinate grid along all four edges of the active monitor (`(0, 0)` = top-left, `(1000, 1000)` = bottom-right). Read coordinates straight off the grid — Skyfall maps them cleanly to exact OS pixels across DPI/Retina displays.
+- **High-res escalation:** Pass `high_res: true` to `skyfall_observe` (2560 px) if icons or dense IDE/spreadsheet text are tiny.
+- **Cursor awareness:** Check `cursor: {x, y, monitor}` in `skyfall_observe` / `skyfall_status`. If the cursor is already sitting on the target control, click it directly without redundant `move` calls.
+- **Multi-monitor switching:** `monitors` lists all displays (`1` = primary; others include `left`, `right`, `above`, `below`) and every open window lists its `monitor`. Pass `monitor: N` to `skyfall_observe` or include `"monitor N"` in `skyfall_act` to switch displays before clicking.
+- **Batch visible deterministic steps:** In `skyfall_act`, combine consecutive actions that are already visible on the current screen into one call — for example:
+  ```json
+  {
+    "actions": [
+      "click 420 92 left",
+      "type \"project roadmap\"",
+      "press Return"
+    ],
+    "observe_after": true
+  }
+  ```
+  Skyfall automatically inserts a short focus-settle pause between clicks and typing. Never guess coordinates for dialogs or menus that haven't opened yet — set `observe_after: true` to see the updated screen in the same round-trip.
+- **Accessibility shortcuts:** When `elements` includes a clean `#N` target matching your button/input, you may use `press #N` or `type #N "text"`, or click its `(x, y)` directly.
+
+### Supported `skyfall_act` DSL Lines
+- `click X Y [left|right|middle]` · `double X Y` · `move X Y` · `drag X1 Y1 X2 Y2`
+- `scroll X Y DX DY` (negative `DY` scrolls down, e.g. `scroll 500 500 0 -480`; positive `DY` scrolls up)
+- `zoom in [STEPS] [X Y]` · `zoom out [STEPS] [X Y]` · `zoom reset [X Y]`
+- `type "text"` · `press KEY[+KEY]` (e.g. `press Return`, `press ctrl+l`, `press cmd+t`)
+- `press #N` · `type #N "text"` · `open "App or URL"` · `monitor N` · `wait MS`
+
+### Supported `skyfall_guide` Annotations
+- `point X Y "label"` · `circle X Y R` · `arrow X1 Y1 X2 Y2` · `highlight X Y W H` · `monitor N` · `clear`
+
+---
+
+## 3. User Safety & Etiquette (Mandatory)
+
+- **Respect `cancelled_by_user` immediately:** If any tool returns `status: "cancelled_by_user"` or `status: "denied_by_user"`, the user pressed `Esc × 2`, clicked Stop, or took over Skyfall. **Stop immediately**, report what happened, and wait for the user — never retry or fight them.
+- **Respect `busy_with_user`:** If Skyfall is actively running a command the user started by voice or bar, do not override it; wait or ask the user.
+- **Stay silent by default:** Leave `speak: false` on `skyfall_say` unless the user explicitly asked for spoken audio output.
+- **Background vs. Drive mode:** Do not force `mode: "drive"` if the user prefers Background mode unless a surface requires foreground interaction or the user asked to drive visibly.
+
+---
+
+## 4. Connecting Any Agent to Skyfall MCP
+
+Make sure the **Skyfall desktop app** is running on the same machine.
+
+### Option A — Local HTTP MCP (Recommended for Desktop Installer Users)
+1. In Skyfall, open **Settings → Agents / MCP** and toggle **Enable Local MCP Server** ON (strictly `127.0.0.1` loopback-only).
+2. Click **Copy MCP Config** (or configure manually):
+
+```json
+{
+  "mcpServers": {
+    "skyfall": {
+      "url": "http://127.0.0.1:8766/mcp",
+      "headers": {
+        "Authorization": "Bearer <YOUR_LOCAL_SKYFALL_MCP_TOKEN>"
+      }
+    }
+  }
+}
+```
+
+### Option B — Local Stdio MCP (Zero Extra Ports, Works Even with HTTP Toggle Off)
+```json
+{
+  "mcpServers": {
+    "skyfall": {
+      "command": "skyfall-brain",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+*(If using a bundled installer instead of `skyfall-brain` on `PATH`, copy the full executable path shown in **Settings → Agents / MCP**.)*

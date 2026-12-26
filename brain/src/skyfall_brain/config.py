@@ -70,6 +70,9 @@ class Config:
     tts: str = "kokoro"          # "kokoro" | "cartesia" | "none"
     speak_replies: bool = False  # Text bubbles always shown; voice replies opt-in
     listen_for_steers: bool = False  # Off by default; press listen shortcut while working to steer by voice
+    mcp_http_enabled: bool = False  # Off by default; loopback-only (127.0.0.1) Streamable HTTP MCP server
+    mcp_http_port: int = 8766
+    mcp_token: str = ""
     cursor_pace: str = "balanced"  # "deliberate" | "balanced" | "fastest"
     host: str = "127.0.0.1"
     port: int = 8765
@@ -104,6 +107,9 @@ class Config:
                 "tts",
                 "speak_replies",
                 "listen_for_steers",
+                "mcp_http_enabled",
+                "mcp_http_port",
+                "mcp_token",
                 "cursor_pace",
                 "host",
                 "port",
