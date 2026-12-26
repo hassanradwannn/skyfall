@@ -52,6 +52,19 @@ impl BrainSidecar {
 impl Drop for BrainSidecar {
     fn drop(&mut self) {
         if let Some(ref mut c) = self.child {
+            #[cfg(target_os = "windows")]
+            {
+                // Terminate the entire brain process tree (including warm `agy acp` / `cua-driver mcp`
+                // children) so no orphaned child holds file or directory locks during exit/updates.
+                let pid = c.id().to_string();
+                let mut tk = Command::new("taskkill.exe");
+                tk.args(["/F", "/T", "/PID", &pid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW);
+                let _ = tk.status();
+            }
             if c.kill().is_ok() {
                 let _ = c.wait();
             }
@@ -312,9 +325,9 @@ fn spawn_frozen_brain(
         "--provider",
         &provider,
     ]);
-    if let Some(parent) = exe.parent() {
-        cmd.current_dir(parent);
-    }
+    // Never set cwd to `brain/`: child processes (`agy`, `cua-driver`, `codex`) would inherit
+    // a Windows directory handle on `brain/` and block in-place capsule upgrades!
+    cmd.current_dir(std::env::temp_dir());
     configure_cmd(&mut cmd, desktop_version, resource_dir);
     cmd.spawn().ok()
 }

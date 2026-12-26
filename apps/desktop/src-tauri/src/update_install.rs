@@ -98,13 +98,30 @@ const WIN_CAPSULE_SCRIPT: &str = r#"param(
                     $dstSub = Join-Path $InstallDir $sub
                     $bakSub = Join-Path $InstallDir (".$sub.bak")
                     if (Test-Path $bakSub) { Remove-Item -Recurse -Force $bakSub -ErrorAction SilentlyContinue }
-                    if (Test-Path $dstSub) { Invoke-Retry "move $sub" { Move-Item -Force $dstSub $bakSub } }
-                    try {
-                        Invoke-Retry "copy $sub" { Copy-Item -Recurse -Force $srcSub $dstSub }
-                        if (Test-Path $bakSub) { Remove-Item -Recurse -Force $bakSub -ErrorAction SilentlyContinue }
-                    } catch {
-                        if ((Test-Path $bakSub) -and -not (Test-Path $dstSub)) { Move-Item -Force $bakSub $dstSub -ErrorAction SilentlyContinue }
-                        throw
+                    $moved = $false
+                    if (Test-Path $dstSub) {
+                        try {
+                            Invoke-Retry "move $sub" { Move-Item -Force $dstSub $bakSub } 8 350
+                            $moved = $true
+                        } catch {
+                            Log "Directory move for $sub blocked ($($_.Exception.Message)); falling back to in-place file overwrite"
+                        }
+                    }
+                    if ($moved -or -not (Test-Path $dstSub)) {
+                        try {
+                            Invoke-Retry "copy $sub" { Copy-Item -Recurse -Force $srcSub $dstSub } 10 350
+                            if (Test-Path $bakSub) { Remove-Item -Recurse -Force $bakSub -ErrorAction SilentlyContinue }
+                        } catch {
+                            if ((Test-Path $bakSub) -and -not (Test-Path $dstSub)) { Move-Item -Force $bakSub $dstSub -ErrorAction SilentlyContinue }
+                            throw
+                        }
+                    } else {
+                        # Fallback when an external child only holds a CWD handle on the folder:
+                        # overwrite every binary/file inside $dstSub in place (robocopy exit < 8 = success).
+                        & robocopy.exe $srcSub $dstSub /E /IS /IT /R:8 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+                        if ($LASTEXITCODE -ge 8) {
+                            throw "robocopy failed overwriting $sub (exit $LASTEXITCODE)"
+                        }
                     }
                 }
             }
