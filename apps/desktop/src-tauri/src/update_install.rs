@@ -32,74 +32,103 @@ const WIN_CAPSULE_SCRIPT: &str = r#"param(
     [string]$ExePath,
     [string]$UpdateDir
 )
-$ErrorActionPreference = "Stop"
-$LogFile = Join-Path $UpdateDir "capsule-apply.log"
-function Log($msg) { Add-Content -Path $LogFile -Value ("[" + (Get-Date -Format "HH:mm:ss") + "] " + $msg) }
-
-try {
-    Log "Applying capsule from $StageDir -> $InstallDir (waiting for PID $ParentPid)"
-    $deadline = (Get-Date).AddSeconds(15)
-    while ((Get-Date) -lt $deadline) {
-        $alive = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
-        if (-not $alive) { break }
-        Start-Sleep -Milliseconds 150
-    }
-    # Ensure any child skyfall-brain.exe or cua-driver.exe inside InstallDir releases file locks
-    Start-Sleep -Milliseconds 350
-    Get-Process -Name "skyfall-brain","cua-driver" -ErrorAction SilentlyContinue | ForEach-Object {
-        try {
-            if ($_.Path -and $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
-                Log "Stopping lingering helper PID $($_.Id) ($($_.Path))"
-                Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
-            }
-        } catch {}
-    }
-    Start-Sleep -Milliseconds 350
-
-    $newExe = Join-Path $StageDir "skyfall-desktop.exe"
-    if (-not (Test-Path $newExe)) { throw "Staged capsule missing skyfall-desktop.exe" }
-
-    # 1. Atomically replace skyfall-desktop.exe (preserving models/, uninstall.exe, settings)
-    $bakExe = Join-Path $InstallDir "skyfall-desktop.exe.bak"
-    if (Test-Path $bakExe) { Remove-Item -Force $bakExe -ErrorAction SilentlyContinue }
-    if (Test-Path $ExePath) { Move-Item -Force $ExePath $bakExe }
-    try {
-        Copy-Item -Force $newExe $ExePath
-    } catch {
-        if ((Test-Path $bakExe) -and -not (Test-Path $ExePath)) { Move-Item -Force $bakExe $ExePath }
-        throw
-    }
-
-    # 2. Replace brain/ and bin/ directories in-place; NEVER touch models/!
-    foreach ($sub in @("brain", "bin")) {
-        $srcSub = Join-Path $StageDir $sub
-        if (Test-Path $srcSub) {
-            $dstSub = Join-Path $InstallDir $sub
-            $bakSub = Join-Path $InstallDir (".$sub.bak")
-            if (Test-Path $bakSub) { Remove-Item -Recurse -Force $bakSub -ErrorAction SilentlyContinue }
-            if (Test-Path $dstSub) { Move-Item -Force $dstSub $bakSub }
+    $ErrorActionPreference = "Stop"
+    $LogFile = Join-Path $UpdateDir "capsule-apply.log"
+    function Log($msg) { Add-Content -Path $LogFile -Value ("[" + (Get-Date -Format "HH:mm:ss") + "] " + $msg) }
+    function Stop-InstallDirProcesses {
+        Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
             try {
-                Copy-Item -Recurse -Force $srcSub $dstSub
-                if (Test-Path $bakSub) { Remove-Item -Recurse -Force $bakSub -ErrorAction SilentlyContinue }
+                if ($_.Path -and $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Log "Stopping process tree PID $($_.Id) ($($_.Path))"
+                    & taskkill.exe /F /T /PID $($_.Id) 2>$null | Out-Null
+                    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+                }
+            } catch {}
+        }
+    }
+    function Invoke-Retry([string]$Label, [scriptblock]$Action, [int]$Attempts = 15, [int]$DelayMs = 400) {
+        for ($i = 1; $i -le $Attempts; $i++) {
+            try {
+                & $Action
+                return
             } catch {
-                if ((Test-Path $bakSub) -and -not (Test-Path $dstSub)) { Move-Item -Force $bakSub $dstSub }
-                throw
+                if ($i -eq $Attempts) { throw }
+                Log "Retry $i/$Attempts for $Label after: $($_.Exception.Message)"
+                Stop-InstallDirProcesses
+                Start-Sleep -Milliseconds $DelayMs
             }
         }
     }
 
-    if (Test-Path $bakExe) { Remove-Item -Force $bakExe -ErrorAction SilentlyContinue }
-    Remove-Item -Force (Join-Path $UpdateDir "pending.json") -ErrorAction SilentlyContinue
-    Remove-Item -Recurse -Force $StageDir -ErrorAction SilentlyContinue
-    Log "Capsule applied successfully! Relaunching $ExePath"
-    Start-Process -FilePath $ExePath
-} catch {
-    Log ("Capsule apply failed: " + $_.Exception.Message)
-    Set-Content -Path (Join-Path $UpdateDir "handoff-error.txt") -Value $_.Exception.Message
-    if (Test-Path $ExePath) {
+    try {
+        Log "Applying capsule from $StageDir -> $InstallDir (waiting for PID $ParentPid)"
+        $deadline = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $deadline) {
+            $alive = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
+            if (-not $alive) { break }
+            Start-Sleep -Milliseconds 150
+        }
+        # Ensure any child skyfall-brain.exe or cua-driver.exe inside InstallDir releases file locks
+        Start-Sleep -Milliseconds 300
+        Stop-InstallDirProcesses
+        $waitDeadline = (Get-Date).AddSeconds(5)
+        while ((Get-Date) -lt $waitDeadline) {
+            $remaining = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+                try { $_.Path -and $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
+            })
+            if ($remaining.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 200
+        }
+        Start-Sleep -Milliseconds 250
+
+        $newExe = Join-Path $StageDir "skyfall-desktop.exe"
+        if (-not (Test-Path $newExe)) { throw "Staged capsule missing skyfall-desktop.exe" }
+
+        # 1. Atomically replace skyfall-desktop.exe (preserving models/, uninstall.exe, settings)
+        $bakExe = Join-Path $InstallDir "skyfall-desktop.exe.bak"
+        if (Test-Path $bakExe) { Remove-Item -Force $bakExe -ErrorAction SilentlyContinue }
+        if (Test-Path $ExePath) { Invoke-Retry "move skyfall-desktop.exe" { Move-Item -Force $ExePath $bakExe } }
+        try {
+            Invoke-Retry "copy skyfall-desktop.exe" { Copy-Item -Force $newExe $ExePath }
+
+            # 2. Replace brain/ and bin/ directories in-place; NEVER touch models/!
+            foreach ($sub in @("brain", "bin")) {
+                $srcSub = Join-Path $StageDir $sub
+                if (Test-Path $srcSub) {
+                    $dstSub = Join-Path $InstallDir $sub
+                    $bakSub = Join-Path $InstallDir (".$sub.bak")
+                    if (Test-Path $bakSub) { Remove-Item -Recurse -Force $bakSub -ErrorAction SilentlyContinue }
+                    if (Test-Path $dstSub) { Invoke-Retry "move $sub" { Move-Item -Force $dstSub $bakSub } }
+                    try {
+                        Invoke-Retry "copy $sub" { Copy-Item -Recurse -Force $srcSub $dstSub }
+                        if (Test-Path $bakSub) { Remove-Item -Recurse -Force $bakSub -ErrorAction SilentlyContinue }
+                    } catch {
+                        if ((Test-Path $bakSub) -and -not (Test-Path $dstSub)) { Move-Item -Force $bakSub $dstSub -ErrorAction SilentlyContinue }
+                        throw
+                    }
+                }
+            }
+        } catch {
+            # Roll back skyfall-desktop.exe if brain/ or bin/ failed so desktop + brain never drift out of sync!
+            if (Test-Path $bakExe) {
+                Remove-Item -Force $ExePath -ErrorAction SilentlyContinue
+                Move-Item -Force $bakExe $ExePath -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+
+        if (Test-Path $bakExe) { Remove-Item -Force $bakExe -ErrorAction SilentlyContinue }
+        Remove-Item -Force (Join-Path $UpdateDir "pending.json") -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $StageDir -ErrorAction SilentlyContinue
+        Log "Capsule applied successfully! Relaunching $ExePath"
         Start-Process -FilePath $ExePath
+    } catch {
+        Log ("Capsule apply failed: " + $_.Exception.Message)
+        Set-Content -Path (Join-Path $UpdateDir "handoff-error.txt") -Value $_.Exception.Message
+        if (Test-Path $ExePath) {
+            Start-Process -FilePath $ExePath
+        }
     }
-}
 "#;
 
 pub fn start() -> Result<bool, String> {

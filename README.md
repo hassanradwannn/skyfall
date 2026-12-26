@@ -29,7 +29,7 @@ External agents (Antigravity, Claude Code, Codex, Cursor, Hermes, etc.) can opti
 
 - **Delegation (`skyfall_do`, `skyfall_steer`, `skyfall_status`, `skyfall_stop`):** Delegate full multi-step visual tasks to Skyfall's own configured backend.
 - **Direct Computer Use (`skyfall_observe`, `skyfall_act`, `skyfall_guide`, `skyfall_say`, `skyfall_set_mode`):** Let vision-capable agents read the live `0..1000` gridded screen, windows, monitors, cursor position, and `#N` AX elements and execute batched actions or non-clicking Guide annotations directly through Skyfall's `cua-driver` + Cloud Cursor.
-- **Setup:** Use stdio (`skyfall-brain mcp`) on demand, or opt in to the loopback-only Bearer-authenticated HTTP endpoint (`http://127.0.0.1:8766/mcp`, off by default) under **Settings → Agents / MCP**.
+- **Setup:** Use stdio (`skyfall-brain mcp`) on demand, or opt in to the loopback-only Bearer-authenticated HTTP endpoint (`http://127.0.0.1:8767/mcp`, off by default) under **Settings → Agents / MCP**.
 - **Portable Agent Skill:** Drop [`skills/skyfall-computer-use/SKILL.md`](skills/skyfall-computer-use/SKILL.md) into any agent's skills directory (or click **Copy Agent Skill** in Settings).
 
 ## Keyboard Shortcuts

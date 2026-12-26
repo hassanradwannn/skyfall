@@ -8,4 +8,4 @@ if sys.platform.startswith("linux"):
     # flipping org.a11y.Status.ScreenReaderEnabled (which auto-launches GNOME Orca).
     os.environ.setdefault("CUA_DRIVER_RS_A11Y_ADVERTISE_MODE", "is_enabled_only")
 
-__version__ = "0.2.29"
+__version__ = "0.2.30"

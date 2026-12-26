@@ -83,7 +83,7 @@ Make sure the **Skyfall desktop app** is running on the same machine.
 {
   "mcpServers": {
     "skyfall": {
-      "url": "http://127.0.0.1:8766/mcp",
+      "url": "http://127.0.0.1:8767/mcp",
       "headers": {
         "Authorization": "Bearer <YOUR_LOCAL_SKYFALL_MCP_TOKEN>"
       }

@@ -66,6 +66,14 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
                     defaults["shortcuts"] = merged_sc
         except Exception:
             pass
+    # Reserve port (Brain WS, 8765) and port+1 (Desktop single-instance guard, 8766)
+    reserved_ports = {cfg.port, cfg.port + 1}
+    try:
+        mcp_p = int(defaults.get("mcp_http_port") or (cfg.port + 2))
+    except (TypeError, ValueError):
+        mcp_p = cfg.port + 2
+    if mcp_p in reserved_ports or not (1024 <= mcp_p <= 65535):
+        defaults["mcp_http_port"] = cfg.port + 2
     return defaults
 
 
@@ -92,13 +100,15 @@ def save_ui_settings(patch: dict[str, Any], cfg: Config) -> dict[str, Any]:
         elif k == "mcp_http_port":
             try:
                 pnum = int(v)
-                if 1024 <= pnum <= 65535 and pnum != cfg.port:
+                if 1024 <= pnum <= 65535 and pnum not in (cfg.port, cfg.port + 1):
                     current["mcp_http_port"] = pnum
             except (TypeError, ValueError):
                 pass
         else:
             current[k] = v
 
+    if int(current.get("mcp_http_port") or (cfg.port + 2)) in (cfg.port, cfg.port + 1):
+        current["mcp_http_port"] = cfg.port + 2
     if bool(current.get("mcp_http_enabled")) and not str(current.get("mcp_token") or "").strip():
         current["mcp_token"] = secrets.token_urlsafe(24)
 

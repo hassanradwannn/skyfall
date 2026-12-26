@@ -95,12 +95,20 @@ class BrainHub:
     def mcp_http_url(self) -> str:
         if self.mcp_http and self.mcp_http.running:
             return self.mcp_http.url
-        return f"http://127.0.0.1:{int(self.config.mcp_http_port or 8766)}/mcp"
+        default_port = int(self.config.port or 8765) + 2
+        p = int(self.config.mcp_http_port or default_port)
+        if p in (self.config.port, self.config.port + 1):
+            p = default_port
+        return f"http://127.0.0.1:{p}/mcp"
 
     async def sync_mcp_http(self) -> None:
         self.mcp_error = ""
         want = bool(self.config.mcp_http_enabled)
-        want_port = int(self.config.mcp_http_port or 8766)
+        default_port = int(self.config.port or 8765) + 2
+        want_port = int(self.config.mcp_http_port or default_port)
+        if want_port in (self.config.port, self.config.port + 1):
+            want_port = default_port
+            self.config.mcp_http_port = want_port
         want_token = str(self.config.mcp_token or "").strip()
 
         if not want:
@@ -206,6 +214,10 @@ async def handle_session(
         config.mcp_http_port = ui_settings["mcp_http_port"]
     if isinstance(ui_settings.get("mcp_token"), str):
         config.mcp_token = ui_settings["mcp_token"]
+    # Self-heal: if mcp_http_enabled was toggled on without a token (or with reserved port 8766),
+    # generate & persist a Bearer token + valid port immediately so it starts cleanly!
+    if config.mcp_http_enabled and not config.mcp_token.strip():
+        ui_settings = save_ui_settings({"mcp_http_enabled": True, "mcp_http_port": config.mcp_http_port}, config)
     if isinstance(ui_settings.get("stt"), str):
         config.stt = ui_settings["stt"]
     if isinstance(ui_settings.get("stt_language"), str):
@@ -352,7 +364,7 @@ async def handle_session(
             "codex_cli_path": find_codex(config.codex_bin) or "",
             "skyfall_brain_path": _resolve_brain_cli_path(),
             "mcp_http_running": hub.mcp_http_running if hub is not None else False,
-            "mcp_http_url": hub.mcp_http_url if hub is not None else f"http://127.0.0.1:{int(config.mcp_http_port or 8766)}/mcp",
+            "mcp_http_url": hub.mcp_http_url if hub is not None else f"http://127.0.0.1:{int(config.mcp_http_port or 8767)}/mcp",
             "mcp_http_error": hub.mcp_error if hub is not None else "",
             "mic_backend": detect_mic_backend() or "",
             "mic_devices": await asyncio.to_thread(list_audio_inputs, refresh=refresh_audio),
@@ -890,6 +902,8 @@ async def serve(config: Config) -> None:
         config.mcp_http_port = saved_ui["mcp_http_port"]
     if isinstance(saved_ui.get("mcp_token"), str):
         config.mcp_token = saved_ui["mcp_token"]
+    if config.mcp_http_enabled and not config.mcp_token.strip():
+        saved_ui = save_ui_settings({"mcp_http_enabled": True, "mcp_http_port": config.mcp_http_port}, config)
 
     updater = SkyfallUpdater()
     hub = BrainHub(config)

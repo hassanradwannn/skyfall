@@ -1997,10 +1997,14 @@ def test_mcp_off_by_default_dual_modes_http_auth_and_zero_regression(monkeypatch
     monkeypatch.setattr(ss, "settings_json_path", lambda: tmp_path / "settings.json")
     cfg = Config()
     assert cfg.mcp_http_enabled is False
+    assert cfg.mcp_http_port == 8767  # Never collides with 8765 (Brain WS) or 8766 (Desktop single-instance guard!)
     assert cfg.listen_for_steers is False
 
+    # Stale 8766 port in settings.json automatically migrates to 8767
+    (tmp_path / "settings.json").write_text(_json.dumps({"mcp_http_port": 8766, "mcp_http_enabled": False}), encoding="utf-8")
     ui_defaults = ss.load_ui_settings(cfg)
     assert ui_defaults["mcp_http_enabled"] is False
+    assert ui_defaults["mcp_http_port"] == 8767
     assert ui_defaults["mcp_token"] == ""
 
     # Enabling local HTTP MCP auto-generates a strong Bearer token; rotating changes it

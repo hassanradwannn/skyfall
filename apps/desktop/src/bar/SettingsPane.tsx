@@ -840,7 +840,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
 
           {tab === "agents" && (() => {
             const mcpEnabled = Boolean(settings.mcp_http_enabled);
-            const mcpPort = settings.mcp_http_port || 8766;
+            const mcpPort = settings.mcp_http_port && settings.mcp_http_port !== 8766 ? settings.mcp_http_port : 8767;
             const mcpUrl = diagnostics?.mcp_http_url || `http://127.0.0.1:${mcpPort}/mcp`;
             const mcpToken = settings.mcp_token || "";
             const brainPath = diagnostics?.skyfall_brain_path || "skyfall-brain";

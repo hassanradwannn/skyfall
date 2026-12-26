@@ -32,7 +32,7 @@ const INITIAL_SETTINGS: SkyfallSettings = {
   speak_replies: false,
   listen_for_steers: false,
   mcp_http_enabled: false,
-  mcp_http_port: 8766,
+  mcp_http_port: 8767,
   mcp_token: "",
   stt: "parakeet:v3",
   stt_language: "",
