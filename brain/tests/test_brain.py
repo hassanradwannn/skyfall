@@ -1769,7 +1769,7 @@ def test_v0227_cursor_context_skip_redundant_glide_and_unprimed_coord_space(monk
         w = DoubleEscapeWatcher(_on_esc, window_s=0.70, poll_s=0.005)
         w._poller = _FastTapPoller()  # type: ignore[assignment]
         t = asyncio.create_task(w._run())
-        await asyncio.sleep(0.06)
+        await asyncio.sleep(0.18)
         t.cancel()
         try:
             await t
@@ -2352,7 +2352,11 @@ def test_guide_mode_parity_demos_circle_walkthrough_multimonitor_and_cancel(monk
         assert b_data["rendered"] is True and b_data["verified_by_overlay"] is True and b_data["monitor"] == 2
         demo_ev = [d for ev, d in emitted if ev == "guide.demo"][-1]
         assert demo_ev["shape"] == "box"
+        assert demo_ev["clear_first"] is True
         assert demo_ev["rect"] == {"x": -960, "y": 540, "w": 480, "h": 216}
+        # Regression guard (v0.2.32): clear_first is handled atomically inside guide.demo —
+        # NEVER emit a separate guide.clear right before guide.demo (avoids Linux X11 map thrash).
+        assert not any(ev == "guide.clear" for ev, _ in emitted)
 
         # Drag demonstration (source -> destination)
         r_drag = await mcp_mod.dispatch_mcp_tool(

@@ -149,6 +149,7 @@ export interface GuideSeqTarget extends GuideRect {
 export interface GuideDemo {
   render_id: string;
   shape: "point" | "box" | "drag" | "sequence";
+  clear_first?: boolean;
   pace: CursorPace;
   duration_ms: number;
   monitor: number;

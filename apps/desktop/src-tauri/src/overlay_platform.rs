@@ -48,45 +48,54 @@ pub fn configure_main_window(win: &WebviewWindow) {
 
 #[cfg(target_os = "linux")]
 pub fn prepare_overlay_window(win: &WebviewWindow) {
-    use gtk::prelude::*;
+    let win_clone = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        use gtk::prelude::*;
 
-    if let Ok(window) = win.gtk_window() {
-        if window.display().type_().name() != "GdkX11Display" {
-            return;
+        if let Ok(window) = win_clone.gtk_window() {
+            if window.display().type_().name() != "GdkX11Display" {
+                return;
+            }
+            // A managed X11 window is constrained to the work area, which excludes
+            // panels and docks. Set override-redirect ONCE before first map on the GTK main thread.
+            window.realize();
+            if let Some(surface) = window.window() {
+                surface.set_override_redirect(true);
+                surface.set_pass_through(true);
+            }
         }
-        // A managed X11 window is constrained to the work area, which excludes
-        // panels and docks. The input-transparent overlay needs the whole monitor.
-        window.realize();
-        if let Some(surface) = window.window() {
-            surface.set_override_redirect(true);
-            surface.set_pass_through(true);
-        }
-    }
+    });
 }
 
 pub fn configure_overlay_window(win: &WebviewWindow) {
-    // CRITICAL on Linux GTK3 (tao): calling `set_ignore_cursor_events(true)` on a
-    // hidden/unrealized window panics inside `gtk::WidgetExt::window().unwrap()`!
-    // Only apply click-through when the window is visible (or on non-Linux).
+    // CRITICAL on Linux GTK3 (X11):
+    // 1. ALL direct GTK/GDK calls MUST run on the GTK main thread (`run_on_main_thread`),
+    //    never from a Tokio worker thread (which corrupts Xlib/GDK and freezes the desktop app!).
+    // 2. Never call `set_override_redirect(true)` again on an already-mapped X11 window;
+    //    only re-apply click-through (`set_ignore_cursor_events` + `set_pass_through`).
     #[cfg(target_os = "linux")]
-    let can_set_clickthrough = win.is_visible().unwrap_or(false);
-    #[cfg(not(target_os = "linux"))]
-    let can_set_clickthrough = true;
-
-    if can_set_clickthrough {
-        let _ = win.set_ignore_cursor_events(true);
-        #[cfg(target_os = "linux")]
-        {
+    {
+        let win_clone = win.clone();
+        let _ = win.run_on_main_thread(move || {
             use gtk::prelude::*;
-            if let Ok(window) = win.gtk_window() {
+
+            if !win_clone.is_visible().unwrap_or(false) {
+                return;
+            }
+            let _ = win_clone.set_ignore_cursor_events(true);
+            if let Ok(window) = win_clone.gtk_window() {
                 if window.display().type_().name() == "GdkX11Display" {
                     if let Some(surface) = window.window() {
-                        surface.set_override_redirect(true);
                         surface.set_pass_through(true);
                     }
                 }
             }
-        }
+        });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = win.set_ignore_cursor_events(true);
     }
 
     #[cfg(target_os = "macos")]
@@ -109,8 +118,17 @@ pub fn configure_overlay_window(win: &WebviewWindow) {
 
 pub fn set_overlay_clickthrough(win: &WebviewWindow, interactive: bool) {
     #[cfg(target_os = "linux")]
-    if !win.is_visible().unwrap_or(false) {
-        return;
+    {
+        let win_clone = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            if !win_clone.is_visible().unwrap_or(false) {
+                return;
+            }
+            let _ = win_clone.set_ignore_cursor_events(!interactive);
+        });
     }
-    let _ = win.set_ignore_cursor_events(!interactive);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = win.set_ignore_cursor_events(!interactive);
+    }
 }

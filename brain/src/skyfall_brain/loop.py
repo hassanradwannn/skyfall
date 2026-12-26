@@ -1861,8 +1861,6 @@ class SkyfallLoop:
                 "center_y": anchor_y,
             },
         )
-        if clear_first:
-            await self.emit("guide.clear", {})
 
         fut: asyncio.Future[dict[str, Any]] | None = None
         if await_receipt and self.cursor_attached:
@@ -1872,6 +1870,7 @@ class SkyfallLoop:
         event_data = {
             "render_id": render_id,
             "shape": shape,
+            "clear_first": bool(clear_first),
             "pace": self.config.cursor_pace,
             "duration_ms": max(1500, min(30000, int(duration_ms))),
             "monitor": mon.index,

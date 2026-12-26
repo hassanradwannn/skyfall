@@ -10,8 +10,11 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static OVERLAY_GEN: AtomicU64 = AtomicU64::new(0);
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -119,49 +122,55 @@ fn find_monitor_for_point(
 
 fn ensure_overlay_visible_sized(app: &AppHandle, target_pt: Option<(i32, i32)>) {
     if let Some(win) = app.get_webview_window("overlay") {
-        let already_visible = win.is_visible().unwrap_or(false);
-        let mon_opt = find_monitor_for_point(&win, target_pt);
-        let needs_move = if let Some(ref mon) = mon_opt {
-            if let (Ok(cur_pos), Ok(cur_sz)) = (win.outer_position(), win.outer_size()) {
-                let mp = mon.position();
-                let ms = mon.size();
-                // Reposition whenever switching to a different monitor
-                (cur_pos.x - mp.x).abs() > 40
-                    || (cur_pos.y - mp.y).abs() > 80
-                    || (cur_sz.width as i32 - ms.width as i32).abs() > 40
-                    || (cur_sz.height as i32 - ms.height as i32).abs() > 80
-            } else {
-                true
-            }
-        } else {
-            false
-        };
-        if !already_visible || (target_pt.is_some() && needs_move) {
-            if let Some(ref mon) = mon_opt {
-                let _ = win.set_position(*mon.position());
-                let _ = win.set_size(*mon.size());
-            }
-            if !already_visible {
-                let _ = win.show();
-                if let Some(ref mon) = mon_opt {
-                    let _ = win.set_position(*mon.position());
-                    let _ = win.set_size(*mon.size());
+        let app_clone = app.clone();
+        let w_main = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            let already_visible = w_main.is_visible().unwrap_or(false);
+            let mon_opt = find_monitor_for_point(&w_main, target_pt);
+            let needs_move = if let Some(ref mon) = mon_opt {
+                if let (Ok(cur_pos), Ok(cur_sz)) = (w_main.outer_position(), w_main.outer_size()) {
+                    let mp = mon.position();
+                    let ms = mon.size();
+                    // Reposition whenever switching to a different monitor
+                    (cur_pos.x - mp.x).abs() > 40
+                        || (cur_pos.y - mp.y).abs() > 80
+                        || (cur_sz.width as i32 - ms.width as i32).abs() > 40
+                        || (cur_sz.height as i32 - ms.height as i32).abs() > 80
+                } else {
+                    true
                 }
-                let _ = win.set_always_on_top(true);
-                // Apply click-through after GTK maps the window (short async delay on Linux avoids tao's hidden-window unwrap panic)
-                let app_clone = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(60)).await;
-                    if let Some(w) = app_clone.get_webview_window("overlay") {
-                        if w.is_visible().unwrap_or(false) {
+            } else {
+                false
+            };
+            if !already_visible || (target_pt.is_some() && needs_move) {
+                if let Some(ref mon) = mon_opt {
+                    let _ = w_main.set_position(*mon.position());
+                    let _ = w_main.set_size(*mon.size());
+                }
+                if !already_visible {
+                    let gen = OVERLAY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = w_main.show();
+                    if let Some(ref mon) = mon_opt {
+                        let _ = w_main.set_position(*mon.position());
+                        let _ = w_main.set_size(*mon.size());
+                    }
+                    let _ = w_main.set_always_on_top(true);
+                    // Re-apply click-through on the GTK main thread once mapped; skip if hidden since!
+                    let app_async = app_clone.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        if OVERLAY_GEN.load(Ordering::SeqCst) != gen {
+                            return;
+                        }
+                        if let Some(w) = app_async.get_webview_window("overlay") {
                             overlay_platform::configure_overlay_window(&w);
                         }
-                    }
-                });
-            } else {
-                let _ = win.set_always_on_top(true);
+                    });
+                } else {
+                    let _ = w_main.set_always_on_top(true);
+                }
             }
-        }
+        });
     }
 }
 
@@ -170,14 +179,18 @@ fn set_overlay_visible(app: AppHandle, visible: bool) {
     if visible {
         ensure_overlay_visible_sized(&app, None);
     } else {
+        OVERLAY_GEN.fetch_add(1, Ordering::SeqCst);
         // On Windows, hiding a fullscreen transparent WebView2 triggers Chromium window
         // occlusion + DX11 swapchain teardown (adding 300-700ms lag on every shortcut press).
         // Keep the 100% click-through, capture-excluded overlay warm & empty on Windows!
         #[cfg(not(target_os = "windows"))]
         if let Some(win) = app.get_webview_window("overlay") {
-            if win.is_visible().unwrap_or(false) {
-                let _ = win.hide();
-            }
+            let w_main = win.clone();
+            let _ = win.run_on_main_thread(move || {
+                if w_main.is_visible().unwrap_or(false) {
+                    let _ = w_main.hide();
+                }
+            });
         }
     }
 }
@@ -411,12 +424,15 @@ fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Shor
 
 fn focus_main_window(app: &AppHandle, focus: bool) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_always_on_top(true);
-        if focus {
-            let _ = win.set_focus();
-        }
+        let w_main = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            let _ = w_main.unminimize();
+            let _ = w_main.show();
+            let _ = w_main.set_always_on_top(true);
+            if focus {
+                let _ = w_main.set_focus();
+            }
+        });
     }
 }
 

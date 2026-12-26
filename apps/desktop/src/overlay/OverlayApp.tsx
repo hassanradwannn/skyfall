@@ -188,6 +188,10 @@ export const OverlayApp: React.FC = () => {
     stopFlightLoop();
     flightRef.current = null;
     stopGuideDemoLoop(false);
+    if (demo.clear_first !== false) {
+      setInks([]);
+      setSomPoints([]);
+    }
     const epoch = guideEpochRef.current;
     const reduced = prefersReducedMotion();
     const pMult = paceMultiplier(demo.pace || "balanced");
@@ -208,18 +212,28 @@ export const OverlayApp: React.FC = () => {
     );
 
     const scheduleAutoClear = (afterMs: number) => {
+      if (guideClearTimerRef.current !== null) {
+        window.clearTimeout(guideClearTimerRef.current);
+      }
       guideClearTimerRef.current = window.setTimeout(() => {
         if (guideEpochRef.current !== epoch) return;
         stopGuideDemoLoop(true);
       }, Math.max(1500, afterMs));
     };
 
+    // Unconditional wall-clock safety auto-clear: even if Linux WebKit2GTK pauses
+    // requestAnimationFrame on an unfocused override-redirect window, the Guide demo
+    // ALWAYS clears cleanly and never stays stuck on screen!
+    const holdMs = demo.duration_ms || 8500;
+    scheduleAutoClear(holdMs + 3000);
+
     if (demo.shape === "point" && demo.target) {
       const target = demo.target;
       const tip: Point = { x: target.x + target.w * 0.55, y: target.y + target.h * 0.65 };
       const flight = createFlight(startPt, tip, demo.pace || "balanced", t0);
-      const tick = (now: number) => {
+      const tick = () => {
         if (guideEpochRef.current !== epoch) return;
+        const now = performance.now();
         const s = reduced ? { point: tip, angleDeg: 0, done: true } : sampleFlight(flight, now);
         posRef.current = s.point;
         setPos(s.point);
@@ -236,7 +250,7 @@ export const OverlayApp: React.FC = () => {
           guideRafRef.current = requestAnimationFrame(tick);
         } else {
           guideRafRef.current = 0;
-          scheduleAutoClear(demo.duration_ms || 8500);
+          scheduleAutoClear(holdMs);
         }
       };
       guideRafRef.current = requestAnimationFrame(tick);
@@ -248,8 +262,9 @@ export const OverlayApp: React.FC = () => {
       const [cornerA, cornerB] = pickBoxCorners(startPt, rect, demo.start_corner || "auto");
       const approach = createFlight(startPt, cornerA, demo.pace || "balanced", t0);
       const dragDur = 760 * pMult;
-      const tick = (now: number) => {
+      const tick = () => {
         if (guideEpochRef.current !== epoch) return;
+        const now = performance.now();
         if (reduced) {
           const x = Math.min(cornerA.x, cornerB.x);
           const y = Math.min(cornerA.y, cornerB.y);
@@ -266,7 +281,7 @@ export const OverlayApp: React.FC = () => {
             chipText: demo.label || "",
             chipAnchor: { x, y, w, h },
           });
-          scheduleAutoClear(demo.duration_ms || 8500);
+          scheduleAutoClear(holdMs);
           return;
         }
         const a = sampleFlight(approach, now);
@@ -320,7 +335,7 @@ export const OverlayApp: React.FC = () => {
         } else {
           guideRafRef.current = 0;
           setClicking(false);
-          scheduleAutoClear(demo.duration_ms || 8500);
+          scheduleAutoClear(holdMs);
         }
       };
       guideRafRef.current = requestAnimationFrame(tick);
@@ -352,8 +367,9 @@ export const OverlayApp: React.FC = () => {
         };
       };
 
-      const tick = (now: number) => {
+      const tick = () => {
         if (guideEpochRef.current !== epoch) return;
+        const now = performance.now();
         if (reduced) {
           posRef.current = dstC;
           setPos(dstC);
@@ -380,7 +396,7 @@ export const OverlayApp: React.FC = () => {
             chipText: demo.label || "",
             chipAnchor: unionRect,
           });
-          scheduleAutoClear(demo.duration_ms || 8500);
+          scheduleAutoClear(holdMs);
           return;
         }
         const a = sampleFlight(approach, now);
@@ -448,7 +464,7 @@ export const OverlayApp: React.FC = () => {
         } else {
           guideRafRef.current = 0;
           setClicking(false);
-          scheduleAutoClear(demo.duration_ms || 8500);
+          scheduleAutoClear(holdMs);
         }
       };
       guideRafRef.current = requestAnimationFrame(tick);
@@ -469,8 +485,9 @@ export const OverlayApp: React.FC = () => {
         prevPt = dest;
       }
 
-      const tick = (now: number) => {
+      const tick = () => {
         if (guideEpochRef.current !== epoch) return;
+        const now = performance.now();
         if (reduced) {
           const last = pts[pts.length - 1];
           posRef.current = last;
@@ -485,7 +502,7 @@ export const OverlayApp: React.FC = () => {
             chipText: demo.caption || targets[targets.length - 1].label || "",
             chipAnchor: targets[targets.length - 1],
           });
-          scheduleAutoClear(demo.duration_ms || 9500);
+          scheduleAutoClear(holdMs);
           return;
         }
         let activeIdx = flights.length - 1;
@@ -513,7 +530,7 @@ export const OverlayApp: React.FC = () => {
           guideRafRef.current = requestAnimationFrame(tick);
         } else {
           guideRafRef.current = 0;
-          scheduleAutoClear(demo.duration_ms || 9500);
+          scheduleAutoClear(holdMs);
         }
       };
       guideRafRef.current = requestAnimationFrame(tick);
@@ -785,6 +802,12 @@ export const OverlayApp: React.FC = () => {
       if (!disposed) void attachCursor();
     });
 
+    const unlistenBrainConnected = listen<boolean>("skyfall://brain-connected", (ev) => {
+      if (!disposed && ev.payload) {
+        void attachCursor();
+      }
+    });
+
     const unlistenMicPromise = listen<number>("skyfall://mic-level", (ev) => {
       setMicLevel(Math.max(0, Math.min(1, ev.payload || 0)));
     });
@@ -827,6 +850,7 @@ export const OverlayApp: React.FC = () => {
       stopFlightLoop();
       stopGuideDemoLoop(false);
       unlistenBrain.then((fn) => fn());
+      unlistenBrainConnected.then((fn) => fn());
       for (const unlisten of unlistenGeometry) {
         unlisten.then((fn) => fn());
       }
