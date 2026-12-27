@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-import sys
+import os
 from ctypes import wintypes
 from functools import cache
 from typing import NamedTuple
@@ -36,19 +36,19 @@ def _identity(hwnd: int | None) -> WindowIdentity | None:
 
 
 def foreground_window() -> WindowIdentity | None:
-    if sys.platform == "win32":
+    if os.name == "nt":
         return _identity(_user32().GetForegroundWindow())
     return None
 
 
 def owner_window(hwnd: int) -> WindowIdentity | None:
-    if sys.platform == "win32":
+    if os.name == "nt":
         return _identity(_user32().GetWindow(hwnd, 4))  # GW_OWNER
     return None
 
 
 def is_visible(hwnd: int) -> bool:
-    return sys.platform == "win32" and bool(_user32().IsWindowVisible(hwnd))
+    return os.name == "nt" and bool(_user32().IsWindowVisible(hwnd))
 
 
 @cache
@@ -60,7 +60,7 @@ def _dwm_window_attribute():
 
 
 def window_center(hwnd: int) -> tuple[int, int] | None:
-    if sys.platform != "win32":
+    if os.name != "nt":
         return None
     rect = wintypes.RECT()
     # DWMWA_EXTENDED_FRAME_BOUNDS returns physical pixels at any display scale.
