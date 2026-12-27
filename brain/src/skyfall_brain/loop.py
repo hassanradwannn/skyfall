@@ -34,6 +34,7 @@ from .capture_gate import FrameRingBuffer
 from .clock import ActionClock
 from .commands import Command, StreamLineParser
 from .config import Config
+from .driver import windows_focus
 from .driver.cua_bridge import CuaDriverBridge
 from .gesture_circle import PassiveCircleTracker
 from .instant import InstantMatcher
@@ -139,6 +140,7 @@ class _DispatchOutcome:
     detail: str = ""
     prefetched_frame: Frame | None = None
     woke_on_change: bool = False
+    focus_restored: bool = False
 
 
 SYSTEM_PROMPT_TEMPLATE = """You are Skyfall, a fast, natural desktop AI assistant running on {platform}.
@@ -779,9 +781,14 @@ class SkyfallLoop:
 
     async def _verify_coordinates(
         self, cmd: Command, mon: MonitorInfo, observation: tuple[MonitorInfo, Frame, bool] | None,
+        *, source_display: int | None = None, focus_restored: bool = False,
     ) -> str:
+        if focus_restored and cmd.is_acting and cmd.op != "open":
+            return "The dialog closed. Observe its owner or use an exact control label before continuing."
         if cmd.op not in ("click", "double", "drag", "scroll", "zoom"):
             return ""
+        if source_display is not None and mon.index != source_display:
+            return "The active display changed. Observe it or resolve the next control by label."
         points = [(cmd.args[x], cmd.args[y]) for x, y in (("x", "y"), ("x1", "y1"), ("x2", "y2"))
                   if isinstance(cmd.args.get(x), int) and isinstance(cmd.args.get(y), int)]
         if any(not (0 <= x <= 1000 and 0 <= y <= 1000) for x, y in points):
@@ -873,7 +880,7 @@ class SkyfallLoop:
         for win in after:
             if win.get("window_id") is None or win["window_id"] in old_ids:
                 continue
-            is_owned = wid is not None and win.get("owner_window_id") == wid
+            is_owned = wid is not None and win.get("owner_window_id") == wid and win.get("owner_pid", pid) == pid
             focused = win.get("is_focused") or win.get("focused") or win.get("is_active")
             if not (is_owned or (focused and pid is not None and win.get("pid") == pid)):
                 continue
@@ -1194,12 +1201,13 @@ class SkyfallLoop:
                 observation = (active_mon, latest_frame, True) if latest_frame else None
                 origin = (self.driver.active_pid, self.driver.active_window_id)
                 source_display = active_mon.index
+                focus_restored = False
 
                 async def _run_parsed(cmd: Command) -> None:
                     nonlocal executed_any_command, acted_in_step, saw_done, user_denied
                     nonlocal first_line_dispatched, last_op, step_had_error, pre_action_thumb
                     nonlocal wait_prefetched_frame, wait_woke_on_change, active_mon
-                    nonlocal origin
+                    nonlocal origin, focus_restored
                     if not first_line_dispatched:
                         first_line_dispatched = True
                         clock.transport_ms = provider.timing.transport_ms
@@ -1231,14 +1239,15 @@ class SkyfallLoop:
                     if cmd.op == "click_label":
                         outcome = await self._click_label(cmd, monitors, origin)
                     else:
-                        error = await self._verify_coordinates(cmd, active_mon, observation)
-                        if active_mon.index != source_display and cmd.op in ("click", "double", "drag", "scroll", "zoom"):
-                            error = "The active display changed. Observe it or resolve the next control by label."
+                        error = await self._verify_coordinates(
+                            cmd, active_mon, observation, source_display=source_display, focus_restored=focus_restored,
+                        )
                         outcome = (_DispatchOutcome(ok=False, detail=error) if error else
                                    await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors))
-                    if cmd.op == "open" and outcome.ok:
+                    focus_restored |= outcome.focus_restored
+                    if outcome.ok and (cmd.op == "open" or outcome.focus_restored):
                         origin = (self.driver.active_pid, self.driver.active_window_id)
-                    if cmd.op in ("monitor", "open", "click_label") and outcome.ok:
+                    if outcome.ok and (cmd.op in ("monitor", "open", "click_label") or outcome.focus_restored):
                         new_mon = self._resolve_monitor(monitors, index=self._active_monitor)
                         if new_mon.index != active_mon.index or cmd.op == "monitor":
                             active_mon = new_mon
@@ -1265,7 +1274,9 @@ class SkyfallLoop:
                             step_had_error = True
                             step_error_msgs.append(f"{cmd.op}:{outcome.detail or 'failed'}")
                         if outcome.ok:
-                            status = f"ok ({outcome.detail})" if (cmd.op == "wait" and outcome.detail) else "ok"
+                            status = "ok"
+                            if outcome.detail and (cmd.op == "wait" or outcome.focus_restored):
+                                status = f"ok ({outcome.detail})"
                         else:
                             status = f"error: {outcome.detail or 'failed'}"
                         entry = f"{cmd.raw or cmd.op} -> {status}"
@@ -1492,7 +1503,15 @@ class SkyfallLoop:
                 do_refresh_ax = not bool(post_steers) and (last_op != "wait" or wait_woke_on_change)
                 obs_ax_budget = 0.15 if last_op in ("wait", "open", "monitor") else AX_REFRESH_BUDGET_SEC
                 if last_op in ("click", "click_label", "double", "press_el", "press") and self.driver.connected:
-                    if prefetched_windows is None:
+                    foreground = windows_focus.foreground_window()
+                    # The parallel window read can finish before a native dialog opens.
+                    # Repeat it only when the current foreground is a verified owned window it missed.
+                    if prefetched_windows is None or (
+                        foreground is not None
+                        and windows_focus.owner_window(foreground.hwnd) == (origin[1], origin[0])
+                        and not any(w.get("window_id") == foreground.hwnd and w.get("owner_window_id") == origin[1]
+                                    for w in prefetched_windows)
+                    ):
                         prefetched_windows = await self.driver.refresh_windows()
                     if await self._follow_new_owned_window(windows, prefetched_windows, monitors, origin):
                         prefetched_frame = None
@@ -1965,7 +1984,17 @@ class SkyfallLoop:
                 dest_mon = monitor_for_point(tx_open, ty_open, mons)
                 if dest_mon.index != self._active_monitor:
                     await self._select_monitor(dest_mon)
-        return _DispatchOutcome(ok=True, acted=True, detail=result.message)
+        if result.restored_owner is not None:
+            center = windows_focus.window_center(result.restored_owner)
+            if center is not None:
+                dest_mon = monitor_for_point(*center, mons)
+                if dest_mon.index != self._active_monitor:
+                    await self._select_monitor(dest_mon)
+            self._agent_observation = None
+            self._agent_observations.clear()
+        return _DispatchOutcome(
+            ok=True, acted=True, detail=result.message, focus_restored=result.restored_owner is not None,
+        )
 
     async def _ask_confirm(self, *, summary: str, require_physical: bool = False) -> bool:
         req_id = uuid.uuid4().hex[:8]
@@ -2237,6 +2266,7 @@ class SkyfallLoop:
         active_mon = self._resolve_monitor(monitors, index=observation[0].index if observation else self._active_monitor)
         origin = (self.driver.active_pid, self.driver.active_window_id)
         source_display = active_mon.index
+        focus_restored = False
         results: list[dict[str, Any]] = []
         any_error = False
         user_denied = False
@@ -2266,12 +2296,13 @@ class SkyfallLoop:
                     if cmd.op == "click_label":
                         outcome = await self._click_label(cmd, monitors, origin)
                     else:
-                        error = await self._verify_coordinates(cmd, active_mon, observation)
-                        if active_mon.index != source_display and cmd.op in ("click", "double", "drag", "scroll", "zoom"):
-                            error = "The active display changed. Observe it or use an exact control label."
+                        error = await self._verify_coordinates(
+                            cmd, active_mon, observation, source_display=source_display, focus_restored=focus_restored,
+                        )
                         outcome = (_DispatchOutcome(ok=False, detail=error) if error else
                                    await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors))
-                    if cmd.op == "open" and outcome.ok:
+                    focus_restored |= outcome.focus_restored
+                    if outcome.ok and (cmd.op == "open" or outcome.focus_restored):
                         origin = (self.driver.active_pid, self.driver.active_window_id)
                     last_op = cmd.op
                     if outcome.acted:

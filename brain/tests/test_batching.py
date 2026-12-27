@@ -11,7 +11,9 @@ from PIL import Image, ImageDraw
 from skyfall_brain import loop as runtime, mcp_server
 from skyfall_brain.capture import MonitorInfo, display_glide_segments
 from skyfall_brain.capture_gate import FrameRingBuffer
+from skyfall_brain.commands import Command
 from skyfall_brain.config import Config
+from skyfall_brain.driver import cua_bridge, windows_focus
 from skyfall_brain.driver.cua_bridge import CuaDriverBridge
 from skyfall_brain.providers.base import StreamTiming
 from skyfall_brain.providers import antigravity
@@ -150,6 +152,116 @@ async def test_open_on_another_display_rejects_old_pixels_and_accepts_live_label
     assert provider.displays == ["1", "2"]
     assert driver.actions == [("open", None), ("press_el", None)]
     assert sky.last_run_summary["status"] == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["confirmed", "unwrapped", "success", "preflight", "still_open", "wrong_hwnd",
+                                  "wrong_pid", "wrong_report", "unfocused", "background"])
+async def test_windows_click_accepts_only_a_proven_owner_handoff(monkeypatch, case):
+    bridge = CuaDriverBridge(dry_fallback=True)
+    bridge.connected = True
+    bridge.screen_width = 1000
+    bridge.windows = [{"window_id": 0x20, "pid": 2, "x": 1000, "y": 0, "width": 800, "height": 600}]
+    dialog = windows_focus.WindowIdentity(0x20, 2)
+    owner = windows_focus.WindowIdentity(0x10, 1)
+    foreground = owner if case == "unfocused" else dialog
+    shown = True
+    clicks = []
+
+    async def call(tool, args, **kwargs):
+        nonlocal foreground, shown
+        if tool == "bring_to_front":
+            return {"structuredContent": {}}
+        assert tool == "click"
+        clicks.append(args["target"])
+        shown = case == "still_open"
+        foreground = {"wrong_hwnd": (0x11, owner.pid), "wrong_pid": (owner.hwnd, 42)}.get(case, owner)
+        if case == "success":
+            return {"structuredContent": {"route": "foreground"}}
+        message = (
+            "exact target HWND 0x20 or a verified same-process post-action window was not foreground "
+            f"after the click (actual foreground HWND {0x11 if case == 'wrong_report' else 0x10:#x})"
+        )
+        if case == "preflight":
+            message = "exact target HWND 0x20 could not be foregrounded before the click"
+        code = "foreground_unavailable" if case == "unwrapped" else "tool_invocation_failed"
+        if code == "tool_invocation_failed":
+            message = f"foreground_unavailable: {message}"
+        return {"isError": True, "structuredContent": {"code": code, "message": message}}
+
+    monkeypatch.setattr(cua_bridge, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(windows_focus, "foreground_window", lambda: foreground)
+    monkeypatch.setattr(windows_focus, "owner_window", lambda hwnd: owner if hwnd == dialog.hwnd else None)
+    monkeypatch.setattr(windows_focus, "is_visible", lambda hwnd: shown and hwnd == dialog.hwnd)
+    monkeypatch.setattr(bridge, "call_tool", call)
+
+    delivery = "background" if case == "background" else "foreground"
+    result = await bridge.execute(Command("click", {"x": 1500, "y": 350}), delivery_mode=delivery)
+    assert clicks == [{"kind": "window", "pid": 2, "window_id": 0x20}]
+    if case in ("confirmed", "unwrapped", "success"):
+        assert result.ok and result.restored_owner == owner.hwnd
+        assert (bridge.active_window_id, bridge.active_pid) == owner
+        assert (result.target_x, result.target_y) == (1500, 350)
+    else:
+        assert not result.ok and result.restored_owner is None
+
+
+@pytest.mark.asyncio
+async def test_delegated_batch_follows_owned_dialog_and_returns_to_owner(monkeypatch):
+    sky, driver, provider = setup(monkeypatch, ["click 240 400\n", "click 240 400\nclick 710 400\n", "done\n"],
+                                  displays=[LEFT, RIGHT])
+    original_execute = driver.execute
+    original_refresh = driver.refresh_windows
+
+    async def execute(cmd, *, delivery_mode):
+        result = await original_execute(cmd, delivery_mode=delivery_mode)
+        if cmd.args.get("x") == 240:
+            driver.window_open = True
+        elif cmd.args.get("x") == 1710:
+            driver.window_open = False
+            driver.active_pid = driver.active_window_id = 1
+            result.restored_owner = 1
+        return result
+
+    async def refresh():
+        windows = await original_refresh()
+        if driver.window_open:
+            windows[0].update(owner_window_id=1, owner_pid=1)
+            driver.active_pid = driver.active_window_id = 2
+        return windows
+
+    monkeypatch.setattr(driver, "execute", execute)
+    monkeypatch.setattr(driver, "refresh_windows", refresh)
+    monkeypatch.setattr(windows_focus, "window_center", lambda _: LEFT.center)
+    await sky.handle_utterance("Select the two visible controls in the dialog and verify the owner again")
+    assert provider.displays == ["1", "2", "1"]
+    assert driver.actions == [("click", 240), ("click", 1240), ("click", 1710)]
+    assert sky.last_run_summary["status"] == "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_display", [LEFT, RIGHT])
+async def test_direct_batch_stops_using_closed_dialog_observation(monkeypatch, owner_display):
+    sky, driver, _ = setup(monkeypatch, [], displays=[LEFT, RIGHT])
+    original_execute = driver.execute
+
+    async def execute(cmd, *, delivery_mode):
+        result = await original_execute(cmd, delivery_mode=delivery_mode)
+        if cmd.args.get("x") == 1710:
+            result.restored_owner = 1
+        return result
+
+    monkeypatch.setattr(driver, "execute", execute)
+    monkeypatch.setattr(windows_focus, "window_center", lambda _: owner_display.center)
+    obs = await sky.observe_for_agent(monitor=2, refresh_ax=False)
+    outcome = await sky.execute_direct_actions(["click 240 400", "click 710 400", "click 900 400"],
+                                               observation_id=obs["observation_id"], observe_after=True)
+    assert [result["ok"] for result in outcome["results"]] == [True, True, False]
+    assert "The dialog closed" in outcome["results"][-1]["detail"]
+    assert outcome["active_monitor"] == outcome["observation"]["active_monitor"] == owner_display.index
+    assert driver.actions == [("click", 1240), ("click", 1710)]
+    stale = await sky.execute_direct_actions(["click 900 400"], observation_id=obs["observation_id"])
+    assert stale["status"] == "stale_observation"
 
 
 def test_glide_uses_both_displays_and_starts_at_the_current_pointer():

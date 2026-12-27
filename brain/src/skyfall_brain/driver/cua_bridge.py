@@ -18,6 +18,7 @@ import base64
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,13 @@ from PIL import Image
 from ..capture_gate import encode_jpeg
 from ..commands import Command
 from ..types import ActionResult, ElementInfo, Frame
+from . import windows_focus
+
+_POST_CLICK_FOCUS_ERROR = re.compile(
+    r"exact target HWND (0x[0-9a-f]+) or a verified same-process post-action window "
+    r"was not foreground after the click \(actual foreground HWND (0x[0-9a-f]+)\)",
+    re.IGNORECASE,
+)
 
 _SHELL_APP_NAMES = {
     "gjs",
@@ -186,20 +194,8 @@ def _os_frontmost_pid() -> int | None:
     when switching away from another app (preserving open menus/dropdowns in the active app)."""
     if sys.platform == "darwin":
         return _macos_frontmost_pid()
-    if sys.platform == "win32":
-        try:
-            import ctypes
-
-            user32 = ctypes.windll.user32
-            hwnd = user32.GetForegroundWindow()
-            if hwnd:
-                pid = ctypes.c_ulong(0)
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                if pid.value:
-                    return int(pid.value)
-        except Exception:
-            pass
-    return None
+    foreground = windows_focus.foreground_window()
+    return foreground.pid if foreground is not None else None
 
 
 def _is_permissions_error(code: str, msg: str, raw: dict[str, Any]) -> bool:
@@ -246,6 +242,21 @@ def _extract_error_info(raw: dict[str, Any]) -> tuple[str, str]:
         if isinstance(content, list) and content and isinstance(content[0], dict):
             msg = str(content[0].get("text") or "")
     return code, msg
+
+
+def _click_restored_owner(
+    raw: dict[str, Any], target: windows_focus.WindowIdentity, owner: windows_focus.WindowIdentity,
+) -> bool:
+    if raw.get("isError"):
+        code, msg = _extract_error_info(raw)
+        if code in ("", "tool_invocation_failed") and msg.startswith("foreground_unavailable: "):
+            code = "foreground_unavailable"
+        match = _POST_CLICK_FOCUS_ERROR.search(msg) if code == "foreground_unavailable" else None
+        if match is None or (int(match[1], 16), int(match[2], 16)) != (target.hwnd, owner.hwnd):
+            return False
+    # An owned window can legitimately return focus across processes when it closes.
+    # Require the exact original owner, even if another window belongs to its process.
+    return not windows_focus.is_visible(target.hwnd) and windows_focus.foreground_window() == owner
 
 
 def _cua_version_tuple(exe: str) -> tuple[int, ...]:
@@ -669,12 +680,22 @@ class CuaDriverBridge:
                 for w in raw_list
                 if isinstance(w, dict) and self._is_real_window(w)
             ]
+            foreground = windows_focus.foreground_window()
+            if foreground is not None:
+                for win in filtered:
+                    if (win.get("window_id"), win.get("pid")) == foreground:
+                        owner = windows_focus.owner_window(foreground.hwnd)
+                        if owner is not None:
+                            win["owner_window_id"] = owner.hwnd
+                            win["owner_pid"] = owner.pid
+                        break
             # Sort topmost / current-Space windows first so `_window_at` hits the front window accurately
             filtered.sort(
                 key=lambda w: (
                     1 if w.get("on_current_space", True) else 0,
                     0 if w.get("minimized", False) else 1,
                     1 if w.get("is_on_screen", True) else 0,
+                    (w.get("window_id"), w.get("pid")) == foreground,
                     1 if (w.get("is_focused") or w.get("focused") or w.get("is_active")) else 0,
                     int(w.get("z_index") or 0),
                 ),
@@ -878,6 +899,7 @@ class CuaDriverBridge:
 
         tool_name = ""
         args: dict[str, Any] = {"session": self.session_label}
+        click_window: dict[str, Any] | None = None
 
         if cmd.op == "open":
             target = str(cmd.args.get("target") or "")
@@ -901,6 +923,7 @@ class CuaDriverBridge:
                 "element_token": el.token,
                 "delivery_mode": delivery_mode,
             })
+            click_window = args
         elif cmd.op == "type_el":
             el = self.elements.get(int(cmd.args["index"]))
             if not el:
@@ -927,6 +950,7 @@ class CuaDriverBridge:
             # On secondary monitors (which may have x < 0 or x >= primary_width), ALWAYS resolve
             # the window under (sx, sy) so window-local positive coords hit accurately across OSes!
             hit_win = self._window_at(sx, sy)
+            click_window = hit_win
             use_window_target = (
                 hit_win is not None
                 and hit_win.get("pid")
@@ -1225,8 +1249,27 @@ class CuaDriverBridge:
         else:
             return ActionResult(ok=True, route="noop", effect="confirmed")
 
-        try:
+        async def call() -> tuple[dict[str, Any], windows_focus.WindowIdentity | None]:
+            foreground = None
+            owner = None
+            if click_window is not None and sys.platform == "win32" and delivery_mode == "foreground":
+                target = args.get("target") or {}
+                if target.get("kind") != "window":
+                    target = click_window
+                foreground = windows_focus.foreground_window()
+                if (
+                    foreground is not None
+                    and (target.get("window_id"), target.get("pid")) == foreground
+                    and windows_focus.is_visible(foreground.hwnd)
+                ):
+                    owner = windows_focus.owner_window(foreground.hwnd)
             raw = await self.call_tool(tool_name, args)
+            if owner is not None and foreground is not None and _click_restored_owner(raw, foreground, owner):
+                return raw, owner
+            return raw, None
+
+        try:
+            raw, restored_owner = await call()
         except Exception as exc:
             return ActionResult(ok=False, route="error", effect="error", message=str(exc))
 
@@ -1239,7 +1282,7 @@ class CuaDriverBridge:
         #    so focus stays pinned on the clicked input!
         tried_child_pids: set[int] = set()
         for _retry in range(2):
-            if not raw.get("isError"):
+            if restored_owner is not None or not raw.get("isError"):
                 break
             code, err_msg = _extract_error_info(raw)
             err_blob = f"{code} {err_msg}".lower()
@@ -1313,11 +1356,22 @@ class CuaDriverBridge:
             else:
                 break
             try:
-                raw = await self.call_tool(tool_name, args)
+                raw, restored_owner = await call()
             except Exception as exc:
                 return ActionResult(ok=False, route="error", effect="error", message=str(exc))
 
         sc = raw.get("structuredContent") or {}
+        if restored_owner is not None:
+            self.active_pid = restored_owner.pid
+            self.active_window_id = restored_owner.hwnd
+            return ActionResult(
+                ok=True,
+                route="foreground",
+                message="Dialog closed and focus returned to its owner.",
+                target_x=cmd.args.get("x"),
+                target_y=cmd.args.get("y"),
+                restored_owner=restored_owner.hwnd,
+            )
         if raw.get("isError"):
             code, err_msg = _extract_error_info(raw)
             if _is_permissions_error(code, err_msg, raw):

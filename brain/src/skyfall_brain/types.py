@@ -94,3 +94,4 @@ class ActionResult:
     target_x: int | None = None
     target_y: int | None = None
     detail: dict[str, Any] = field(default_factory=dict)
+    restored_owner: int | None = None  # Native HWND that regained focus when the target closed.
