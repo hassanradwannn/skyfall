@@ -14,6 +14,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 
+DEFAULT_SCREEN_WATCH_MS = 30_000
+
+
 @dataclass(slots=True)
 class Command:
     op: str
@@ -245,6 +248,11 @@ def parse_line(raw_line: str) -> Command | None:
         ms = _parse_int(rest[0])
         if ms is not None:
             return Command("wait", {"ms": max(0, min(10_000, ms))}, raw=line)
+
+    elif op == "wait_change" and len(rest) <= 1:
+        ms = _parse_int(rest[0]) if rest else DEFAULT_SCREEN_WATCH_MS
+        if ms is not None and ms > 0:
+            return Command("wait_change", {"ms": min(60_000, ms)}, raw=line)
 
     elif op == "say" and len(rest) >= 1:
         return Command("say", {"text": " ".join(rest)}, raw=line)

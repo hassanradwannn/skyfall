@@ -830,10 +830,9 @@ def test_multimonitor_switch_and_negative_x_click(monkeypatch):
 def test_warm_acp_rotates_after_5_turns():
     from skyfall_brain.providers import antigravity as agy_mod
 
-    assert agy_mod.MAX_WARM_ACP_TURNS == 10
+    assert agy_mod.MAX_WARM_ACP_TURNS == 5
     agy_mod.reset_warm_sessions()
     assert agy_mod._WARM_TURN_COUNT == {}
-    assert agy_mod._WARM_TOTAL_PROMPTS == {}
     assert agy_mod._PREWARMED_SESSIONS == {}
     agy = AntigravityProvider("hydrogen", transport_factory=lambda _a: None)  # type: ignore[arg-type]
     assert "--disable-telemetry" in agy._build_argv()
@@ -2458,11 +2457,11 @@ def test_guide_mode_parity_demos_circle_walkthrough_multimonitor_and_cancel(monk
     asyncio.run(_run_guide_tests())
 
 
-def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
+def test_v0233_wake_on_change_wait_and_bounded_acp_history(monkeypatch):
     """v0.2.33 speedups:
     - Wake-on-change `wait <ms>` ignores tiny blinking cursors/clock ticks, wakes immediately on real
       UI/board changes, reuses the captured frame without redundant AX crawls, and interrupts in <=20ms.
-    - Warm ACP session rotation uses 10 *active* turns and does NOT count pure `wait` sleep turns.
+    - ACP counts all planner prompts and prepares a clean standby before the sixth turn.
     """
     import time
     from PIL import Image, ImageDraw
@@ -2508,6 +2507,31 @@ def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
     dt_moved = time.monotonic() - t1
     assert f_moved is not None and woke_moved is True
     assert dt_moved < 1.0, f"Wake-on-change wait did not wake early (took {dt_moved:.2f}s)"
+
+    transient_frames = iter((moved_img, base_img))
+    monkeypatch.setattr(cap_mod, "_grab_pil_sync", lambda _mon=None: next(transient_frames, base_img))
+    _, woke_transient, _ = cap_mod.wait_for_monitors_change_sync(
+        None, baseline_thumbs={1: base_thumb}, min_wait_s=0.0, max_wait_s=0.12,
+        poll_s=0.025, post_change_settle_s=0.0, stable_change_s=0.06,
+    )
+    assert woke_transient is False
+
+    # A small, stable control moved on a full-size display. The detailed
+    # monitor thumbnail sees it which the ordinary low-res wait can miss.
+    before_control = Image.new("RGB", (1920, 1080), (32, 36, 42))
+    after_control = before_control.copy()
+    ImageDraw.Draw(before_control).rectangle([384, 360, 413, 389], fill=(240, 240, 240))
+    ImageDraw.Draw(after_control).rectangle([960, 360, 989, 389], fill=(240, 240, 240))
+    assert cg_mod.luma_thumb_change_metrics(
+        cg_mod.frame_luma_thumb(before_control), cg_mod.frame_luma_thumb(after_control),
+    )[1] < 15
+    frames = iter((before_control, after_control))
+    monkeypatch.setattr(cap_mod, "_grab_pil_sync", lambda _mon=None: next(frames, after_control))
+    _, woke_control, _ = cap_mod.wait_for_monitors_change_sync(
+        None, min_wait_s=0.0, max_wait_s=0.20, poll_s=0.025,
+        post_change_settle_s=0.0, stable_change_s=0.05,
+    )
+    assert woke_control is True
 
     # 3. Headless fallback (baseline_thumb=None) respects stop_check interrupt immediately
     stop_flag = {"hit": False}
@@ -2609,15 +2633,6 @@ def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
 
     asyncio.run(_run_wait_loop())
 
-    # 5. Warm ACP rotation: 10 active turns, pure `wait` sleep turns do NOT count toward rotation!
-    assert agy_mod.MAX_WARM_ACP_TURNS == 10
-    assert agy_mod._is_sleep_only_turn("wait 5000\n") is True
-    assert agy_mod._is_sleep_only_turn("wait 2000\nwait 3000\n") is True
-    assert agy_mod._is_sleep_only_turn("click 400 500\n") is False
-    assert agy_mod._is_sleep_only_turn("click 400 500\nwait 1500\n") is False
-    assert agy_mod._is_sleep_only_turn('say "Your turn"\ndone\n') is False
-    assert agy_mod._is_sleep_only_turn("") is False
-
     class _MockACPClient:
         def __init__(self) -> None:
             self.closed = False
@@ -2625,6 +2640,8 @@ def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
             self.new_sessions: list[str] = []
             self._queues: dict[str, asyncio.Queue[dict[str, Any] | None]] = {}
             self.responses: list[str] = []
+            self.prefills: list[tuple[str, str]] = []
+            self.prompts: list[tuple[str, str]] = []
 
         def subscribe(self, sid: str) -> asyncio.Queue[dict[str, Any] | None]:
             q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
@@ -2641,6 +2658,11 @@ def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
                 return {"sessionId": sid}
             if method == "session/prompt":
                 sid = params["sessionId"]
+                prompt = params["prompt"][-1]["text"]
+                if "This only prepares the session." in prompt:
+                    self.prefills.append((sid, prompt))
+                    return {"stopReason": "end_turn"}
+                self.prompts.append((sid, prompt))
                 txt = self.responses.pop(0)
                 q = self._queues.get(sid)
                 if q is not None:
@@ -2655,14 +2677,7 @@ def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
         agy_mod.reset_warm_sessions()
         argv = ["agy", "acp", "--stdio", "--include-default-customizations=false", "--disable-telemetry"]
         mock_client = _MockACPClient()
-        # 12 pure sleep turns + 9 active turns = 21 turns on ONE session (zero rotation!)
-        # then 10th active turn hits MAX_WARM_ACP_TURNS and triggers rotation on the 11th active turn!
-        mock_client.responses = (
-            ["wait 5000\n"] * 12
-            + ["click 300 400\n"] * 9
-            + ["click 500 600\n"]  # 10th active turn -> hits limit & prewarms next
-            + ["click 700 800\n"]  # 11th active turn -> rotates to sess-2!
-        )
+        mock_client.responses = ["wait 5000\n"] * 2 + ["click 300 400\n"] * 4
         prov = AntigravityProvider("hydrogen", effort="low")
         monkeypatch.setattr(prov, "_build_argv", lambda: argv)
 
@@ -2673,31 +2688,36 @@ def test_v0233_wake_on_change_wait_and_active_only_acp_turns(monkeypatch):
 
         async def _run_one():
             out = []
-            async for ch in prov._stream_turn(mock_client, argv, [Message("system", "sys"), Message("user", "go")], ()):  # type: ignore[arg-type]
+            context = [Message("system", "Planner instructions"), Message("assistant", "Prior action"),
+                       Message("user", "Current goal and observation")]
+            async for ch in prov._stream_turn(mock_client, argv, context, ()):  # type: ignore[arg-type]
                 out.append(ch)
             return "".join(out)
 
-        # Run 12 sleep turns -> active count must still be 0, still on sess-1!
-        for _ in range(12):
+        for _ in range(2):
             assert await _run_one() == "wait 5000\n"
         assert mock_client.new_sessions == ["sess-1"]
-        assert agy_mod._WARM_TURN_COUNT.get((tuple(argv), "sess-1"), 0) == 0
-
-        # Run 9 active turns -> active count == 9, still on sess-1 (no rotation yet!)
-        for _ in range(9):
+        assert agy_mod._WARM_TURN_COUNT[(tuple(argv), "sess-1")] == 2
+        assert await _run_one() == "click 300 400\n"
+        sess_key = (tuple(argv), "hydrogen", "low")
+        await agy_mod._PREWARM_TASKS[sess_key]
+        assert agy_mod._PREWARMED_SESSIONS[sess_key] == "sess-2"
+        assert mock_client.prefills[0][0] == "sess-2"
+        assert "Planner instructions" in mock_client.prefills[0][1]
+        assert "Current goal and observation" not in mock_client.prefills[0][1]
+        for _ in range(3):
             assert await _run_one() == "click 300 400\n"
-        assert mock_client.new_sessions == ["sess-1"]
-        assert agy_mod._WARM_TURN_COUNT[(tuple(argv), "sess-1")] == 9
+        assert mock_client.new_sessions == ["sess-1", "sess-2"]
+        assert [session for session, _ in mock_client.prompts] == ["sess-1"] * 5 + ["sess-2"]
+        assert mock_client.prompts[-1][1] == "[assistant]\nPrior action\n\n[user]\nCurrent goal and observation"
 
-        # 10th active turn -> finishes on sess-1, active count == 10, schedules background prewarm
-        assert await _run_one() == "click 500 600\n"
-        assert agy_mod._WARM_TURN_COUNT[(tuple(argv), "sess-1")] == 10
-        await asyncio.sleep(0.02)
-
-        # 11th active turn -> rotates cleanly to sess-2!
-        assert await _run_one() == "click 700 800\n"
-        assert len(mock_client.new_sessions) == 2
-        assert agy_mod._WARM_SESSIONS[(tuple(argv), "hydrogen", "low")] == "sess-2"
+        # A pending prefill for a later rotation must not delay the sixth real turn.
+        agy_mod._WARM_TURN_COUNT[(tuple(argv), "sess-2")] = 5
+        pending = asyncio.create_task(asyncio.Event().wait())
+        agy_mod._PREWARM_TASKS[sess_key] = pending
+        assert await asyncio.wait_for(prov._get_or_create_session(mock_client, argv), 0.5) == ("sess-3", True)
+        await asyncio.gather(pending, return_exceptions=True)
+        assert pending.cancelled()
         agy_mod.reset_warm_sessions()
 
     asyncio.run(_run_acp_rotation())

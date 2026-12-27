@@ -159,7 +159,7 @@ TOOLS: list[dict[str, Any]] = [
             "Supported lines: `click X Y [left|right|middle]`, `click_label \"exact label\"`, `double X Y`, `move X Y`, `drag X1 Y1 X2 Y2`, "
             "`scroll X Y DX DY`, `zoom in [STEPS] [X Y]`, `zoom out [STEPS] [X Y]`, `zoom reset [X Y]`, "
             "`type \"text\"`, `press KEY[+KEY]`, `press #N`, `type #N \"text\"`, `open \"App or URL\"`, "
-            "`monitor N`, `wait MS`."
+            "`monitor N`, `wait MS`, `wait_change [MS]`. End the batch with wait_change when the next target needs a fresh observation."
         ),
         "inputSchema": {
             "type": "object",

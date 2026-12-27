@@ -50,6 +50,7 @@ Skyfall stays strictly loopback-only (`127.0.0.1`). Normal voice/typed Skyfall c
   ```
   Pass the `observation_id` returned with the screenshot. Skyfall inserts a short focus-settle pause between clicks and typing. Use the final observation to verify the result or plan from the next surface.
 - **Continue by exact label across a predictable transition.** For a known destination, `click_label "Open"` asks Skyfall to find a unique current control in the active window. A row and its confirmation can share a batch, with label resolution after the row click if the confirmation becomes enabled. For an unseen or ambiguous next target, finish the grounded prefix with `observe_after: true` and continue from the fresh screenshot.
+- **Wait for a delayed screen change locally.** End the batch with `wait_change [MS]` and use `observe_after: true` to plan from the new screen. For an immediate menu or dialog, observe after the opening action or continue using a reliable exact label.
 - **Use current accessibility IDs.** Use `press #N` or `type #N "text"` from the current snapshot. After an action changes the interface, use a grounded pixel target, an exact label, or a fresh observation for the next action.
 - **Format drafts before sending.** Pass text payloads as JSON strings. Use `\n` for a line break and `\n\n` between paragraphs. Skyfall inserts those breaks with Shift+Enter. Observe the completed draft before a separate, user-requested submission.
 - **Recover from the first failed action.** `skyfall_act` stops the dependent sequence and returns each attempted result. Inspect `results` and the returned observation, verify what happened, and retry the remaining steps only. If a submit or upload may already have succeeded, verify the resulting state before submitting again. `skyfall_status` and `skyfall_stop` remain available while a task is running.
@@ -59,7 +60,7 @@ Skyfall stays strictly loopback-only (`127.0.0.1`). Normal voice/typed Skyfall c
 - `scroll X Y DX DY` (negative `DY` scrolls down, e.g. `scroll 500 500 0 -480`; positive `DY` scrolls up)
 - `zoom in [STEPS] [X Y]` · `zoom out [STEPS] [X Y]` · `zoom reset [X Y]`
 - `type "text"` · `press KEY[+KEY]` (e.g. `press Return`, `press ctrl+l`, `press cmd+t`)
-- `press #N` · `type #N "text"` · `open "App or URL"` · `monitor N` · `wait MS`
+- `press #N` · `type #N "text"` · `open "App or URL"` · `monitor N` · `wait MS` · `wait_change [MS]`
 
 ### Supported `skyfall_guide` Demonstrations (Strictly Read-Only, `0..1000` Grid)
 

@@ -344,29 +344,18 @@ class ACPClient:
 
 _CLIENTS: dict[tuple[str, ...], ACPClient] = {}
 _CLIENT_START_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
-# Persistent warm ACP sessions keyed by (argv, raw_model, effort) so follow-up
-# turns skip `session/new` + `session/set_model` and keep the ~30K prompt cache hot!
-# Rotate cleanly after MAX_WARM_ACP_TURNS *active* turns (pure `wait` sleep turns do NOT
-# consume active turns!) with background pre-warming of the next session so rotation has
-# 0ms critical-path stall. MAX_WARM_ACP_TOTAL_PROMPTS is a generous safety cap against
-# unbounded frame accumulation during very long idle waits.
-MAX_WARM_ACP_TURNS = 10
-MAX_WARM_ACP_TOTAL_PROMPTS = 40
+# Every planner prompt can leave a screenshot in ACP history, including waits.
+# Keep the subprocess and bound the number of prompts in each session.
+MAX_WARM_ACP_TURNS = 5
+_PREPARE_NEXT_AFTER_TURNS = 3
+_PREFILL_TIMEOUT_SECONDS = 7.0
 _WARM_SESSIONS: dict[tuple[tuple[str, ...], str, str], str] = {}
 _PREWARMED_SESSIONS: dict[tuple[tuple[str, ...], str, str], str] = {}
 _PREWARM_TASKS: dict[tuple[tuple[str, ...], str, str], asyncio.Task[None]] = {}
+_PREFILLED_SYSTEM: dict[tuple[tuple[str, ...], str], str] = {}
 _WARM_PROMPTED: set[tuple[tuple[str, ...], str]] = set()
 _WARM_TURN_COUNT: dict[tuple[tuple[str, ...], str], int] = {}
-_WARM_TOTAL_PROMPTS: dict[tuple[tuple[str, ...], str], int] = {}
 _WARM_EPOCH: int = 0
-
-
-def _is_sleep_only_turn(text: str) -> bool:
-    """Return True when a turn only emitted `wait` / `wait <ms>` sleep line(s) and took no real action."""
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if not lines:
-        return False
-    return all(ln.lower() == "wait" or ln.lower().startswith("wait ") for ln in lines)
 
 
 async def _shared_client(
@@ -401,13 +390,13 @@ def reset_warm_sessions() -> None:
     _WARM_EPOCH += 1
     _WARM_SESSIONS.clear()
     _PREWARMED_SESSIONS.clear()
+    _PREFILLED_SYSTEM.clear()
     for t in list(_PREWARM_TASKS.values()):
         if not t.done():
             t.cancel()
     _PREWARM_TASKS.clear()
     _WARM_PROMPTED.clear()
     _WARM_TURN_COUNT.clear()
-    _WARM_TOTAL_PROMPTS.clear()
 
 
 async def _evict_client(argv: list[str]) -> None:
@@ -417,7 +406,8 @@ async def _evict_client(argv: list[str]) -> None:
         if sid:
             _WARM_PROMPTED.discard((key, sid))
             _WARM_TURN_COUNT.pop((key, sid), None)
-            _WARM_TOTAL_PROMPTS.pop((key, sid), None)
+    for session in [session for session in _PREFILLED_SYSTEM if session[0] == key]:
+        _PREFILLED_SYSTEM.pop(session, None)
     for sk in [k for k in _PREWARMED_SESSIONS if k[0] == key]:
         _PREWARMED_SESSIONS.pop(sk, None)
     for sk in [k for k in _PREWARM_TASKS if k[0] == key]:
@@ -576,6 +566,8 @@ class AntigravityProvider:
         self,
         client: ACPClient,
         argv: list[str],
+        *,
+        recover_client: bool = True,
     ) -> str:
         try:
             sess = await client.request(
@@ -585,7 +577,7 @@ class AntigravityProvider:
             )
         except ProviderError as exc:
             msg_low = str(exc).lower()
-            if self._transport_factory is None and (
+            if recover_client and self._transport_factory is None and (
                 (client.antigravity and "auth" in msg_low) or "timed out" in msg_low or "stalled" in msg_low
             ):
                 await _evict_client(argv)
@@ -610,9 +602,9 @@ class AntigravityProvider:
         client: ACPClient,
         argv: list[str],
         sess_key: tuple[tuple[str, ...], str, str],
+        system: str,
     ) -> None:
-        """Asynchronously pre-create the next ACP session (`session/new` + `session/set_model`)
-        while Skyfall executes clicks/settle so the 6-turn rotation swap takes 0ms."""
+        """Prepare a separate session while the current workflow continues."""
         if self._transport_factory is not None or client.closed:
             return
         if sess_key in _PREWARMED_SESSIONS:
@@ -623,16 +615,47 @@ class AntigravityProvider:
 
         async def _bg() -> None:
             epoch = _WARM_EPOCH
+            sid: str | None = None
+            prefill_in_flight = False
             try:
                 if client.closed:
                     return
-                sid = await self._create_configured_session(client, argv)
+                sid = await self._create_configured_session(client, argv, recover_client=False)
+                if system:
+                    # Warm the static instructions with a text-only acknowledgement.
+                    # Its output is never dispatched.
+                    prefill_in_flight = True
+                    await client.request("session/prompt", {
+                        "sessionId": sid,
+                        "prompt": [{
+                            "type": "text",
+                            "text": (
+                                "Initialize the planner with these instructions for future messages.\n\n"
+                                f"{system}\n\n"
+                                "This only prepares the session. Reply READY. Take no actions and use no tools. "
+                                "Wait for the next message containing the actual request and observation."
+                            ),
+                        }],
+                    }, timeout=_PREFILL_TIMEOUT_SECONDS)
+                    prefill_in_flight = False
                 if not client.closed and _WARM_EPOCH == epoch:
                     _PREWARMED_SESSIONS[sess_key] = sid
+                    if system:
+                        _PREFILLED_SYSTEM[(tuple(argv), sid)] = system
             except Exception:
                 pass
             finally:
-                _PREWARM_TASKS.pop(sess_key, None)
+                if _PREWARM_TASKS.get(sess_key) is asyncio.current_task():
+                    _PREWARM_TASKS.pop(sess_key, None)
+                if prefill_in_flight:
+                    try:
+                        await asyncio.wait_for(client.t.send({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": {"sessionId": sid},
+                        }), timeout=0.3)
+                    except Exception:
+                        pass
 
         _PREWARM_TASKS[sess_key] = asyncio.create_task(_bg())
 
@@ -640,35 +663,33 @@ class AntigravityProvider:
         self,
         client: ACPClient,
         argv: list[str],
+        *,
+        system: str = "",
     ) -> tuple[str, bool]:
-        """Return `(session_id, is_new_session)`, reusing one warm ACP session across turns
-        and cleanly rotating every MAX_WARM_ACP_TURNS prompts using a background-prewarmed
-        standby session so rotation has 0ms critical-path stall."""
+        """Reuse a warm ACP session for at most five planner prompts."""
         sess_key = (tuple(argv), self.raw_model, self.effort)
         existing_sid = _WARM_SESSIONS.get(sess_key)
         if existing_sid and not client.closed:
-            turns = _WARM_TURN_COUNT.get((tuple(argv), existing_sid), 0)
-            total = _WARM_TOTAL_PROMPTS.get((tuple(argv), existing_sid), 0)
-            if turns < MAX_WARM_ACP_TURNS and total < MAX_WARM_ACP_TOTAL_PROMPTS:
+            if _WARM_TURN_COUNT.get((tuple(argv), existing_sid), 0) < MAX_WARM_ACP_TURNS:
                 return existing_sid, False
             # Rotate cleanly to a fresh session on the same warm subprocess (drops old base64 frames)
             _WARM_SESSIONS.pop(sess_key, None)
             _WARM_PROMPTED.discard((tuple(argv), existing_sid))
             _WARM_TURN_COUNT.pop((tuple(argv), existing_sid), None)
-            _WARM_TOTAL_PROMPTS.pop((tuple(argv), existing_sid), None)
 
-        # If a background pre-warm task is already in flight or finished, consume it immediately!
-        pre_task = _PREWARM_TASKS.get(sess_key)
+        # Do not block a real turn behind a speculative prompt.
+        pre_task = _PREWARM_TASKS.pop(sess_key, None)
         if pre_task is not None and not pre_task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(pre_task), timeout=5.0)
-            except Exception:
-                pass
+            pre_task.cancel()
         standby = _PREWARMED_SESSIONS.pop(sess_key, None)
         if standby and not client.closed:
-            if self._transport_factory is None:
-                _WARM_SESSIONS[sess_key] = standby
-            return standby, True
+            prepared_key = (tuple(argv), standby)
+            context = _PREFILLED_SYSTEM.get(prepared_key)
+            if context is None or context == system:
+                if self._transport_factory is None:
+                    _WARM_SESSIONS[sess_key] = standby
+                return standby, True
+            _PREFILLED_SYSTEM.pop(prepared_key, None)
 
         epoch = _WARM_EPOCH
         session_id = await self._create_configured_session(client, argv)
@@ -762,9 +783,10 @@ class AntigravityProvider:
         if first_response_deadline is None:
             first_response_deadline = time.monotonic() + _TTFT_TIMEOUT_BY_EFFORT.get(self.effort.lower().strip(), 25.0)
         sess_key = (tuple(argv), self.raw_model, self.effort)
+        system = "\n\n".join(m.content for m in messages if m.role == "system" and m.content)
         try:
             async with asyncio.timeout_at(first_response_deadline):
-                session_id, _created = await self._get_or_create_session(client, argv)
+                session_id, _created = await self._get_or_create_session(client, argv, system=system)
                 # Re-fetch client in case auth retry swapped it.
                 client = await _shared_client(argv, self._transport_factory)
         except TimeoutError as exc:
@@ -773,21 +795,20 @@ class AntigravityProvider:
         if images and not client.supports_images:
             raise ProviderError("This ACP agent does not support image input.")
         q = client.subscribe(session_id)
-        system = "\n\n".join(m.content for m in messages if m.role == "system" and m.content)
         non_sys = [m for m in messages if m.role != "system" and m.content]
-        # Always include system prompt + full history on the first prompt of a fresh ACP session
-        # (including after double-Esc reset or mid-session model switch). Once the warm ACP session
-        # already holds prior turns server-side, send ONLY the newest user turn so history is never duplicated!
         prompt_key = (tuple(argv), session_id)
-        needs_system = prompt_key not in _WARM_PROMPTED
-        if needs_system:
+        if prompt_key not in _WARM_PROMPTED:
+            # The standby warmed static instructions only. The first real turn
+            # still needs the latest bounded action history and observation.
+            prefilled = _PREFILLED_SYSTEM.pop(prompt_key, None) == system
             convo = "\n\n".join(f"[{m.role}]\n{m.content}" for m in non_sys)
-            prompt_text = f"{system}\n\n{convo}".strip()
+            prompt_text = convo if prefilled else f"{system}\n\n{convo}".strip()
         else:
             latest_user = next((m.content for m in reversed(non_sys) if m.role == "user"), "")
             prompt_text = latest_user.strip() or "\n\n".join(m.content for m in non_sys).strip()
         if self._transport_factory is None:
             _WARM_PROMPTED.add(prompt_key)
+            _WARM_TURN_COUNT[prompt_key] = _WARM_TURN_COUNT.get(prompt_key, 0) + 1
 
         prompt_blocks: list[dict[str, Any]] = []
         if images:
@@ -808,7 +829,6 @@ class AntigravityProvider:
         )
 
         get_task: asyncio.Task[dict[str, Any] | None] | None = None
-        emitted_chunks: list[str] = []
         turn_completed = False
         stalled_ttft = False
         idle_deadline = first_response_deadline
@@ -835,7 +855,6 @@ class AntigravityProvider:
                     chunk = _extract_chunk_text(evt)
                     if chunk:
                         self.timing.mark_token()
-                        emitted_chunks.append(chunk)
                         yield chunk
                         idle_deadline = time.monotonic() + _STREAM_IDLE_SECONDS
                 else:
@@ -849,7 +868,6 @@ class AntigravityProvider:
                         chunk = _extract_chunk_text(evt)
                         if chunk:
                             self.timing.mark_token()
-                            emitted_chunks.append(chunk)
                             yield chunk
                     try:
                         res = prompt_task.result()
@@ -858,13 +876,11 @@ class AntigravityProvider:
                         _WARM_SESSIONS.pop(sess_key, None)
                         _WARM_PROMPTED.discard(prompt_key)
                         _WARM_TURN_COUNT.pop(prompt_key, None)
-                        _WARM_TOTAL_PROMPTS.pop(prompt_key, None)
                         raise
                     if self.timing.first_token_at is None and isinstance(res, dict):
                         fallback = res.get("text") or res.get("response")
                         if isinstance(fallback, str) and fallback:
                             self.timing.mark_token()
-                            emitted_chunks.append(fallback)
                             yield fallback
                     turn_completed = True
                     break
@@ -890,7 +906,6 @@ class AntigravityProvider:
                     _WARM_SESSIONS.pop(sess_key, None)
                     _WARM_PROMPTED.discard(prompt_key)
                     _WARM_TURN_COUNT.pop(prompt_key, None)
-                    _WARM_TOTAL_PROMPTS.pop(prompt_key, None)
                 while not q.empty():
                     try:
                         q.get_nowait()
@@ -900,24 +915,10 @@ class AntigravityProvider:
                 _WARM_SESSIONS.pop(sess_key, None)
                 _WARM_PROMPTED.discard(prompt_key)
                 _WARM_TURN_COUNT.pop(prompt_key, None)
-                _WARM_TOTAL_PROMPTS.pop(prompt_key, None)
             client.unsubscribe(session_id)
             self.timing.mark_done()
-            # Count ONLY active non-sleep turns toward MAX_WARM_ACP_TURNS (10) so pure `wait`
-            # turns never burn through the rotation budget or bust the ~30K prompt cache.
-            if self._transport_factory is None and turn_completed:
-                turn_text = "".join(emitted_chunks)
-                _WARM_TOTAL_PROMPTS[prompt_key] = _WARM_TOTAL_PROMPTS.get(prompt_key, 0) + 1
-                if not _is_sleep_only_turn(turn_text):
-                    _WARM_TURN_COUNT[prompt_key] = _WARM_TURN_COUNT.get(prompt_key, 0) + 1
-                if (
-                    not client.closed
-                    and (
-                        _WARM_TURN_COUNT.get(prompt_key, 0) >= MAX_WARM_ACP_TURNS
-                        or _WARM_TOTAL_PROMPTS.get(prompt_key, 0) >= MAX_WARM_ACP_TOTAL_PROMPTS
-                    )
-                ):
-                    self._schedule_prewarm_next(client, argv, sess_key)
+            if turn_completed and _WARM_TURN_COUNT.get(prompt_key, 0) >= _PREPARE_NEXT_AFTER_TURNS:
+                self._schedule_prewarm_next(client, argv, sess_key, system)
 
 
 def create(model: str, config: Any) -> AntigravityProvider:

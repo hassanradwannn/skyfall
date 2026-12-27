@@ -3,12 +3,13 @@ import io
 import json
 import sys
 import struct
+import threading
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image, ImageDraw
 
-from skyfall_brain import loop as runtime, mcp_server
+from skyfall_brain import capture, loop as runtime, mcp_server
 from skyfall_brain.capture import MonitorInfo, display_glide_segments
 from skyfall_brain.capture_gate import FrameRingBuffer
 from skyfall_brain.commands import Command
@@ -232,6 +233,135 @@ async def test_right_click_waits_for_the_cross_display_glide(monkeypatch):
     assert result["ok"]
     assert driver.timeline == ["glide", "glide", "click"]
     assert driver.actions == [("click", 1710)]
+
+
+@pytest.mark.parametrize("resolution", [(1920, 1080), (3840, 2160)])
+def test_screen_watch_detects_small_dimmer_popup_on_another_display(monkeypatch, resolution):
+    right = MonitorInfo(2, LEFT.width, 0, *resolution)
+    background = Image.new("RGB", resolution, (36,) * 3)
+    cursor_only = background.copy()
+    ImageDraw.Draw(cursor_only).rectangle([170, 110, 171, 133], fill=(236,) * 3)
+    popup = cursor_only.copy()
+    draw = ImageDraw.Draw(popup)
+    draw.rounded_rectangle([967, 441, 1030, 466], 4, fill=(76,) * 3, outline=(103,) * 3)
+    draw.text((973, 449), "Open", fill=(212,) * 3)
+    video_frames = [Image.new("RGB", (LEFT.width, LEFT.height), (luma,) * 3) for luma in (0, 80, 160, 240)]
+
+    current_time = 0.0
+    frame_index = 0
+
+    def sleep(seconds):
+        nonlocal current_time
+        current_time += seconds
+
+    def grab(mon):
+        nonlocal frame_index
+        if mon == LEFT:
+            image = video_frames[frame_index % len(video_frames)]
+            frame_index += 1
+            return image
+        if current_time >= 0.3:
+            return popup
+        return cursor_only if current_time else background
+
+    monkeypatch.setattr(capture, "time", SimpleNamespace(monotonic=lambda: current_time, sleep=sleep))
+    monkeypatch.setattr(capture, "_grab_pil_sync", grab)
+    frame, woke, changed = capture.wait_for_monitors_change_sync(
+        LEFT, [LEFT, right], max_edge=320, min_wait_s=0.0, max_wait_s=0.7, poll_s=0.04, stable_change_s=0.1,
+    )
+
+    assert frame is not None and woke and changed == right.index
+    assert 0.4 <= current_time < 0.7
+
+
+@pytest.mark.asyncio
+async def test_wait_change_holds_locally_and_reobserves_before_acting(monkeypatch):
+    sky, driver, provider = setup(monkeypatch, ["wait_change 5000\nclick 240 400\n", "click 710 400\ndone\n"])
+    watching = asyncio.Event()
+    changed = threading.Event()
+    event_loop = asyncio.get_running_loop()
+    fresh = icon_frame(1)
+
+    def watch(mon, monitors, **options):
+        assert options["stable_change_s"] > 0
+        assert options["max_wait_s"] == 30.0
+        event_loop.call_soon_threadsafe(watching.set)
+        assert changed.wait(timeout=2)
+        return fresh, True, mon.index
+
+    monkeypatch.setattr(runtime, "wait_for_monitors_change_sync", watch)
+    task = asyncio.create_task(sky.handle_utterance("Continue when the screen changes"))
+    try:
+        await asyncio.wait_for(watching.wait(), 1.0)
+        assert provider.displays == ["1"] and driver.actions == []
+        changed.set()
+        await asyncio.wait_for(task, 1.0)
+        assert provider.displays == ["1", "1"]
+        assert driver.actions == [("click", 710)]
+    finally:
+        changed.set()
+        if not task.done():
+            await sky.cancel("bar_stop")
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_direct_screen_watch_ends_the_batch_and_keeps_the_callers_limit(monkeypatch):
+    sky, driver, _ = setup(monkeypatch, [])
+
+    def watch(mon, _monitors, **options):
+        assert options["max_wait_s"] == 5.0
+        return icon_frame(mon.index), True, mon.index
+
+    monkeypatch.setattr(runtime, "wait_for_monitors_change_sync", watch)
+    result = await sky.execute_direct_actions(["wait_change 5000", "move 250 400", "click 710 400"], observe_after=True)
+
+    assert not result["ok"] and len(result["results"]) == 2
+    assert result["results"][0]["ok"] and not result["results"][1]["ok"]
+    assert result["observation"]["observation_id"]
+    assert not driver.timeline
+
+
+@pytest.mark.asyncio
+async def test_wait_change_timeout_reports_static_screen_without_reprompting(monkeypatch):
+    sky, driver, provider = setup(monkeypatch, ["wait_change 5000\n"])
+    monkeypatch.setattr(runtime, "wait_for_monitors_change_sync", lambda *_args, **_kw: (icon_frame(1), False, None))
+    await sky.handle_utterance("Continue when the screen changes")
+    assert provider.displays == ["1"]
+    assert not driver.actions
+    assert sky.last_run_summary["status"] == "error"
+    assert sky.last_run_summary["reason"] == "The wait for a visible screen change timed out."
+
+
+@pytest.mark.asyncio
+async def test_cancelled_screen_watch_stops_even_after_another_task_clears_cancel(monkeypatch):
+    sky, _, _ = setup(monkeypatch, ["wait_change 5000\n"])
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    resume = threading.Event()
+    event_loop = asyncio.get_running_loop()
+
+    def watch(*_args, **options):
+        event_loop.call_soon_threadsafe(started.set)
+        if resume.wait(timeout=2) and options["stop_check"]():
+            event_loop.call_soon_threadsafe(stopped.set)
+        return None, False, None
+
+    monkeypatch.setattr(runtime, "wait_for_monitors_change_sync", watch)
+    task = asyncio.create_task(sky.handle_utterance("Wait for a new notification"))
+    try:
+        await asyncio.wait_for(started.wait(), 1.0)
+        await sky.cancel("rust_double_escape")
+        await asyncio.wait_for(task, 1.0)
+        sky._cancel_event.clear()
+        sky._step_interrupt.clear()
+        resume.set()
+        await asyncio.wait_for(stopped.wait(), 1.0)
+    finally:
+        resume.set()
+        if not task.done():
+            await sky.cancel("bar_stop")
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

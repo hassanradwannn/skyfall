@@ -14,6 +14,7 @@ import json
 import math
 import re
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -33,7 +34,7 @@ from .capture import (
 )
 from .capture_gate import FrameRingBuffer
 from .clock import ActionClock
-from .commands import Command, StreamLineParser
+from .commands import DEFAULT_SCREEN_WATCH_MS, Command, StreamLineParser
 from .config import Config
 from .driver import desktop_focus
 from .driver.cua_bridge import CuaDriverBridge
@@ -184,6 +185,7 @@ Emit ONE command per line using ONLY this grammar (no markdown fences or extra p
   arrow X1 Y1 X2 Y2
   highlight X Y W H
   clear
+  wait_change                                 # local watch for a meaningful change, up to 30 seconds
   wait MS                                    # waits up to MS, waking immediately when any monitor changes
   done
 
@@ -197,6 +199,7 @@ Rules:
   - A click includes the cursor glide. For a known target use one `click X Y left` or `click X Y right` line. Use `move` for cursor motion on its own.
   - Use `click_label "exact label"` for a known named target whose appearance or location may change, such as a dialog button enabled by selection or a control in the window opened by the previous line. The executor resolves a unique current target in the active window and stops the dependent batch when resolution or an action fails. Pixel coordinates belong to the screenshot that supplied them. Never use them across an unseen layout or display change.
   - If the next decision depends on a new screen and you cannot name a reliable target, emit the grounded prefix and omit `done`. Once the observed goal is complete, emit bare `done`. Use action feedback to retry only the failed or unfinished operation. Verify ambiguous results before attempting the action again, and avoid repeating actions already completed.
+  - When waiting for a delayed UI update or another actor, end the batch with wait_change. Skyfall watches locally for a stable change and sends a fresh screen at that point. For an immediate menu or dialog, observe after the opening action or continue using a reliable exact label. Use timed wait only when the user requested a delay or timing is part of the action sequence.
 - LIVE MID-TASK STEERING (HIGHEST PRIORITY): The user can speak or type a `HIGHEST-PRIORITY STEER OVERRIDE` at any moment while you are working to correct an error, change strategy, or switch to a completely different task. Treat it as an immediate override — STOP the old task immediately and execute the new steering instruction right away with ZERO hesitation unless it explicitly builds on the old task!
 - MULTI-MONITOR SUPPORT: Connected displays are listed in `Connected monitors` (Monitor 1 = primary; others show `left`, `right`, `above`, `below`), and each open window notes which monitor it is on. The attached screenshot shows the `[ACTIVE]` monitor at full resolution (`0..1000` grid). If you need to see or interact with an app on a different monitor, emit `monitor N` (e.g. `monitor 2` or `monitor left`) and OMIT `done` — Skyfall will immediately switch capture & cursor to Monitor N and show you its full-resolution screenshot on the next step!
 - NEVER put text after `done` — just end with bare `done` when the full task is finished.
@@ -1405,6 +1408,9 @@ class SkyfallLoop:
                         first_line_dispatched = True
                         clock.transport_ms = provider.timing.transport_ms
                         clock.inference_ms = provider.timing.ttft_ms
+                    if cmd.op == "wait_change":
+                        # Keep a planner guess from ending the watch before a delayed event arrives.
+                        cmd = Command("wait_change", {"ms": DEFAULT_SCREEN_WATCH_MS}, raw="wait_change")
                     prev_op = last_op
                     executed_any_command = True
                     step_raw_cmds.append(cmd.raw or cmd.op)
@@ -1473,7 +1479,7 @@ class SkyfallLoop:
                         # change, existing elements remain valid.
                         if cmd.op != "wait" or outcome.woke_on_change:
                             self.driver.invalidate_elements()
-                    if cmd.op == "wait":
+                    if cmd.op in ("wait", "wait_change"):
                         wait_prefetched_frame = outcome.prefetched_frame
                         wait_woke_on_change = outcome.woke_on_change
                     elif cmd.is_acting:
@@ -1481,13 +1487,13 @@ class SkyfallLoop:
                         wait_woke_on_change = False
                     if outcome.denied_by_user:
                         user_denied = True
-                    if cmd.is_acting or cmd.op in ("wait", "monitor"):
+                    if cmd.is_acting or cmd.op in ("wait", "wait_change", "monitor"):
                         if not outcome.ok:
                             step_had_error = True
                             step_error_msgs.append(f"{cmd.op}:{outcome.detail or 'failed'}")
                         if outcome.ok:
                             status = "ok"
-                            if outcome.detail and (cmd.op == "wait" or outcome.focus_changed):
+                            if outcome.detail and (cmd.op in ("wait", "wait_change") or outcome.focus_changed):
                                 status = f"ok ({outcome.detail})"
                         else:
                             status = f"error: {outcome.detail or 'failed'}"
@@ -1514,7 +1520,8 @@ class SkyfallLoop:
                 interrupt_task = asyncio.create_task(self._wait_any_interrupt())
                 next_task: asyncio.Task[str | Exception | None] | None = None
                 try:
-                    while not (self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied or step_had_error):
+                    while not (self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied
+                               or step_had_error or last_op == "wait_change"):
                         next_task = asyncio.create_task(deltas.get())
                         done, _ = await asyncio.wait(
                             {next_task, interrupt_task},
@@ -1551,7 +1558,8 @@ class SkyfallLoop:
                             if self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied:
                                 break
                             await _run_parsed(cmd)
-                            if self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied or step_had_error or saw_done:
+                            if (self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied
+                                    or step_had_error or saw_done or last_op == "wait_change"):
                                 break
                 finally:
                     if not interrupt_task.done():
@@ -1570,12 +1578,13 @@ class SkyfallLoop:
                     except BaseException:
                         pass
 
-                if not (self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied or step_had_error or saw_done):
+                if not (self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied
+                        or step_had_error or saw_done or last_op == "wait_change"):
                     for cmd in parser.flush():
                         if self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied:
                             break
                         await _run_parsed(cmd)
-                        if step_had_error or saw_done:
+                        if step_had_error or saw_done or last_op == "wait_change":
                             break
 
                 if self._cancel_event.is_set():
@@ -1652,6 +1661,12 @@ class SkyfallLoop:
                         last_error_sig = ""
                         continue
 
+                if last_op == "wait_change" and step_had_error:
+                    terminal_error = "The wait for a visible screen change timed out."
+                    all_turn_says.append(terminal_error)
+                    await self.emit("bubble.stream", {"text": terminal_error, "streaming": False})
+                    break
+
                 # Stop cleanly on user denial, conversational/Guide turns (no acting), or `done`
                 # ONLY when the step did NOT hit an action error (if the model speculatively emitted
                 # `done` at the end of a batch where a click failed, re-observe and let it recover!).
@@ -1686,11 +1701,12 @@ class SkyfallLoop:
                 # on responsive UI clicks, never stalling on animations/videos, and wakes in 0ms on steer!)
                 prefetched_frame: Frame | None = None
                 prefetched_windows: list[dict[str, Any]] | None = None
-                if last_op == "wait" and wait_prefetched_frame is not None and next_max_edge == DEFAULT_CAPTURE_EDGE:
+                waited_for_screen = last_op in ("wait", "wait_change")
+                if waited_for_screen and wait_prefetched_frame is not None and next_max_edge == DEFAULT_CAPTURE_EDGE:
                     # Wake-on-change `wait` already captured the settled post-wait frame — skip redundant
                     # sleep & capture and only refresh window metadata!
                     prefetched_frame = wait_prefetched_frame
-                elif last_op not in ("monitor", "wait") and STEP_SETTLE_SEC > 0 and pre_action_thumb is not None:
+                elif last_op != "monitor" and not waited_for_screen and STEP_SETTLE_SEC > 0 and pre_action_thumb is not None:
                     prefetched_frame, prefetched_windows = await asyncio.gather(
                         asyncio.to_thread(
                             wait_for_screen_change_sync,
@@ -1708,7 +1724,7 @@ class SkyfallLoop:
                         0.05
                         if last_op == "monitor"
                         else (STEP_SETTLE_MIN_SEC if focus_changed else
-                              STEP_SETTLE_AFTER_WAIT_SEC if last_op == "wait" else STEP_SETTLE_SEC)
+                              STEP_SETTLE_AFTER_WAIT_SEC if waited_for_screen else STEP_SETTLE_SEC)
                     )
                     if settle > 0:
                         try:
@@ -1725,8 +1741,8 @@ class SkyfallLoop:
                 # Bounded parallel AX refresh (fresh `#N` on native apps, zero stall & zero stale `#N` on heavy DOMs).
                 # After a pure `wait` with no screen change, skip the 450ms AX crawl completely; if `wait`
                 # woke early on a screen change, use a snappy 150ms AX budget so heavy browser DOMs never stall.
-                do_refresh_ax = not bool(post_steers) and (last_op != "wait" or wait_woke_on_change)
-                obs_ax_budget = 0.15 if last_op in ("wait", "open", "monitor") else AX_REFRESH_BUDGET_SEC
+                do_refresh_ax = not bool(post_steers) and (not waited_for_screen or wait_woke_on_change)
+                obs_ax_budget = 0.15 if waited_for_screen or last_op in ("open", "monitor") else AX_REFRESH_BUDGET_SEC
                 if (last_op in ("click", "click_label", "double", "press_el", "press")
                         and self.driver.connected and not focus_changed):
                     focus = await self.driver.focused_window()
@@ -1982,28 +1998,40 @@ class SkyfallLoop:
             # Never overwrite an existing conversational `say` bubble with a robotic `done` summary!
             return _DispatchOutcome(ok=True, acted=False)
 
-        if cmd.op == "wait":
+        if cmd.op in ("wait", "wait_change"):
+            watch_for_change = cmd.op == "wait_change"
             wait_s = max(0.0, int(cmd.args.get("ms", 0)) / 1000.0)
             if wait_s <= 0:
                 return _DispatchOutcome(ok=True, acted=True)
-            if wait_s <= 0.35:
+            if wait_s <= 0.35 and not watch_for_change:
                 try:
                     await asyncio.wait_for(self._step_interrupt.wait(), timeout=wait_s)
                 except TimeoutError:
                     pass
                 return _DispatchOutcome(ok=True, acted=True)
+            if watch_for_change:
+                await self.emit("cursor.state", {"state": CursorState.WAITING.value, "label": "Waiting for change"})
             t_wait0 = time.monotonic()
-            frame, woke, changed_mon = await asyncio.to_thread(
-                wait_for_monitors_change_sync,
-                mon,
-                mons,
-                max_edge=DEFAULT_CAPTURE_EDGE,
-                max_wait_s=wait_s,
-                stop_check=lambda: self._step_interrupt.is_set() or self._cancel_event.is_set(),
-            )
+            stopped = threading.Event()
+            try:
+                frame, woke, changed_mon = await asyncio.to_thread(
+                    wait_for_monitors_change_sync,
+                    mon,
+                    mons,
+                    max_edge=DEFAULT_CAPTURE_EDGE,
+                    max_wait_s=wait_s,
+                    stable_change_s=0.18 if watch_for_change else 0.0,
+                    stop_check=lambda: stopped.is_set() or self._step_interrupt.is_set() or self._cancel_event.is_set(),
+                )
+            finally:
+                stopped.set()
             if self._cancel_event.is_set() or self._step_interrupt.is_set():
                 return _DispatchOutcome(ok=False, detail="cancelled")
             elapsed_ms = round((time.monotonic() - t_wait0) * 1000)
+            if watch_for_change and not woke:
+                return _DispatchOutcome(ok=False, detail=f"No meaningful screen change after {elapsed_ms}ms.")
+            if watch_for_change:
+                await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
             if woke:
                 if changed_mon is not None and len(mons) > 1 and changed_mon != mon.index:
                     detail_txt = f"Monitor {changed_mon} changed after {elapsed_ms}ms"
@@ -2595,6 +2623,7 @@ class SkyfallLoop:
         any_error = False
         user_denied = False
         acted_any = False
+        waited_for_change = False
         last_op = ""
         formatted_text_inserted = False
 
@@ -2618,7 +2647,9 @@ class SkyfallLoop:
                     if last_op in ("click", "click_label", "double", "press_el") and cmd.op in ("type", "type_el", "press"):
                         await asyncio.sleep(0.09)
                     active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
-                    if formatted_text_inserted and cmd.is_acting:
+                    if last_op == "wait_change":
+                        outcome = _DispatchOutcome(ok=False, detail="Observe the changed screen before acting again.")
+                    elif formatted_text_inserted and cmd.is_acting:
                         outcome = _DispatchOutcome(ok=False, detail="Inspect the inserted multiline draft before acting again.")
                     elif cmd.op == "click_label":
                         outcome = await self._click_label(
@@ -2637,6 +2668,8 @@ class SkyfallLoop:
                     if outcome.ok and (cmd.op == "open" or outcome.focus_changed):
                         origin = (self.driver.active_pid, self.driver.active_window_id)
                     last_op = cmd.op
+                    if cmd.op == "wait_change" and outcome.woke_on_change:
+                        waited_for_change = True
                     if outcome.acted:
                         acted_any = True
                         self.driver.invalidate_elements()
@@ -2682,7 +2715,7 @@ class SkyfallLoop:
             "results": results,
         }
         if observe_after and not cancelled:
-            if acted_any:
+            if acted_any and not waited_for_change:
                 await asyncio.sleep(STEP_SETTLE_MIN_SEC if focus_changed else 0.18)
             payload["observation"] = await self.observe_for_agent(
                 high_res=high_res,

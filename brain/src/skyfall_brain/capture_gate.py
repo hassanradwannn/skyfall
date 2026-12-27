@@ -65,9 +65,9 @@ def annotate_coord_grid(img: Image.Image) -> Image.Image:
     return Image.alpha_composite(base, overlay).convert("RGB")
 
 
-def frame_luma_thumb(img: Image.Image) -> Image.Image:
-    """Tiny 96x60 grayscale thumbnail used for fast change detection."""
-    return img.convert("L").resize(THUMB_SIZE, Image.Resampling.BILINEAR)
+def frame_luma_thumb(img: Image.Image, size: tuple[int, int] = THUMB_SIZE) -> Image.Image:
+    """Build a small grayscale thumbnail for local change detection."""
+    return img.convert("L").resize(size, Image.Resampling.BILINEAR)
 
 
 def luma_thumb_diff(a: Image.Image | None, b: Image.Image | None) -> float:
@@ -85,21 +85,15 @@ def luma_thumb_change_metrics(
     *,
     pixel_threshold: int = 22,
 ) -> tuple[float, int]:
-    """Return `(mean_diff, changed_cells)` between two 96x60 luma thumbnails.
-
-    `changed_cells` counts pixels whose absolute luma delta is >= `pixel_threshold`,
-    computed in C via Pillow's histogram (<0.05ms). This cleanly distinguishes real UI
-    changes (piece moves, popups, page loads: 20-5,000 cells) from blinking cursors or
-    ticking clock digits (0-4 cells).
-    """
+    """Return mean luma difference and the count of cells at or above the pixel threshold."""
     if a is None or b is None:
         return 255.0, THUMB_SIZE[0] * THUMB_SIZE[1]
     if a.size != b.size:
         b = b.resize(a.size, Image.Resampling.BILINEAR)
-    diff = ImageChops.difference(a, b)
-    mean_diff = float(ImageStat.Stat(diff).mean[0])
+    histogram = ImageChops.difference(a, b).histogram()
+    mean_diff = float(ImageStat.Stat(histogram).mean[0])
     thresh = max(1, min(255, int(pixel_threshold)))
-    changed_cells = int(sum(diff.histogram()[thresh:]))
+    changed_cells = sum(histogram[thresh:])
     return mean_diff, changed_cells
 
 
