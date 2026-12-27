@@ -200,9 +200,10 @@ export const BarApp: React.FC = () => {
         const active = Boolean(d.active);
         setListening(active);
         setVoiceStatus(String(d.status || ""));
-        if (active) {
+        if (active && !d.followup && !d.steering) {
           setHeardText("");
-        } else {
+        }
+        if (!active) {
           setMicLevel(0);
         }
       } else if (msg.type === "voice.level") {

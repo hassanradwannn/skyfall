@@ -45,7 +45,7 @@ from .providers import ProviderError, create_provider
 from .providers.antigravity import reset_warm_sessions
 from .safety import assess
 from .screen_context import match_screen_label, same_pixel_targets, stream_with_screen
-from .types import CursorState, ElementInfo, ExecutionMode, FocusHandoff, ForegroundGrant, Frame, Message, WindowIdentity
+from .types import ActionResult, CursorState, ElementInfo, ExecutionMode, FocusHandoff, ForegroundGrant, Frame, Message, WindowIdentity
 from .workflow_runtime import WorkflowRuntime
 
 EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
@@ -164,6 +164,8 @@ Emit ONE command per line using ONLY this grammar (no markdown fences or extra p
   zoom reset [X Y]
   monitor N
   type "text"
+  draft NAME "text"
+  type_draft [#N] NAME
   press KEY[+KEY]
   press #N
   type #N "text"
@@ -177,6 +179,8 @@ Emit ONE command per line using ONLY this grammar (no markdown fences or extra p
   done
 
 Rules:
+- TEXT: Quote type and draft payloads as JSON strings. Use \\n for a line break and \\n\\n for a blank line. The executor uses Shift+Enter for those breaks. Preserve wording supplied by the user. For a new post, use short paragraphs, blank lines between sections, and native editor formatting when requested. Check the inserted draft before any requested submission.
+- PREPARE IN ADVANCE: When the request already contains enough information to write a post, email, or other text, emit the first grounded navigation action and then draft NAME "text" in the same response. Skyfall can prepare it while navigation settles. Use a short lowercase NAME and reuse it with type_draft when the editor is ready. Observe any missing facts before drafting.
 - CONVERSATION & TEXT BUBBLES: Whenever the user asks a normal/conversational question (e.g. "what are you?", "summarize this", "what's on my screen?", "what move should I play?") OR whenever you need to tell the user something important (like explaining a blocker or answering a mid-task question), reply naturally and helpfully in a `say "..."` text bubble — do NOT click anything for pure questions, and end with bare `done`.
 - When the user asks for direct UI actions, emit the exact action lines directly — do NOT emit `say "..."` on every routine step unless something fails, needs explanation, or the user asked to be told.
 - UNLIMITED MULTI-STEP WORKFLOWS & ACTION BATCHING (CRITICAL): You operate in a continuous observe -> act -> re-observe loop across ALL apps with NO artificial step limit.
@@ -202,6 +206,10 @@ Rules:
 
 
 _DOUBLE_ESC_REASONS = frozenset({"double_escape", "global_double_escape", "rust_double_escape"})
+
+
+def _has_line_breaks(text: str) -> bool:
+    return "\n" in text or "\r" in text
 
 
 class SkyfallLoop:
@@ -1286,6 +1294,7 @@ class SkyfallLoop:
         recent_steps: list[tuple[str, str]] = []
         active_steers: list[str] = []
         current_goal: str = text
+        prepared_text: dict[str, str] = {}
         first_line_dispatched = False
         all_turn_actions: list[str] = []
         all_turn_says: list[str] = []
@@ -1325,7 +1334,8 @@ class SkyfallLoop:
                     for a_txt, u_txt in recent_steps[-RECENT_CONTEXT_WINDOW:]:
                         turn_messages.append(Message("assistant", a_txt))
                         turn_messages.append(Message("user", u_txt))
-                turn_messages.append(Message("user", current_user_msg))
+                draft_context = f"\nPrepared text names: {', '.join(prepared_text)}." if prepared_text else ""
+                turn_messages.append(Message("user", current_user_msg + draft_context))
 
                 parser = StreamLineParser()
                 raw_accum = ""
@@ -1345,20 +1355,33 @@ class SkyfallLoop:
                 origin = (self.driver.active_pid, self.driver.active_window_id)
                 source_display = active_mon.index
                 focus_changed = False
+                formatted_text_inserted = False
 
                 async def _run_parsed(cmd: Command) -> None:
                     nonlocal executed_any_command, acted_in_step, saw_done, user_denied
                     nonlocal first_line_dispatched, last_op, step_had_error, pre_action_thumb
                     nonlocal wait_prefetched_frame, wait_woke_on_change, active_mon
-                    nonlocal origin, focus_changed
+                    nonlocal origin, focus_changed, formatted_text_inserted
                     if not first_line_dispatched:
                         first_line_dispatched = True
                         clock.transport_ms = provider.timing.transport_ms
                         clock.inference_ms = provider.timing.ttft_ms
                     prev_op = last_op
                     executed_any_command = True
-                    last_op = cmd.op
                     step_raw_cmds.append(cmd.raw or cmd.op)
+                    if cmd.op == "draft":
+                        prepared_text[cmd.args["name"]] = cmd.args["text"]
+                        return
+                    if cmd.op == "type_draft":
+                        name = cmd.args["name"]
+                        if name in prepared_text:
+                            args = {"text": prepared_text[name]}
+                            if "index" in cmd.args:
+                                args["index"] = cmd.args["index"]
+                            cmd = Command("type_el" if "index" in args else "type", args, cmd.raw)
+                        else:
+                            cmd = Command("invalid_text", {"message": f'There is no prepared text named “{name}”.'}, cmd.raw)
+                    last_op = cmd.op
                     if cmd.op == "done":
                         saw_done = True
                         return
@@ -1379,7 +1402,9 @@ class SkyfallLoop:
                         and self.driver.connected
                     ):
                         pre_action_thumb = await asyncio.to_thread(grab_screen_thumb, active_mon)
-                    if cmd.op == "click_label":
+                    if formatted_text_inserted and cmd.is_acting:
+                        outcome = _DispatchOutcome(ok=False, detail="Inspect the inserted multiline draft before acting again.")
+                    elif cmd.op == "click_label":
                         outcome = await self._click_label(
                             cmd, monitors, origin,
                             follow_pending_dialog=prev_op in ("open", "click", "click_label", "double", "press", "press_el"),
@@ -1390,6 +1415,8 @@ class SkyfallLoop:
                         )
                         outcome = (_DispatchOutcome(ok=False, detail=error) if error else
                                    await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors))
+                    if outcome.ok and cmd.op in ("type", "type_el") and _has_line_breaks(cmd.args["text"]):
+                        formatted_text_inserted = True
                     focus_changed |= outcome.focus_changed
                     if outcome.ok and (cmd.op == "open" or outcome.focus_changed):
                         origin = (self.driver.active_pid, self.driver.active_window_id)
@@ -1433,11 +1460,23 @@ class SkyfallLoop:
                 # live mid-task steering cancels an in-flight model call in ~20ms (even during TTFT!)
                 # instead of waiting for the entire old step to finish!
                 aiter = stream_with_screen(provider, turn_messages, latest_frame).__aiter__()
+                deltas: asyncio.Queue[str | Exception | None] = asyncio.Queue(maxsize=128)
+
+                async def read_deltas() -> None:
+                    try:
+                        async for delta in aiter:
+                            await deltas.put(delta)
+                    except Exception as exc:
+                        await deltas.put(exc)
+                    else:
+                        await deltas.put(None)
+
+                reader = asyncio.create_task(read_deltas())
                 interrupt_task = asyncio.create_task(self._wait_any_interrupt())
-                next_task: asyncio.Task[str] | None = None
+                next_task: asyncio.Task[str | Exception | None] | None = None
                 try:
                     while not (self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied or step_had_error):
-                        next_task = asyncio.create_task(aiter.__anext__())
+                        next_task = asyncio.create_task(deltas.get())
                         done, _ = await asyncio.wait(
                             {next_task, interrupt_task},
                             return_when=asyncio.FIRST_COMPLETED,
@@ -1450,16 +1489,16 @@ class SkyfallLoop:
                             next_task.cancel()
                             try:
                                 await next_task
-                            except (asyncio.CancelledError, StopAsyncIteration):
+                            except asyncio.CancelledError:
                                 pass
                             next_task = None
                             break
-                        try:
-                            delta = next_task.result()
-                        except StopAsyncIteration:
-                            next_task = None
-                            break
+                        delta = next_task.result()
                         next_task = None
+                        if delta is None:
+                            break
+                        if isinstance(delta, Exception):
+                            raise delta
                         if self._cancel_event.is_set() or self._step_interrupt.is_set():
                             break
                         if saw_done:
@@ -1478,16 +1517,15 @@ class SkyfallLoop:
                 finally:
                     if not interrupt_task.done():
                         interrupt_task.cancel()
-                    # CRITICAL: Always cancel and drain `next_task` BEFORE `aiter.aclose()`!
-                    # On double-Esc (`_active_task.cancel()`), skipping this leaves `aiter.__anext__()`
-                    # still running, causing `aiter.aclose()` to raise `RuntimeError: asynchronous
-                    # generator is already running` and permanently leaking `ACPClient.turn_lock`!
                     if next_task is not None and not next_task.done():
                         next_task.cancel()
-                        try:
-                            await asyncio.wait_for(asyncio.shield(next_task), timeout=2.0)
-                        except BaseException:
-                            pass
+                    # Drain the producer before closing the provider iterator so it releases its turn lock.
+                    if not reader.done():
+                        reader.cancel()
+                    try:
+                        await asyncio.wait_for(asyncio.shield(reader), timeout=2.0)
+                    except (asyncio.CancelledError, TimeoutError):
+                        pass
                     try:
                         await asyncio.wait_for(asyncio.shield(aiter.aclose()), timeout=2.5)  # type: ignore[attr-defined]
                     except BaseException:
@@ -1518,6 +1556,7 @@ class SkyfallLoop:
                 if pending_steers or self._step_interrupt.is_set():
                     self._step_interrupt.clear()
                     if pending_steers:
+                        prepared_text.clear()
                         steer_combined = " ".join(pending_steers)
                         prev_goal = current_goal
                         current_goal = steer_combined
@@ -1797,6 +1836,57 @@ class SkyfallLoop:
             await self.emit("cursor.state", {"state": CursorState.ERROR.value, "label": "Error"})
             await self.emit("bubble.stream", {"text": f"Unexpected error: {exc}", "streaming": False})
 
+    async def _type_multiline(self, cmd: Command, delivery: str) -> ActionResult:
+        if delivery != "foreground":
+            return ActionResult(ok=False, needs_foreground=True, message="Multiline entry needs the destination window in front.")
+        try:
+            async with asyncio.timeout(1.0):
+                target = await self.driver.focused_window()
+                if target is None and self.driver.connected:
+                    target = await self.driver.focused_window(await self.driver.refresh_windows())
+        except TimeoutError:
+            target = None
+        if target is None:
+            return ActionResult(ok=False, message="Could not verify which window would receive the draft.")
+
+        identity = target.identity
+        if cmd.op == "type_el":
+            expected = self.driver.active_window_id, self.driver.active_pid
+            element = self.driver.elements.get(cmd.args["index"])
+            if identity != expected or element is None or not element.token:
+                return ActionResult(ok=False, message="The selected text field is no longer active.")
+            element_token = element.token
+        else:
+            element_token = ""
+        lines = cmd.args["text"].replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        started = False
+        for index, line in enumerate(lines):
+            if self._cancel_event.is_set() or self._step_interrupt.is_set():
+                return ActionResult(ok=False, message="Multiline entry was interrupted. Inspect the draft before retrying.")
+            focus = await self.driver.focused_window()
+            if focus is not None and focus.identity != identity:
+                return ActionResult(ok=False, message="The draft window changed during typing. Inspect it before retrying.")
+            args = {"window_target": identity}
+            if index:
+                keys = {**args, "keys": "shift+return"}
+                if element_token and not started:
+                    keys["element_token"] = element_token
+                result = await self.driver.execute(Command("press", keys), delivery_mode=delivery)
+                if not result.ok or result.focus_handoff is not None:
+                    return ActionResult(ok=False, message="The line break could not be verified. Inspect the draft before continuing.")
+                started = True
+            if line:
+                if self._cancel_event.is_set() or self._step_interrupt.is_set():
+                    return ActionResult(ok=False, message="Multiline entry was interrupted. Inspect the draft before retrying.")
+                part = Command("type_el", {**cmd.args, "text": line}) if element_token and not started else Command(
+                    "type", {**args, "text": line},
+                )
+                result = await self.driver.execute(part, delivery_mode=delivery)
+                if not result.ok:
+                    return ActionResult(ok=False, message="The draft could not be fully entered. Inspect it before retrying.")
+                started = True
+        return ActionResult(ok=True, effect="confirmed")
+
     async def _dispatch_command(
         self,
         cmd: Command,
@@ -1807,6 +1897,10 @@ class SkyfallLoop:
     ) -> _DispatchOutcome:
         if self._cancel_event.is_set() or self._step_interrupt.is_set():
             return _DispatchOutcome(ok=False, detail="cancelled")
+        if cmd.op == "invalid_text":
+            return _DispatchOutcome(ok=False, detail=cmd.args["message"])
+        if cmd.op in ("draft", "type_draft"):
+            return _DispatchOutcome(ok=False, detail="Prepared text is available within a Skyfall planner task.")
 
         mon = active_mon or MonitorInfo(1, 0, 0, max(1, self.driver.screen_width), max(1, self.driver.screen_height), True, "primary")
         mons = monitors or [mon]
@@ -2066,7 +2160,9 @@ class SkyfallLoop:
             )
             else "background"
         )
-        result = await self.driver.execute(cmd, delivery_mode=delivery)
+        formatted = cmd.op in ("type", "type_el") and _has_line_breaks(cmd.args["text"])
+        result = (await self._type_multiline(cmd, delivery) if formatted else
+                  await self.driver.execute(cmd, delivery_mode=delivery))
 
         if not result.ok and result.needs_foreground and delivery == "background":
             grant = await self._ask_foreground(
@@ -2084,7 +2180,8 @@ class SkyfallLoop:
             await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
             if has_target and not await self._move_cursor(tx, ty, wait_for_paint=True):
                 return _DispatchOutcome(ok=False, acted=True, detail="cursor move timed out")
-            result = await self.driver.execute(cmd, delivery_mode="foreground")
+            result = (await self._type_multiline(cmd, "foreground") if formatted else
+                      await self.driver.execute(cmd, delivery_mode="foreground"))
 
         if not result.ok and result.message:
             print(f"[skyfall-driver] {cmd.op} failed: {result.message}", flush=True)
@@ -2460,6 +2557,7 @@ class SkyfallLoop:
         user_denied = False
         acted_any = False
         last_op = ""
+        formatted_text_inserted = False
 
         if temp_mode is not None:
             self.mode = temp_mode
@@ -2481,7 +2579,9 @@ class SkyfallLoop:
                     if last_op in ("click", "click_label", "double", "press_el") and cmd.op in ("type", "type_el", "press"):
                         await asyncio.sleep(0.09)
                     active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
-                    if cmd.op == "click_label":
+                    if formatted_text_inserted and cmd.is_acting:
+                        outcome = _DispatchOutcome(ok=False, detail="Inspect the inserted multiline draft before acting again.")
+                    elif cmd.op == "click_label":
                         outcome = await self._click_label(
                             cmd, monitors, origin,
                             follow_pending_dialog=last_op in ("open", "click", "click_label", "double", "press", "press_el"),
@@ -2492,6 +2592,8 @@ class SkyfallLoop:
                         )
                         outcome = (_DispatchOutcome(ok=False, detail=error) if error else
                                    await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors))
+                    if outcome.ok and cmd.op in ("type", "type_el") and _has_line_breaks(cmd.args["text"]):
+                        formatted_text_inserted = True
                     focus_changed |= outcome.focus_changed
                     if outcome.ok and (cmd.op == "open" or outcome.focus_changed):
                         origin = (self.driver.active_pid, self.driver.active_window_id)

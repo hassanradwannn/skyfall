@@ -1367,7 +1367,9 @@ class CuaDriverBridge:
         elif cmd.op == "type":
             tool_name = "type_text"
             args.update({"text": cmd.args["text"]})
-            if delivery_mode == "background" and self.active_pid and self.active_window_id:
+            if window := cmd.args.get("window_target"):
+                args.update(pid=window.pid, window_id=window.window_id, delivery_mode=delivery_mode)
+            elif delivery_mode == "background" and self.active_pid and self.active_window_id:
                 args["target"] = {
                     "kind": "window",
                     "pid": int(self.active_pid),
@@ -1379,7 +1381,11 @@ class CuaDriverBridge:
                 args["delivery_mode"] = "foreground"
         elif cmd.op == "press":
             keys = [k.strip() for k in str(cmd.args["keys"]).split("+") if k.strip()]
-            if delivery_mode == "background" and self.active_pid and self.active_window_id:
+            if window := cmd.args.get("window_target"):
+                args.update(pid=window.pid, window_id=window.window_id, delivery_mode=delivery_mode)
+                if token := cmd.args.get("element_token"):
+                    args["element_token"] = token
+            elif delivery_mode == "background" and self.active_pid and self.active_window_id:
                 args["target"] = {
                     "kind": "window",
                     "pid": int(self.active_pid),

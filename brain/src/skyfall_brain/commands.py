@@ -7,6 +7,7 @@ while the model is still writing action #2.
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -33,12 +34,60 @@ class Command:
             "press",
             "press_el",
             "type_el",
+            "invalid_text",
             "focus_el",
             "open",
         }
 
 
 _ELEMENT_RE = re.compile(r"^#(\d+)$")
+_TEXT_COMMAND = re.compile(r"^(type|draft|type_draft)(?=\s|$)\s*(.*)$", re.IGNORECASE)
+_DRAFT_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_LEGACY_DRIVE_PATH = re.compile(r'^"[a-z]:\\(?!\\)', re.IGNORECASE)
+
+
+def _text_command(op: str, tail: str, raw: str) -> Command:
+    args: dict[str, Any] = {}
+    error = Command("invalid_text", {"message": "Use one JSON-quoted text value with \\n for line breaks."}, raw=op)
+    if op == "draft":
+        name, _, tail = tail.partition(" ")
+        tail = tail.lstrip()
+        if not _DRAFT_NAME.fullmatch(name):
+            return error
+        args["name"] = name
+    elif match := re.match(r"^#(\d+)(?:\s+|$)", tail):
+        args["index"] = int(match[1])
+        tail = tail[match.end():]
+
+    if op == "type_draft":
+        if not _DRAFT_NAME.fullmatch(tail):
+            return error
+        return Command(op, {**args, "name": tail}, raw=raw)
+    if not tail:
+        return error
+
+    if tail.startswith('"') and not _LEGACY_DRIVE_PATH.match(tail):
+        try:
+            value = json.loads(tail)
+        except ValueError:
+            return error
+        if not isinstance(value, str):
+            return error
+    elif op == "type":
+        try:
+            parts = shlex.split(tail)
+        except ValueError:
+            return error
+        if tail.startswith('"') and len(parts) != 1:
+            return error
+        value = " ".join(parts)
+    else:
+        return error
+    if any(ord(char) < 32 and char not in "\r\n" for char in value):
+        return Command("invalid_text", {"message": "Text contains a control character. Use a separate key command for navigation."}, raw=op)
+    if op == "type" and "index" in args:
+        op = "type_el"
+    return Command(op, {**args, "text": value}, raw=raw)
 
 
 def _parse_int(tok: str) -> int | None:
@@ -53,6 +102,9 @@ def parse_line(raw_line: str) -> Command | None:
     line = raw_line.strip()
     if not line or line.startswith("#") or line.startswith("```"):
         return None
+
+    if text_match := _TEXT_COMMAND.fullmatch(line):
+        return _text_command(text_match[1].lower(), text_match[2], line)
 
     try:
         parts = shlex.split(line)
@@ -181,12 +233,6 @@ def parse_line(raw_line: str) -> Command | None:
         if m := _ELEMENT_RE.match(rest[0]):
             return Command("press_el", {"index": int(m.group(1))}, raw=line)
         return Command("press", {"keys": rest[0]}, raw=line)
-
-    elif op == "type" and len(rest) >= 1:
-        if m := _ELEMENT_RE.match(rest[0]):
-            text = " ".join(rest[1:])
-            return Command("type_el", {"index": int(m.group(1)), "text": text}, raw=line)
-        return Command("type", {"text": " ".join(rest)}, raw=line)
 
     elif op == "focus" and len(rest) >= 1:
         if m := _ELEMENT_RE.match(rest[0]):

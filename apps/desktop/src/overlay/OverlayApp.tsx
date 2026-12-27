@@ -124,6 +124,7 @@ export const OverlayApp: React.FC = () => {
   const guideClearTimerRef = useRef<number | null>(null);
   const cursorStateRef = useRef<CursorState>(cursorState);
   const bubbleFadeTimer = useRef<number | null>(null);
+  const transcriptFadeTimer = useRef<number | null>(null);
   const offsetRef = useRef<[number, number] | null>(offset);
 
   useEffect(() => {
@@ -624,6 +625,12 @@ export const OverlayApp: React.FC = () => {
   useEffect(() => {
     let disposed = false;
     let geometryRequest = 0;
+    const cancelTranscriptFade = () => {
+      if (transcriptFadeTimer.current !== null) {
+        window.clearTimeout(transcriptFadeTimer.current);
+        transcriptFadeTimer.current = null;
+      }
+    };
     const refreshOffset = () => {
       const request = ++geometryRequest;
       invoke<[number, number]>("cursor_overlay_offset")
@@ -743,13 +750,18 @@ export const OverlayApp: React.FC = () => {
         }
         case "bubble.transcript": {
           const text = String(d.text || "");
+          cancelTranscriptFade();
           setTranscriptText(text);
-          if (d.final) {
-            window.setTimeout(() => setTranscriptText(""), 2400);
+          if (d.final && text) {
+            transcriptFadeTimer.current = window.setTimeout(() => {
+              transcriptFadeTimer.current = null;
+              setTranscriptText("");
+            }, 2400);
           }
           break;
         }
         case "bubble.clear": {
+          cancelTranscriptFade();
           setBubbleTargetText("");
           setBubbleVisibleLen(0);
           setTranscriptText("");
@@ -837,6 +849,7 @@ export const OverlayApp: React.FC = () => {
 
     // Immediate hard reset on double-Esc or bar hide (clears stuck cursor/demos/bubbles in <16ms!)
     const unlistenForceIdle = listen("skyfall://force-idle", () => {
+      cancelTranscriptFade();
       flightRef.current = null;
       stopFlightLoop();
       stopGuideDemoLoop(false);
@@ -856,6 +869,7 @@ export const OverlayApp: React.FC = () => {
 
     return () => {
       disposed = true;
+      cancelTranscriptFade();
       stopFlightLoop();
       stopGuideDemoLoop(false);
       unlistenBrain.then((fn) => fn());
