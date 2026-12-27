@@ -18,6 +18,14 @@ Skyfall is an open-source desktop assistant for Windows, Linux, and macOS. Speak
 
 Skyfall builds on [Freefall](https://github.com/walidboulanouar/freefall), [OpenSky](https://github.com/saadkamal/opensky), and [Cua Driver](https://github.com/trycua/cua). See the [license](LICENSE).
 
+## Local shortcuts and learned workflows
+
+- Say **“When I say chess, open Brave and go to chess.com”**. Later, say **“chess”**. A named shortcut runs locally and glides the cursor to the verified destination window.
+- Use **“Remember this folder as uni folder”** or **“Remember /path/to/folder as uni folder”**. For chats, use **“Alias this chat as project chat”** while it is open, or save its direct link with **“Alias project chat to https://…”**. **“List saved aliases”**, **“rename alias … to …”**, and **“forget alias …”** manage the local names.
+- Start while idle with **“Watch and learn this workflow”**. The bar shows the lesson and counts observed steps. Demonstrate the routine, then say **“Save this as receipt upload”**. During guided teaching, place the target in view and say **“Mark this step as click Attach files”**. **“Mark this step as enter file in File name”** adds an input field. Say **“Run receipt upload with …”** to supply its value. **“Cancel lesson”** or **Esc twice** discards the unsaved lesson.
+- Lessons store named controls, application context, and verified dialog changes. Replay resolves those controls on the current screen. Changing course during a task only steers that run. Use **“Update this workflow as …”** during a new demonstration to replace a saved routine, or **“Undo workflow update …”** to restore the prior version.
+- Shortcuts and recipes stay on this device across restarts. **“Enable memory recents”** opts into a bounded, expiring list of successfully opened saved chats and folders. macOS passive teaching may require Input Monitoring permission. Linux Wayland can use guided teaching.
+
 ## Custom ACP and text-only models
 
 In **Settings → Providers → Custom ACP**, enter the launch command as a JSON array, such as `["my-agent", "acp"]`. Use the agent's default model or enter its model ID. For source and CLI setups, the equivalent is `provider = "acp:default"` and `acp_command = ["my-agent", "acp"]` in Skyfall's `config.toml`. Sign in to the agent using its own CLI first when required.

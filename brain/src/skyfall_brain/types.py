@@ -82,6 +82,8 @@ class ElementInfo:
     height: int
     enabled: bool = True
     is_password: bool = False
+    automation_id: str = ""
+    edit_fingerprint: int | None = None
 
 
 class WindowIdentity(NamedTuple):

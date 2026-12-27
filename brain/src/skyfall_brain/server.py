@@ -29,6 +29,7 @@ from .config import Config
 from .driver.cua_bridge import CuaDriverBridge, find_cua_driver
 from .esc_watcher import DoubleEscapeWatcher
 from .loop import SkyfallLoop
+from .memory import LocalMemory
 from .mcp_server import LocalMCPHttpServer, dispatch_mcp_tool
 from .providers import create_provider
 from .providers.antigravity import find_agy
@@ -76,6 +77,7 @@ class BrainHub:
 
     def __init__(self, config: Config) -> None:
         self.config = config
+        self.memory = LocalMemory()
         self.active_loop: SkyfallLoop | None = None
         self.mcp_http: LocalMCPHttpServer | None = None
         self.mcp_error: str = ""
@@ -231,6 +233,8 @@ async def handle_session(
     # Screen frames are captured fresh on demand per turn (`capture_frame_now`), avoiding
     # continuous idle screen grabbing (which burned ~15-25% CPU + Windows DWM locks at 1.5 FPS).
 
+    memory = hub.memory if hub is not None else LocalMemory()
+    memory.prime()
     driver = CuaDriverBridge(
         binary=config.cua_driver_bin,
         socket_path=config.cua_socket,
@@ -254,7 +258,7 @@ async def handle_session(
 
     async def emit(event_type: str, data: dict[str, Any]) -> None:
         if event_type == "voice.listening":
-            loop.voice_listening = bool(data.get("active"))
+            loop.update_voice_listening(bool(data.get("active")))
             if not loop.voice_listening:
                 loop.mic_level = 0.0
         elif event_type == "voice.level" and loop.voice_listening:
@@ -271,8 +275,9 @@ async def handle_session(
         except Exception:
             pass
 
-    loop = SkyfallLoop(config=config, emit=emit, driver=driver, frames=frames)
+    loop = SkyfallLoop(config=config, emit=emit, driver=driver, frames=frames, memory=memory)
     loop.circle_tracker.start()
+    loop.schedule_idle_cursor()
     if hub is not None:
         hub.register_loop(loop)
         await hub.sync_mcp_http()
@@ -907,6 +912,7 @@ async def handle_session(
     finally:
         if hub is not None:
             hub.unregister_loop(loop)
+        loop.workflows.cancel_lesson()
         loop.circle_tracker.stop()
         await esc_watcher.stop()
         mic.request_stop()

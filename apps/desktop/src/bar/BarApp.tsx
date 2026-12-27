@@ -57,6 +57,7 @@ export const BarApp: React.FC = () => {
   const [input, setInput] = useState("");
   const [connected, setConnected] = useState(false);
   const [listening, setListening] = useState(false);
+  const [lesson, setLesson] = useState<{ guided: boolean; steps: number; unresolved: number } | null>(null);
   const [voiceStatus, setVoiceStatus] = useState("");
   const [heardText, setHeardText] = useState("");
   const [micLevel, setMicLevel] = useState(0);
@@ -183,6 +184,9 @@ export const BarApp: React.FC = () => {
         }));
       } else if (msg.type === "telemetry.clock") {
         setLastClock(d as unknown as ClockTelemetry);
+      } else if (msg.type === "learning.state") {
+        setLesson(d.active ? { guided: Boolean(d.guided), steps: Number(d.steps) || 0,
+                                unresolved: Number(d.unresolved) || 0 } : null);
       } else if (msg.type === "cursor.state") {
         const st = (d.state as CursorState) || "idle";
         setCursorState(st);
@@ -600,7 +604,7 @@ export const BarApp: React.FC = () => {
                   ? "Click mic or type to steer…"
                   : listening
                     ? voiceStatus || "Listening…"
-                    : "Ask Skyfall…"
+                    : lesson ? "Save this as…" : "Ask Skyfall…"
           }
           autoFocus
         />
@@ -615,6 +619,13 @@ export const BarApp: React.FC = () => {
         <span className="sf-bar-pill sf-bar-pill-listening" data-tauri-drag-region>
           <span className="sf-pulse-dot" />
           <span>{voiceStatus.toLowerCase().includes("follow") ? "Follow-up" : "Listening"}</span>
+        </span>
+      ) : lesson ? (
+        <span className="sf-bar-pill sf-bar-pill-listening" role="status"
+              title={lesson.guided ? "Say ‘mark this step as click’ and the control name" :
+                     lesson.unresolved ? `${lesson.unresolved} click(s) need a named control` : "Demonstrate your workflow"}>
+          <span className="sf-pulse-dot" />
+          <span>{lesson.guided ? "Guided lesson" : "Learning"} · {lesson.steps}</span>
         </span>
       ) : updater?.state === "available" || updater?.state === "ready_to_restart" || updater?.state === "ready_to_install" ? (
         <button
@@ -665,7 +676,7 @@ export const BarApp: React.FC = () => {
         <Mic size={14} />
       </button>
 
-      {(isWorking || listening) && (
+      {(isWorking || listening || lesson) && (
         <button
           type="button"
           className="sf-bar-icon stop-active"

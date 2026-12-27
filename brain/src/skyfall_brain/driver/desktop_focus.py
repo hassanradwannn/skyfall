@@ -100,3 +100,16 @@ async def focused_window(windows: list[dict[str, Any]], scale: float) -> Focused
 
 async def is_visible(identity: WindowIdentity) -> bool | None:
     return await _read(_is_visible, identity)
+
+
+async def owner_of(identity: WindowIdentity, windows: list[dict[str, Any]]) -> WindowIdentity | None:
+    if os.name == "nt":
+        return windows_focus.owner_window(identity.window_id)
+    if is_x11():
+        try:
+            from . import x11_focus
+        except ImportError:
+            return None
+        known = {item.window_id: item.pid for w in windows if (item := window_identity(w)) is not None}
+        return await _read(x11_focus.owner_of, identity, known)
+    return None

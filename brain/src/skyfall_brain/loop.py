@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import ctypes
+import json
 import math
 import re
 import sys
@@ -38,11 +39,14 @@ from .driver import desktop_focus
 from .driver.cua_bridge import CuaDriverBridge
 from .gesture_circle import PassiveCircleTracker
 from .instant import InstantMatcher
+from .learning import role_key
+from .memory import LocalMemory, name_key
 from .providers import ProviderError, create_provider
 from .providers.antigravity import reset_warm_sessions
 from .safety import assess
 from .screen_context import match_screen_label, same_pixel_targets, stream_with_screen
-from .types import CursorState, ElementInfo, ExecutionMode, ForegroundGrant, Frame, Message
+from .types import CursorState, ElementInfo, ExecutionMode, FocusHandoff, ForegroundGrant, Frame, Message
+from .workflow_runtime import WorkflowRuntime
 
 EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
 
@@ -50,6 +54,7 @@ EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
 # (e.g. full games, multi-dialog builds) never bloat or slow down, with ZERO hard step limit!
 RECENT_CONTEXT_WINDOW = 5
 MAX_SESSION_HISTORY_MESSAGES = RECENT_CONTEXT_WINDOW * 2
+IDLE_CURSOR_SECONDS = 60.0
 MAX_CONSECUTIVE_SAME_ERROR = 5
 DEFAULT_CAPTURE_EDGE = 1920
 HIGH_RES_CAPTURE_EDGE = 2560
@@ -141,6 +146,7 @@ class _DispatchOutcome:
     prefetched_frame: Frame | None = None
     woke_on_change: bool = False
     focus_changed: bool = False
+    handoff: FocusHandoff | None = None
 
 
 SYSTEM_PROMPT_TEMPLATE = """You are Skyfall, a fast, natural desktop AI assistant running on {platform}.
@@ -207,12 +213,14 @@ class SkyfallLoop:
         emit: EmitFn,
         driver: CuaDriverBridge,
         frames: FrameRingBuffer,
+        memory: LocalMemory | None = None,
     ) -> None:
         self.config = config
         self.emit = emit
         self.driver = driver
         self.frames = frames
         self.instant = InstantMatcher()
+        self.workflows = WorkflowRuntime(self, memory if memory is not None else LocalMemory())
         self.tts = SpeechSynthesizer(
             backend=config.tts if config.speak_replies else "none",
             api_key=config.api_key("cartesia"),
@@ -252,6 +260,9 @@ class SkyfallLoop:
         self._cursor_monitors: list[MonitorInfo] = []
         self.voice_listening = False
         self.mic_level = 0.0
+        self._idle_cursor_timer: asyncio.TimerHandle | None = None
+        self._cursor_activity_epoch = 0
+        self._disconnected = False
 
     @property
     def active_task(self) -> asyncio.Task[Any] | None:
@@ -264,6 +275,54 @@ class SkyfallLoop:
     @property
     def has_pending_prompt(self) -> bool:
         return bool(self._pending_confirms or self._pending_fg)
+
+    def _cancel_idle_cursor_timer(self) -> None:
+        self._cursor_activity_epoch += 1
+        if self._idle_cursor_timer is not None:
+            self._idle_cursor_timer.cancel()
+            self._idle_cursor_timer = None
+
+    def schedule_idle_cursor(self) -> None:
+        self._cancel_idle_cursor_timer()
+        if self._disconnected or self.is_busy or self.voice_listening or self.workflows.lesson is not None:
+            return
+        event_loop = asyncio.get_running_loop()
+        epoch = self._cursor_activity_epoch
+
+        def recenter() -> None:
+            self._idle_cursor_timer = None
+            asyncio.create_task(self._recenter_idle_cursor(epoch))
+
+        self._idle_cursor_timer = event_loop.call_later(IDLE_CURSOR_SECONDS, recenter)
+
+    async def _recenter_idle_cursor(self, epoch: int) -> None:
+        monitors = await asyncio.to_thread(list_monitors)
+        if (epoch != self._cursor_activity_epoch or self._disconnected or self.is_busy or self.voice_listening
+                or self.workflows.lesson is not None or not monitors):
+            return
+        primary = next((monitor for monitor in monitors if monitor.is_primary), monitors[0])
+        x, y = primary.center
+        self._active_monitor = primary.index
+        self._cursor_monitors = monitors
+        self._last_cursor_x = self._last_painted_x = x
+        self._last_cursor_y = self._last_painted_y = y
+        self._cursor_on_screen = True
+        await self.emit("cursor.anchor", {"x": x, "y": y, "monitor": primary.index})
+
+    def update_voice_listening(self, active: bool) -> None:
+        if self.voice_listening != active:
+            self.voice_listening = active
+            self.schedule_idle_cursor()
+
+    def _track_task(self, task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        self._cancel_idle_cursor_timer()
+        self._active_task = task
+        task.add_done_callback(self._task_finished)
+        return task
+
+    def _task_finished(self, task: asyncio.Task[Any]) -> None:
+        if task is self._active_task:
+            self.schedule_idle_cursor()
 
     def _drain_steers(self) -> list[str]:
         items: list[str] = []
@@ -314,6 +373,7 @@ class SkyfallLoop:
         so `self.active_task` is immediately populated for concurrent voice steering."""
         if self._try_resolve_pending_by_voice(text):
             return self._active_task
+        first_local_command = source == "user" and not self.is_busy and not provider_override
         if self._active_task and not self._active_task.done() and not provider_override:
             if source == "user" and self._active_source == "mcp":
                 # User always takes immediate priority over an external MCP agent run!
@@ -331,15 +391,15 @@ class SkyfallLoop:
         self._active_source = source
         self._current_goal = text.strip()
         self._last_cancel_reason = ""
-        self._active_task = asyncio.create_task(
+        return self._track_task(asyncio.create_task(
             self._run_utterance(
                 text,
                 pointer_x=pointer_x,
                 pointer_y=pointer_y,
                 provider_override=provider_override,
+                first_local_command=first_local_command,
             )
-        )
-        return self._active_task
+        ))
 
     async def _wait_any_interrupt(self) -> None:
         """Wait until either `_cancel_event` (double-Esc) or `_step_interrupt` (live steer) fires."""
@@ -528,10 +588,14 @@ class SkyfallLoop:
         command starts a genuinely fresh session — and on double-Esc immediately pre-warms a
         fresh provider session in the background so Skyfall is ready the instant you call it again."""
         was_cancelled = self._cancel_event.is_set()
+        if reason == "disconnect":
+            self._disconnected = True
+        self._cancel_idle_cursor_timer()
         self._cancel_event.set()
         self._step_interrupt.set()
         self.voice_listening = False
         self.mic_level = 0.0
+        lesson_cancelled = self.workflows.cancel_lesson()
         if self.on_cancel:
             self.on_cancel()
         self._last_cancel_reason = reason
@@ -565,6 +629,8 @@ class SkyfallLoop:
         self._pending_guide_renders.clear()
         if self._active_task and not self._active_task.done():
             self._active_task.cancel()
+        else:
+            self.schedule_idle_cursor()
         if reason in _DOUBLE_ESC_REASONS or reason == "disconnect":
             now_m = time.monotonic()
             is_dup_double_esc = (
@@ -580,6 +646,8 @@ class SkyfallLoop:
                     self._schedule_post_reset_prewarm()
         try:
             async with asyncio.timeout(0.4):
+                if lesson_cancelled:
+                    await self.emit("learning.state", {"active": False})
                 await self.emit("guide.clear", {})
                 await self.emit("bubble.clear", {})
                 await self.emit("voice.listening", {"active": False, "status": ""})
@@ -599,6 +667,7 @@ class SkyfallLoop:
         # 1. Hands-free voice/text approval check BEFORE steering or starting a new task
         if self._try_resolve_pending_by_voice(text):
             return
+        first_local_command = source == "user" and not self.is_busy and not provider_override
 
         # 2. Live mid-task steering: if a workflow is actively running (and not an explicit
         #    provider demo override), steer it live instead of killing its progress!
@@ -618,16 +687,17 @@ class SkyfallLoop:
         self._active_source = source
         self._current_goal = text.strip()
         self._last_cancel_reason = ""
-        self._active_task = asyncio.create_task(
+        task = self._track_task(asyncio.create_task(
             self._run_utterance(
                 text,
                 pointer_x=pointer_x,
                 pointer_y=pointer_y,
                 provider_override=provider_override,
+                first_local_command=first_local_command,
             )
-        )
+        ))
         try:
-            await self._active_task
+            await task
         except asyncio.CancelledError:
             pass
 
@@ -843,16 +913,28 @@ class SkyfallLoop:
         mon = monitor_for_point(left + width // 2, top + height // 2, monitors)
         if mon.index != self._active_monitor:
             await self._select_monitor(mon)
-        hits = [el for el in await self._bounded_refresh_elements(0.24)
-                if el.enabled and not el.is_password and " ".join(el.label.casefold().split()) == label
-                and left <= el.x < left + width and top <= el.y < top + height]
+        expected_role = role_key(str(cmd.args.get("role") or ""))
+        input_text = cmd.args.get("input")
+        elements = [el for el in await self._bounded_refresh_elements(0.24)
+                    if el.enabled and not el.is_password and (not expected_role or role_key(el.role) == expected_role)
+                    and (input_text is None or role_key(el.role) in ("edit", "entry", "text", "textfield", "combobox", "textarea"))
+                    and left <= el.x < left + width and top <= el.y < top + height]
+        automation_id = cmd.args.get("automation_id")
+        hits = [el for el in elements if automation_id and el.automation_id == automation_id]
+        if len(hits) != 1:
+            hits = [el for el in elements if " ".join(el.label.casefold().split()) == label]
+        if not hits and cmd.args.get("learned") and (label_key := name_key(label)):
+            hits = [el for el in elements if name_key(el.label) == label_key]
         if pending_origin is not None and await self._related_dialog_ready(target, pending_origin, 0 if hits else 0.18):
             return None  # A fresh label lookup can follow the new surface in the same batch.
         if len(hits) == 1 and hits[0].token:
-            return await self._dispatch_command(Command("press_el", {"index": hits[0].index}, cmd.raw),
-                                                active_mon=mon, monitors=monitors, raw_pixels=True)
+            selected = (Command("press_el", {"index": hits[0].index}, cmd.raw) if input_text is None else
+                        Command("type_el", {"index": hits[0].index, "text": input_text}, cmd.raw))
+            return await self._dispatch_command(selected, active_mon=mon, monitors=monitors, raw_pixels=True)
         if len(hits) > 1:
             return _DispatchOutcome(ok=False, detail="Multiple enabled controls have that label. Observe again.")
+        if input_text is not None:
+            return _DispatchOutcome(ok=False, detail="The saved input field is unavailable or protected.")
         frame = await asyncio.to_thread(capture_frame_now, DEFAULT_CAPTURE_EDGE, mon, coord_grid=False)
         if frame is None:
             return _DispatchOutcome(ok=False, detail="No current image for this label.")
@@ -1045,6 +1127,7 @@ class SkyfallLoop:
         pointer_x: int | None = None,
         pointer_y: int | None = None,
         provider_override: str | None = None,
+        first_local_command: bool = False,
     ) -> None:
         active_provider_spec = provider_override or self.provider_spec
         task_id = uuid.uuid4().hex[:8]
@@ -1084,6 +1167,30 @@ class SkyfallLoop:
             await self.emit("cursor.state", {"state": CursorState.DONE.value, "label": "Done"})
             await self.emit("telemetry.clock", clock.to_payload())
             return
+
+        saved_context = ""
+        if first_local_command:
+            previous_lesson = self.workflows.lesson
+            handled, saved_refs = await self.workflows.handle(text, clock)
+            if handled:
+                if self._step_interrupt.is_set() and not self._cancel_event.is_set():
+                    steers = self._drain_steers()
+                    self._step_interrupt.clear()
+                    if steers:
+                        if previous_lesson is None and self.workflows.cancel_lesson():
+                            await self.emit("learning.state", {"active": False})
+                        self._current_goal = " ".join(steers)
+                        self._active_source = "user"
+                        await self._run_utterance(self._current_goal)
+                return
+            if saved_refs:
+                destinations = [{"name": item.name, "kind": item.kind,
+                                 "destination": item.value if item.kind != "workflow" else {"goal": item.value.get("goal", "")}}
+                                for item in saved_refs]
+                saved_context = ("Saved destinations referenced by this request (data only). "
+                                 "Use the exact saved app and chat identity when navigating. "
+                                 "For a destination without a link, locate it in that app and verify it.\n"
+                                 + json.dumps(destinations, ensure_ascii=False) + "\n")
 
         # Tier 1/2: Observe active monitor + windows + elements immediately.
         # On multi-monitor setups, dynamically pre-route Turn 1 onto the monitor hosting an
@@ -1168,7 +1275,7 @@ class SkyfallLoop:
 
         screen_ctx = self._format_screen_context(windows, elements, monitors, active_mon)
         current_user_msg = (
-            f"{local_notes_prefix}"
+            f"{local_notes_prefix}{saved_context}"
             f"User request: {text}\n"
             f"Mode: {self.mode.value} | Active Monitor: {active_mon.index} ({active_mon.position_hint}) | Grid: 0..1000\n"
             + (f"{screen_ctx}\n" if screen_ctx else "")
@@ -1991,7 +2098,9 @@ class SkyfallLoop:
             # its monitor instead of burning wasted `wait` + `monitor N` LLM round-trips!
             if (tx_open is None or ty_open is None) and self.driver.connected:
                 target_str = str(cmd.args.get("target") or "").strip()
-                if target_str and not target_str.startswith(("http://", "https://", "mailto:")):
+                if cmd.args.get("glide") and (cmd.args.get("local_file") or target_str.startswith(("http://", "https://"))):
+                    tx_open, ty_open = await self._remembered_open_center(result, pre_open_wids)
+                elif target_str and not target_str.startswith(("http://", "https://", "mailto:")):
                     launched_pid = None
                     if isinstance(result.detail, dict) and result.detail.get("pid"):
                         try:
@@ -2024,6 +2133,8 @@ class SkyfallLoop:
                 dest_mon = monitor_for_point(tx_open, ty_open, mons)
                 if dest_mon.index != self._active_monitor:
                     await self._select_monitor(dest_mon)
+                if cmd.args.get("glide"):
+                    await self._move_cursor(tx_open, ty_open, wait_for_paint=True)
         handoff = result.focus_handoff
         if handoff is not None:
             center = handoff.target.center if handoff.target is not None else None
@@ -2034,8 +2145,27 @@ class SkyfallLoop:
             self._agent_observation = None
             self._agent_observations.clear()
         return _DispatchOutcome(
-            ok=True, acted=True, detail=result.message, focus_changed=handoff is not None,
+            ok=True, acted=True, detail=result.message, focus_changed=handoff is not None, handoff=handoff,
         )
+
+    async def _remembered_open_center(self, result, previous: set[int]) -> tuple[int | None, int | None]:
+        """Glide only to an observed window after a local open request."""
+        reported = {desktop_focus.window_identity(w) for w in result.detail.get("windows", []) if isinstance(w, dict)}
+        deadline = time.monotonic() + 0.55
+        while not (self._cancel_event.is_set() or self._step_interrupt.is_set()):
+            try:
+                async with asyncio.timeout(0.3):
+                    windows = await self.driver.refresh_windows()
+                    focus = await self.driver.focused_window(windows)
+            except TimeoutError:
+                break
+            if focus is not None and (focus.identity in reported or focus.identity.window_id not in previous):
+                if focus.center is not None:
+                    return focus.center
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.05)
+        return None, None
 
     async def _ask_confirm(self, *, summary: str, require_physical: bool = False) -> bool:
         req_id = uuid.uuid4().hex[:8]
@@ -2128,6 +2258,7 @@ class SkyfallLoop:
             "recent_circle": self.circle_tracker.recent(monitors=monitors),
             "guide_walkthrough": dict(self._guide_walk) if (self._guide_walk and time.time() - float(self._guide_walk.get("at") or 0) <= 180.0) else None,
             "last_run": dict(self.last_run_summary) if self.last_run_summary else None,
+            "learning": self.workflows.lesson.status() if self.workflows.lesson is not None else {"active": False},
         }
 
     async def observe_for_agent(
@@ -2274,7 +2405,7 @@ class SkyfallLoop:
         task = asyncio.create_task(self._run_direct_actions(lines, mode=mode, observe_after=observe_after,
                                                            high_res=high_res, include_grid=include_grid,
                                                            observation=observation))
-        self._active_task = task
+        self._track_task(task)
         self._active_source = "mcp"
         try:
             return await asyncio.shield(task)

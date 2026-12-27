@@ -131,6 +131,10 @@ fn find_monitor_for_point(
 }
 
 fn ensure_overlay_visible_sized(app: &AppHandle, target_pt: Option<(i32, i32)>) {
+    position_overlay(app, target_pt, true);
+}
+
+fn position_overlay(app: &AppHandle, target_pt: Option<(i32, i32)>, show: bool) {
     if let Some(win) = app.get_webview_window("overlay") {
         let app_clone = app.clone();
         let w_main = win.clone();
@@ -157,7 +161,7 @@ fn ensure_overlay_visible_sized(app: &AppHandle, target_pt: Option<(i32, i32)>) 
                     let _ = w_main.set_position(*mon.position());
                     let _ = w_main.set_size(*mon.size());
                 }
-                if !already_visible {
+                if !already_visible && show {
                     let gen = OVERLAY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
                     let _ = w_main.show();
                     if let Some(ref mon) = mon_opt {
@@ -176,7 +180,7 @@ fn ensure_overlay_visible_sized(app: &AppHandle, target_pt: Option<(i32, i32)>) 
                             overlay_platform::configure_overlay_window(&w);
                         }
                     });
-                } else {
+                } else if already_visible {
                     let _ = w_main.set_always_on_top(true);
                 }
             }
@@ -682,6 +686,7 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                                         | "guide.demo" => {
                                             ensure_overlay_visible_sized(&app, pt);
                                         }
+                                        "cursor.anchor" => position_overlay(&app, pt, false),
                                         "monitor.active" => update_work_bar(&app, pt, None),
                                         "bubble.stream"
                                         | "bubble.transcript"

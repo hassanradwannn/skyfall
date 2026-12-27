@@ -920,7 +920,7 @@ class CuaDriverBridge:
         from a previous screen can never be clicked."""
         self.elements.clear()
 
-    async def refresh_elements(self, query: str | None = None) -> list[ElementInfo]:
+    async def refresh_elements(self, query: str | None = None, *, track_edits: bool = False) -> list[ElementInfo]:
         """Read bounded accessibility elements from the active window via cua-driver."""
         if not self.connected:
             return list(self.elements.values())
@@ -956,17 +956,28 @@ class CuaDriverBridge:
             h = round(float(bounds.get("height") or bounds.get("h") or 24) * sf)
             x = round((float(bounds.get("x") or 0) * sf) + w / 2.0)
             y = round((float(bounds.get("y") or 0) * sf) + h / 2.0)
+            role = str(el.get("role") or "control")
+            password = bool(el.get("is_password", False) or "password" in role.lower())
+            edit_fingerprint = None
+            if track_edits and not password and role.casefold().replace(" ", "").removeprefix("ax") in (
+                "edit", "entry", "textfield", "textarea", "textbox", "combobox", "text",
+            ):
+                value = el.get("value")
+                if value is None or isinstance(value, str):
+                    edit_fingerprint = hash(value or "")
             parsed[idx] = ElementInfo(
                 index=idx,
                 token=str(el.get("element_token") or el.get("token") or ""),
-                role=str(el.get("role") or "control"),
+                role=role,
                 label=str(el.get("title") or el.get("name") or el.get("label") or ""),
                 x=x,
                 y=y,
                 width=w,
                 height=h,
                 enabled=bool(el.get("enabled", True)),
-                is_password=bool(el.get("is_password", False) or "password" in str(el.get("role", "")).lower()),
+                is_password=password,
+                automation_id=str(el.get("automation_id") or ""),
+                edit_fingerprint=edit_fingerprint,
             )
         self.elements = parsed
         return list(parsed.values())
@@ -997,12 +1008,39 @@ class CuaDriverBridge:
 
         if cmd.op == "open":
             target = str(cmd.args.get("target") or "")
-            if not target.startswith(("http://", "https://", "mailto:")):
+            url_in_app = cmd.args.get("url_in_app")
+            local_file = cmd.args.get("local_file") is True
+            if (identity := cmd.args.get("launch_window")) is not None:
+                window = next((w for w in self.windows if [w.get("pid"), w.get("window_id")] == identity
+                               and desktop_focus.on_screen(w)), None)
+                if window is None:
+                    return ActionResult(ok=False, message="The saved destination window is no longer available.")
+                pid, wid = identity
+                try:
+                    focus = await self.call_tool("bring_to_front", {"session": self.session_label, "pid": pid,
+                                                                   "window_id": wid}, timeout=3.0)
+                except Exception as exc:
+                    return ActionResult(ok=False, message=str(exc))
+                if focus.get("isError"):
+                    return ActionResult(ok=False, message=_extract_error_info(focus)[1])
+                self.active_pid, self.active_window_id = pid, wid
+                center = desktop_focus.center_of(window)
+                return ActionResult(ok=True, route="foreground", target_x=center[0] if center else None,
+                                    target_y=center[1] if center else None)
+            if not url_in_app and not local_file and not target.startswith(("http://", "https://", "mailto:")):
                 activated = await self._activate_existing_window(target)
                 if activated is not None and activated.ok:
                     return activated
             tool_name = "launch_app"
-            if target.startswith(("http://", "https://", "mailto:")):
+            if isinstance(url_in_app, str) and url_in_app.startswith(("http://", "https://")):
+                args["name"] = target
+                if sys.platform == "darwin":
+                    args["urls"] = [url_in_app]
+                elif "additional_arguments" in self._tool_props.get("launch_app", set()):
+                    args["additional_arguments"] = [url_in_app]
+                else:
+                    return ActionResult(ok=False, message="This control driver cannot open a URL in a selected app.")
+            elif (local_file and target.startswith("file://")) or target.startswith(("http://", "https://", "mailto:")):
                 args["urls"] = [target]
             else:
                 args["name"] = target

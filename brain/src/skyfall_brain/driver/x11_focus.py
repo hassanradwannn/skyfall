@@ -62,3 +62,15 @@ def is_visible(identity: WindowIdentity) -> bool | None:
         return False
     except (OSError, error.XError, error.DisplayError):
         return None
+
+
+def owner_of(identity: WindowIdentity, known: dict[int, int]) -> WindowIdentity | None:
+    try:
+        connection = _display()
+        window = connection.create_resource_object("window", identity.window_id)
+        if _identity(connection, window, known) != identity:
+            return None
+        owner = window.get_wm_transient_for()
+        return _identity(connection, owner, known) if owner is not None and owner.id != connection.screen().root.id else None
+    except (OSError, error.XError, error.DisplayError):
+        return None

@@ -667,6 +667,18 @@ export const OverlayApp: React.FC = () => {
           setStatusLabel(String(d.label || ""));
           break;
         }
+        case "cursor.anchor": {
+          if (typeof d.x !== "number" || typeof d.y !== "number") break;
+          flightRef.current = null;
+          stopFlightLoop();
+          posRef.current = { x: d.x, y: d.y };
+          setPos(posRef.current);
+          setArrived(null);
+          setAngleDeg(0);
+          setParked(false);
+          refreshOffset();
+          break;
+        }
         case "cursor.move": {
           const x = Number(d.x ?? posRef.current.x);
           const y = Number(d.y ?? posRef.current.y);
