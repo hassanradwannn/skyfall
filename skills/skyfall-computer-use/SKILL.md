@@ -34,7 +34,7 @@ Skyfall stays strictly loopback-only (`127.0.0.1`). Normal voice/typed Skyfall c
 
 - **Cyan `0..1000` grid:** By default `skyfall_observe(include_grid=true)` overlays a labeled cyan `0..1000` coordinate grid along all four edges of the active monitor (`(0, 0)` = top-left, `(1000, 1000)` = bottom-right). Read coordinates straight off the grid — Skyfall maps them cleanly to exact OS pixels across DPI/Retina displays.
 - **High-res escalation:** Pass `high_res: true` to `skyfall_observe` (2560 px) if icons or dense IDE/spreadsheet text are tiny.
-- **Cursor awareness:** Check `cursor: {x, y, monitor}` in `skyfall_observe` / `skyfall_status`. If the cursor is already sitting on the target control, click it directly without redundant `move` calls.
+- **Glide and click in one action.** Use `click X Y left` or `click X Y right` for a known target. Skyfall glides at the configured pace and clicks on arrival. Use `move X Y` for cursor motion on its own.
 - **Multi-monitor switching.** `monitors` and the window list tell you where a window lives. Get a current screenshot for the target display with `skyfall_observe(monitor=N)`. Treat every pixel coordinate as belonging to that screenshot. An `open` can move the active display to the launched window. Use `observe_after: true` when a transition needs a new visual decision.
 - **Batch the full grounded sequence.** Include each consecutive action whose target is visible in the same screenshot. Coordinates work for visible controls without accessibility entries. A field click, text entry, and Return belong in one batch. Preserve the action order and let Skyfall animate the cursor at the configured pace.
   ```json

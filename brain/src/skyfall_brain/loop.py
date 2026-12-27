@@ -55,6 +55,7 @@ EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
 RECENT_CONTEXT_WINDOW = 5
 MAX_SESSION_HISTORY_MESSAGES = RECENT_CONTEXT_WINDOW * 2
 IDLE_CURSOR_SECONDS = 60.0
+CURSOR_ARRIVAL_TIMEOUT = 2.8
 MAX_CONSECUTIVE_SAME_ERROR = 5
 DEFAULT_CAPTURE_EDGE = 1920
 HIGH_RES_CAPTURE_EDGE = 2560
@@ -149,6 +150,14 @@ class _DispatchOutcome:
     handoff: FocusHandoff | None = None
 
 
+@dataclass(slots=True)
+class _CursorFlight:
+    move_id: str
+    target: tuple[int, int]
+    arrival: asyncio.Future[bool]
+    deadline: float
+
+
 SYSTEM_PROMPT_TEMPLATE = """You are Skyfall, a fast, natural desktop AI assistant running on {platform}.
 Emit ONE command per line using ONLY this grammar (no markdown fences or extra prose):
 
@@ -185,6 +194,7 @@ Rules:
 - When the user asks for direct UI actions, emit the exact action lines directly — do NOT emit `say "..."` on every routine step unless something fails, needs explanation, or the user asked to be told.
 - UNLIMITED MULTI-STEP WORKFLOWS & ACTION BATCHING (CRITICAL): You operate in a continuous observe -> act -> re-observe loop across ALL apps with NO artificial step limit.
   - In one response, emit every consecutive action grounded in the same screenshot. Use pixel coordinates for visible controls without accessibility entries. Execute in order. A click on a field, typing, and submitting can share a response. So can selecting a visible file followed by its visible Open button when selection enables it.
+  - A click includes the cursor glide. For a known target use one `click X Y left` or `click X Y right` line. Use `move` for cursor motion on its own.
   - Use `click_label "exact label"` for a known named target whose appearance or location may change, such as a dialog button enabled by selection or a control in the window opened by the previous line. The executor resolves a unique current target in the active window and stops the dependent batch when resolution or an action fails. Pixel coordinates belong to the screenshot that supplied them. Never use them across an unseen layout or display change.
   - If the next decision depends on a new screen and you cannot name a reliable target, emit the grounded prefix and omit `done`. Once the observed goal is complete, emit bare `done`. Use action feedback to retry only the failed or unfinished operation. Verify ambiguous results before attempting the action again, and avoid repeating actions already completed.
 - LIVE MID-TASK STEERING (HIGHEST PRIORITY): The user can speak or type a `HIGHEST-PRIORITY STEER OVERRIDE` at any moment while you are working to correct an error, change strategy, or switch to a completely different task. Treat it as an immediate override — STOP the old task immediately and execute the new steering instruction right away with ZERO hesitation unless it explicitly builds on the old task!
@@ -244,7 +254,7 @@ class SkyfallLoop:
         self._session_fg_grant = False
         self._task_fg_grant = False
         self.cursor_attached = False
-        self._cursor_arrivals: dict[str, asyncio.Future[None]] = {}
+        self._cursor_flight: _CursorFlight | None = None
         self._session_history: list[Message] = []
         self._pending_local_notes: list[str] = []
         self._active_monitor: int = 1
@@ -312,6 +322,7 @@ class SkyfallLoop:
         x, y = primary.center
         self._active_monitor = primary.index
         self._cursor_monitors = monitors
+        self._discard_cursor_flight()
         self._last_cursor_x = self._last_painted_x = x
         self._last_cursor_y = self._last_painted_y = y
         self._cursor_on_screen = True
@@ -348,6 +359,7 @@ class SkyfallLoop:
         self._drain_steers()
         self._step_interrupt.clear()
         self._active_monitor = 1
+        self._discard_cursor_flight()
         self._cursor_on_screen = False
         self._last_painted_x = None
         self._last_painted_y = None
@@ -431,9 +443,19 @@ class SkyfallLoop:
             self._session_history = self._session_history[-MAX_SESSION_HISTORY_MESSAGES:]
 
     def cursor_arrived(self, move_id: str) -> None:
-        arrival = self._cursor_arrivals.get(move_id)
-        if arrival is not None and not arrival.done():
-            arrival.set_result(None)
+        flight = self._cursor_flight
+        if flight is None or flight.move_id != move_id:
+            return
+        self._cursor_flight = None
+        self._last_painted_x, self._last_painted_y = flight.target
+        self._last_cursor_x, self._last_cursor_y = flight.target
+        self._cursor_on_screen = True
+        flight.arrival.set_result(True)
+
+    def _discard_cursor_flight(self) -> None:
+        flight, self._cursor_flight = self._cursor_flight, None
+        if flight is not None:
+            flight.arrival.set_result(False)
 
     def guide_rendered(self, render_id: str, info: dict[str, Any] | None = None) -> None:
         fut = self._pending_guide_renders.pop(render_id, None)
@@ -443,11 +465,19 @@ class SkyfallLoop:
     async def _move_cursor(self, x: int, y: int, *, wait_for_paint: bool = False) -> bool:
         if self._cancel_event.is_set() or self._step_interrupt.is_set():
             return False
+        flight = self._cursor_flight
+        if flight is not None and flight.deadline <= asyncio.get_running_loop().time():
+            self._discard_cursor_flight()
+            self._last_painted_x = self._last_painted_y = None
+            flight = None
+        if flight is not None and flight.target == (x, y):
+            return await self._wait_for_cursor_flight(flight) if wait_for_paint else True
         # Skip redundant glide animation if Skyfall's cursor is already resting right on the target!
         ref_x = self._last_painted_x if wait_for_paint else self._last_cursor_x
         ref_y = self._last_painted_y if wait_for_paint else self._last_cursor_y
         if (
-            self._cursor_on_screen
+            flight is None
+            and self._cursor_on_screen
             and ref_x is not None
             and ref_y is not None
             and math.hypot(x - ref_x, y - ref_y) <= 14.0
@@ -476,47 +506,54 @@ class SkyfallLoop:
     ) -> bool:
         if self._cancel_event.is_set() or self._step_interrupt.is_set():
             return False
+        self._discard_cursor_flight()
         data: dict[str, Any] = {"x": x, "y": y, "pace": self.config.cursor_pace}
         if start is not None:
             data.update({"from_x": start[0], "from_y": start[1]})
-        if not self.cursor_attached or not wait_for_paint:
-            await self.emit("cursor.move", data)
-            self._last_cursor_x = x
-            self._last_cursor_y = y
-            self._cursor_on_screen = True
-            if not self.cursor_attached:
-                self._last_painted_x = x
-                self._last_painted_y = y
-            return True
+        flight = None
+        if self.cursor_attached:
+            event_loop = asyncio.get_running_loop()
+            flight = _CursorFlight(uuid.uuid4().hex, (x, y), event_loop.create_future(),
+                                   event_loop.time() + CURSOR_ARRIVAL_TIMEOUT)
+            self._cursor_flight = flight
+            data["move_id"] = flight.move_id
+        await self.emit("cursor.move", data)
+        if flight is not None and wait_for_paint:
+            return await self._wait_for_cursor_flight(flight)
+        self._last_cursor_x = x
+        self._last_cursor_y = y
+        self._cursor_on_screen = True
+        if flight is None:
+            self._last_painted_x = x
+            self._last_painted_y = y
+        return True
 
-        move_id = uuid.uuid4().hex
-        arrival = asyncio.get_running_loop().create_future()
-        self._cursor_arrivals[move_id] = arrival
+    async def _wait_for_cursor_flight(self, flight: _CursorFlight) -> bool:
+        if self._cancel_event.is_set() or self._step_interrupt.is_set():
+            return False
+        if flight.arrival.done():
+            return flight.arrival.result()
         interrupt_task = asyncio.create_task(self._wait_any_interrupt())
         try:
-            await self.emit("cursor.move", {**data, "move_id": move_id})
-            # The longest configured glide is 1.85 s. Wake up IMMEDIATELY if user steers or cancels!
+            remaining = max(0.0, flight.deadline - asyncio.get_running_loop().time())
             done, _ = await asyncio.wait(
-                {arrival, interrupt_task},
-                timeout=2.8,
+                {flight.arrival, interrupt_task},
+                timeout=remaining,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if interrupt_task in done or self._cancel_event.is_set() or self._step_interrupt.is_set():
                 return False
-            if arrival not in done:
+            if flight.arrival not in done:
                 await self.emit("bubble.stream", {"text": "The cursor did not reach the target. Try again.",
                                                   "streaming": False})
                 return False
-            self._last_cursor_x = x
-            self._last_cursor_y = y
-            self._last_painted_x = x
-            self._last_painted_y = y
-            self._cursor_on_screen = True
-            return True
+            return flight.arrival.result()
         finally:
             if not interrupt_task.done():
                 interrupt_task.cancel()
-            self._cursor_arrivals.pop(move_id, None)
+            if self._cursor_flight is flight:
+                self._discard_cursor_flight()
+                self._last_painted_x = self._last_painted_y = None
 
     def set_mode(self, mode: ExecutionMode) -> None:
         self.mode = mode
@@ -601,6 +638,8 @@ class SkyfallLoop:
         self._cancel_idle_cursor_timer()
         self._cancel_event.set()
         self._step_interrupt.set()
+        self._discard_cursor_flight()
+        self._last_painted_x = self._last_painted_y = None
         self.voice_listening = False
         self.mic_level = 0.0
         lesson_cancelled = self.workflows.cancel_lesson()
@@ -2724,6 +2763,8 @@ class SkyfallLoop:
             "start_y": int(start_y),
             **payload,
         }
+        self._discard_cursor_flight()
+        self._last_painted_x = self._last_painted_y = None
         await self.emit("guide.demo", event_data)
         self._last_cursor_x = anchor_x
         self._last_cursor_y = anchor_y

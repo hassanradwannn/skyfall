@@ -155,6 +155,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Run an ordered batch of Skyfall DSL actions through the animated cursor. The first failure stops the batch. "
             "Batch consecutive visible targets, binding pixel coordinates to the current observation. "
+            "A single click line glides to the target and clicks with the chosen button. Use move for motion on its own. "
             "Supported lines: `click X Y [left|right|middle]`, `click_label \"exact label\"`, `double X Y`, `move X Y`, `drag X1 Y1 X2 Y2`, "
             "`scroll X Y DX DY`, `zoom in [STEPS] [X Y]`, `zoom out [STEPS] [X Y]`, `zoom reset [X Y]`, "
             "`type \"text\"`, `press KEY[+KEY]`, `press #N`, `type #N \"text\"`, `open \"App or URL\"`, "

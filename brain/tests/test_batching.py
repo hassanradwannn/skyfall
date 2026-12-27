@@ -125,6 +125,116 @@ async def test_icon_only_batch_uses_vision_and_waits_for_each_glide(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("button", ["left", "right"])
+@pytest.mark.parametrize("entry_point", ["planner", "direct"])
+async def test_move_and_click_share_one_glide_until_the_cursor_arrives(monkeypatch, button, entry_point):
+    sky, driver, provider = setup(monkeypatch, [])
+    sky.cursor_attached = True
+    first_move = asyncio.Event()
+    click_ready = asyncio.Event()
+    moves = []
+    clicks = []
+    click_line = f"click 710 400 {button}"
+    original_move = sky._move_cursor
+
+    async def emit(event, data):
+        if event == "cursor.move":
+            moves.append(data)
+            first_move.set()
+
+    async def move(x, y, *, wait_for_paint=False):
+        if wait_for_paint:
+            click_ready.set()
+        return await original_move(x, y, wait_for_paint=wait_for_paint)
+
+    async def execute(cmd, *, delivery_mode):
+        clicks.append((cmd.op, cmd.args["x"], cmd.args["y"], cmd.args["button"]))
+        return ActionResult(ok=True)
+
+    async def stream(_messages, *, images):
+        provider.displays.append(images[0].display_id)
+        yield "move 710 400\n"
+        await first_move.wait()
+        yield click_line + "\ndone\n"
+
+    sky.emit = emit
+    monkeypatch.setattr(sky, "_move_cursor", move)
+    monkeypatch.setattr(driver, "execute", execute)
+    if entry_point == "planner":
+        monkeypatch.setattr(provider, "stream", stream)
+        action = sky.handle_utterance("Use the visible media button")
+    else:
+        observed = await sky.observe_for_agent(refresh_ax=False)
+        action = sky.execute_direct_actions(["move 710 400", click_line], observation_id=observed["observation_id"])
+
+    task = asyncio.create_task(action)
+    try:
+        await asyncio.wait_for(click_ready.wait(), 1.0)
+        assert len(moves) == 1
+        assert not clicks
+        move_event = moves[0]
+        assert (move_event["x"], move_event["y"], move_event["pace"]) == (710, 280, sky.config.cursor_pace)
+        sky.cursor_arrived(move_event["move_id"])
+        result = await asyncio.wait_for(task, 1.0)
+        assert clicks == [("click", 710, 280, button)]
+        if entry_point == "planner":
+            assert provider.displays == ["1"]
+        else:
+            assert result["ok"] and [row["op"] for row in result["results"]] == ["move", "click"]
+    finally:
+        if not task.done():
+            await sky.cancel("bar_stop")
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_acknowledgment_from_a_replaced_move_cannot_release_a_click(monkeypatch):
+    sky, driver, _ = setup(monkeypatch, [])
+    sky.cursor_attached = True
+    replacement_started = asyncio.Event()
+    moves = []
+
+    async def emit(event, data):
+        if event == "cursor.move":
+            moves.append(data)
+            if len(moves) == 2:
+                replacement_started.set()
+
+    sky.emit = emit
+    observed = await sky.observe_for_agent(refresh_ax=False)
+    task = asyncio.create_task(sky.execute_direct_actions(
+        ["move 240 400", "click 710 400 right"], observation_id=observed["observation_id"],
+    ))
+    try:
+        await asyncio.wait_for(replacement_started.wait(), 1.0)
+        sky.cursor_arrived(moves[0]["move_id"])
+        assert sky._last_painted_x != 240
+        assert not driver.actions
+        sky.cursor_arrived(moves[1]["move_id"])
+        assert (await asyncio.wait_for(task, 1.0))["ok"]
+        assert driver.actions == [("click", 710)]
+    finally:
+        if not task.done():
+            await sky.cancel("bar_stop")
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_right_click_waits_for_the_cross_display_glide(monkeypatch):
+    sky, driver, _ = setup(monkeypatch, [], displays=[LEFT, RIGHT])
+    sky.cursor_attached = True
+    sky._cursor_on_screen = True
+    sky._last_cursor_x = sky._last_painted_x = LEFT.center[0]
+    sky._last_cursor_y = sky._last_painted_y = LEFT.center[1]
+    observed = await sky.observe_for_agent(monitor=2, refresh_ax=False)
+    result = await sky.execute_direct_actions(["move 710 400", "click 710 400 right"],
+                                              observation_id=observed["observation_id"])
+    assert result["ok"]
+    assert driver.timeline == ["glide", "glide", "click"]
+    assert driver.actions == [("click", 1710)]
+
+
+@pytest.mark.asyncio
 async def test_failure_stops_batch_and_only_unfinished_actions_retry(monkeypatch):
     sky, driver, provider = setup(monkeypatch, ["click 240 400\nclick 710 400\nclick 900 400\ndone\n",
                                               "click 710 400\nclick 900 400\ndone\n"])
