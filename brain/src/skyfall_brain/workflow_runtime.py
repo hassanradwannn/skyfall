@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .loop import SkyfallLoop
 
 _WHEN = re.compile(r'^when i say\s+(.+?),?\s+open\s+([\w .-]+?)\s+(?:and go to|to)\s+(\S+)$', re.I)
+_WHEN_WEBSITE = re.compile(r"^when i say\s+(.+?),?\s+(?:open|go to)\s+(\S+)(?: in (?:my|the) default browser)?$", re.I)
 _ALIAS = re.compile(r"^(alias|update alias) (.+?) to (.+)$", re.I)
 _ALIAS_HERE = re.compile(r"^(?:alias|remember) this (chat|folder) as (.+?)(?: using (https?://\S+))?$", re.I)
 _REMEMBER = re.compile(r"^remember (.+?) as (.+)$", re.I)
@@ -241,11 +242,17 @@ class WorkflowRuntime:
         when, alias, here, remember = _WHEN.fullmatch(text), _ALIAS.fullmatch(text), _ALIAS_HERE.fullmatch(text), _REMEMBER.fullmatch(text)
         replace = bool(alias and alias[1].casefold() == "update alias")
         browser = _OPEN_BROWSER.fullmatch(alias[3]) if alias else None
+        when_website = _WHEN_WEBSITE.fullmatch(text)
         if when or browser:
             name, app, value = when.groups() if when else (alias[2], *browser.groups())
             if not (url := web_url(value, allow_domain=True)):
                 raise ValueError("Give the website's address as an HTTP or HTTPS URL.")
-            saved = await self.memory.save(name, "url", {"url": url, "app": app.strip()}, replace=replace)
+            destination = {"url": url}
+            if name_key(app) not in {"default browser", "my default browser", "the default browser"}:
+                destination["app"] = app.strip()
+            saved = await self.memory.save(name, "url", destination, replace=replace)
+        elif when_website and (url := web_url(when_website[2], allow_domain=True)):
+            saved = await self.memory.save(when_website[1], "url", {"url": url})
         elif here:
             kind, name, given_url = here.groups()
             window = await self._current_window()

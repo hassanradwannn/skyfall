@@ -45,7 +45,7 @@ from .providers import ProviderError, create_provider
 from .providers.antigravity import reset_warm_sessions
 from .safety import assess
 from .screen_context import match_screen_label, same_pixel_targets, stream_with_screen
-from .types import CursorState, ElementInfo, ExecutionMode, FocusHandoff, ForegroundGrant, Frame, Message
+from .types import CursorState, ElementInfo, ExecutionMode, FocusHandoff, ForegroundGrant, Frame, Message, WindowIdentity
 from .workflow_runtime import WorkflowRuntime
 
 EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
@@ -2038,7 +2038,18 @@ class SkyfallLoop:
             return _DispatchOutcome(ok=True, acted=True)
 
         pre_open_wids: set[int] = set()
+        pre_open_titles: dict[WindowIdentity, str] = {}
+        target_str = ""
         if cmd.op == "open" and self.driver.connected:
+            target_str = str(cmd.args.get("target") or "").strip()
+            if cmd.args.get("glide") and (cmd.args.get("local_file") or target_str.startswith(("http://", "https://"))):
+                try:
+                    async with asyncio.timeout(0.28):
+                        await self.driver.refresh_windows()
+                except TimeoutError:
+                    pass
+                pre_open_titles = {identity: str(w.get("title") or "") for w in self.driver.windows
+                                   if (identity := desktop_focus.window_identity(w)) is not None}
             pre_open_wids = {
                 int(w["window_id"])
                 for w in self.driver.windows
@@ -2097,9 +2108,8 @@ class SkyfallLoop:
             # 3.5s (interruptible by steer/Esc) so we immediately follow the launched window onto
             # its monitor instead of burning wasted `wait` + `monitor N` LLM round-trips!
             if (tx_open is None or ty_open is None) and self.driver.connected:
-                target_str = str(cmd.args.get("target") or "").strip()
                 if cmd.args.get("glide") and (cmd.args.get("local_file") or target_str.startswith(("http://", "https://"))):
-                    tx_open, ty_open = await self._remembered_open_center(result, pre_open_wids)
+                    tx_open, ty_open = await self._remembered_open_center(result, pre_open_wids, pre_open_titles)
                 elif target_str and not target_str.startswith(("http://", "https://", "mailto:")):
                     launched_pid = None
                     if isinstance(result.detail, dict) and result.detail.get("pid"):
@@ -2148,10 +2158,11 @@ class SkyfallLoop:
             ok=True, acted=True, detail=result.message, focus_changed=handoff is not None, handoff=handoff,
         )
 
-    async def _remembered_open_center(self, result, previous: set[int]) -> tuple[int | None, int | None]:
+    async def _remembered_open_center(self, result, previous: set[int],
+                                      titles: dict[WindowIdentity, str]) -> tuple[int | None, int | None]:
         """Glide only to an observed window after a local open request."""
         reported = {desktop_focus.window_identity(w) for w in result.detail.get("windows", []) if isinstance(w, dict)}
-        deadline = time.monotonic() + 0.55
+        deadline = time.monotonic() + 1.1
         while not (self._cancel_event.is_set() or self._step_interrupt.is_set()):
             try:
                 async with asyncio.timeout(0.3):
@@ -2159,9 +2170,14 @@ class SkyfallLoop:
                     focus = await self.driver.focused_window(windows)
             except TimeoutError:
                 break
-            if focus is not None and (focus.identity in reported or focus.identity.window_id not in previous):
-                if focus.center is not None:
-                    return focus.center
+            destinations = {identity: w for w in windows if desktop_focus.on_screen(w)
+                            and (identity := desktop_focus.window_identity(w)) is not None
+                            and (identity in reported or identity.window_id not in previous
+                                 or (w.get("title") and w["title"] != titles.get(identity)))}
+            if focus is not None and focus.identity in destinations and focus.center is not None:
+                return focus.center
+            if len(destinations) == 1 and (center := desktop_focus.center_of(next(iter(destinations.values())))):
+                return center
             if time.monotonic() >= deadline:
                 break
             await asyncio.sleep(0.05)

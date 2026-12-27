@@ -19,6 +19,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,7 +32,7 @@ from PIL import Image
 from ..capture_gate import encode_jpeg
 from ..commands import Command
 from ..types import ActionResult, ElementInfo, FocusedWindow, FocusHandoff, Frame, WindowIdentity
-from . import desktop_focus, windows_focus
+from . import desktop_focus, windows_apps, windows_focus
 
 _POST_CLICK_FOCUS_ERROR = re.compile(
     r"exact target HWND (0x[0-9a-f]+) or a verified same-process post-action window "
@@ -982,6 +983,54 @@ class CuaDriverBridge:
         self.elements = parsed
         return list(parsed.values())
 
+    async def _open_linux_destination(self, url: str, app: str = "") -> ActionResult:
+        executable = (shutil.which(app) or shutil.which(app.casefold())) if app else shutil.which("xdg-open")
+        argv = [executable] if executable else []
+        if not argv and app and "list_apps" in self._tools:
+            try:
+                result = await self.call_tool("list_apps", {}, timeout=1.4)
+            except TimeoutError:
+                result = {}
+            apps = (result.get("structuredContent") or {}).get("apps", [])
+            target = app.casefold()
+            installed = [(str(item.get("name") or "").casefold(), str(item.get("bundle_id") or "").casefold(),
+                          item["launch_path"]) for item in apps
+                         if isinstance(item, dict) and isinstance(item.get("launch_path"), str)]
+            paths = {path for name, bundle, path in installed if target in (name, bundle)}
+            if not paths:
+                paths = {path for name, _, path in installed if name.startswith(f"{target} ")}
+            if len(paths) == 1:
+                try:
+                    argv = shlex.split(next(iter(paths)))
+                except ValueError:
+                    argv = []
+        if not argv:
+            message = f'Could not find an installed browser named “{app}”.' if app else "The system link opener is unavailable."
+            return ActionResult(ok=False, message=message)
+        launcher = f'“{app}”' if app else "The system opener"
+        env = os.environ.copy()
+        if getattr(sys, "frozen", False):
+            original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+            if original is None:
+                env.pop("LD_LIBRARY_PATH", None)
+            else:
+                env["LD_LIBRARY_PATH"] = original
+        try:
+            # Existing browser instances accept the URL in a new tab. No new window is required.
+            child = await asyncio.create_subprocess_exec(
+                *argv, url, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL, start_new_session=True, env=env,
+            )
+        except OSError as exc:
+            return ActionResult(ok=False, message=f'{launcher} could not open the destination: {exc.strerror or exc}.')
+        try:
+            code = await asyncio.wait_for(child.wait(), timeout=0.08)
+            if code:
+                return ActionResult(ok=False, message=f'{launcher} could not open the destination (exit {code}).')
+        except TimeoutError:
+            pass  # The app was started and may still be loading.
+        return ActionResult(ok=True, route="application", detail={"pid": child.pid})
+
     async def execute(
         self,
         cmd: Command,
@@ -1033,14 +1082,22 @@ class CuaDriverBridge:
                     return activated
             tool_name = "launch_app"
             if isinstance(url_in_app, str) and url_in_app.startswith(("http://", "https://")):
-                args["name"] = target
+                launch_props = self._tool_props.get("launch_app", set())
                 if sys.platform == "darwin":
-                    args["urls"] = [url_in_app]
-                elif "additional_arguments" in self._tool_props.get("launch_app", set()):
-                    args["additional_arguments"] = [url_in_app]
+                    args.update(name=target, urls=[url_in_app])
+                elif sys.platform.startswith("linux"):
+                    return await self._open_linux_destination(url_in_app, target)
+                elif sys.platform == "win32" and {"path", "additional_arguments"} <= launch_props:
+                    # The name route can reuse a running instance without delivering its URL argument.
+                    path = await asyncio.to_thread(windows_apps.browser_executable, target)
+                    if path is None:
+                        return ActionResult(ok=False, message=f'Could not find an installed browser named “{target}”.')
+                    args.update(path=path, additional_arguments=[url_in_app])
                 else:
                     return ActionResult(ok=False, message="This control driver cannot open a URL in a selected app.")
             elif (local_file and target.startswith("file://")) or target.startswith(("http://", "https://", "mailto:")):
+                if cmd.args.get("glide") and sys.platform.startswith("linux"):
+                    return await self._open_linux_destination(target)
                 args["urls"] = [target]
             else:
                 args["name"] = target

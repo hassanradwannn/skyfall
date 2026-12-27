@@ -164,16 +164,49 @@ async def test_explicit_website_shortcut_bypasses_model_but_glides(monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_website_shortcut_without_app_uses_system_browser(monkeypatch, tmp_path):
+    sky, driver, provider = setup(monkeypatch, [], displays=[LEFT, RIGHT])
+    sky.workflows.memory = LocalMemory(tmp_path / "memory.sqlite3")
+    sent = []
+    original = driver.execute
+
+    async def trace(cmd, *, delivery_mode):
+        sent.append(cmd)
+        return await original(cmd, delivery_mode=delivery_mode)
+
+    monkeypatch.setattr(driver, "execute", trace)
+    await sky.handle_utterance("When I say chess, open chess.com")
+    await sky.handle_utterance("chess")
+    assert sky.last_run_summary["model_turns"] == 0 and provider.displays == []
+    assert sent[-1] == Command("open", {"target": "https://chess.com", "glide": True})
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
 async def test_chosen_browser_keeps_its_url_on_every_backend(monkeypatch, platform):
     from skyfall_brain.driver import cua_bridge
 
     driver = CuaDriverBridge(dry_fallback=True)
     driver.connected = True
-    driver._tool_props["launch_app"] = {"additional_arguments"}
+    driver._tool_props["launch_app"] = {"additional_arguments", "path"}
+    executable = r"C:\Program Files\Browser\brave.exe"
+    monkeypatch.setattr(cua_bridge.windows_apps, "browser_executable", lambda name: executable if name == "Brave" else None)
+    monkeypatch.setattr(cua_bridge.shutil, "which", lambda name: "/usr/bin/brave" if name == "brave" else None)
+
+    async def spawn(*argv, **kwargs):
+        assert platform == "linux" and argv == ("/usr/bin/brave", "https://chess.com")
+
+        async def wait():
+            return 0
+
+        return SimpleNamespace(pid=813, wait=wait)
 
     async def call(tool, args):
-        assert tool == "launch_app" and args["name"] == "Brave"
+        assert tool == "launch_app"
+        if platform == "win32":
+            assert args.get("path") == executable and "name" not in args
+        else:
+            assert platform == "darwin" and args["name"] == "Brave"
         assert args["urls" if platform == "darwin" else "additional_arguments"] == ["https://chess.com"]
         if platform != "darwin":
             assert "urls" not in args
@@ -181,6 +214,7 @@ async def test_chosen_browser_keeps_its_url_on_every_backend(monkeypatch, platfo
 
     monkeypatch.setattr(cua_bridge, "sys", SimpleNamespace(platform=platform))
     monkeypatch.setattr(driver, "call_tool", call)
+    monkeypatch.setattr(cua_bridge.asyncio, "create_subprocess_exec", spawn)
     result = await driver.execute(Command("open", {"target": "Brave", "url_in_app": "https://chess.com"}),
                                   delivery_mode="foreground")
     assert result.ok
