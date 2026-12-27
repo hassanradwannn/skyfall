@@ -1,0 +1,279 @@
+import asyncio
+import io
+import json
+import sys
+import struct
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image, ImageDraw
+
+from skyfall_brain import loop as runtime, mcp_server
+from skyfall_brain.capture import MonitorInfo, display_glide_segments
+from skyfall_brain.capture_gate import FrameRingBuffer
+from skyfall_brain.config import Config
+from skyfall_brain.driver.cua_bridge import CuaDriverBridge
+from skyfall_brain.providers.base import StreamTiming
+from skyfall_brain.providers import antigravity
+from skyfall_brain.providers.base import ProviderError
+from skyfall_brain.types import ActionResult, ElementInfo, ExecutionMode, Frame
+
+
+LEFT = MonitorInfo(1, 0, 0, 1000, 700, True, "primary")
+RIGHT = MonitorInfo(2, 1000, 0, 1000, 700, False, "right")
+
+
+class RecordedDriver(CuaDriverBridge):
+    def __init__(self):
+        super().__init__(dry_fallback=True)
+        self.connected = True
+        self.actions = []
+        self.timeline = []
+        self.fail_once = None
+        self.block_on_click = None
+        self.window_open = False
+        self.active_pid = 1
+        self.active_window_id = 1
+
+    async def refresh_windows(self):
+        left = {"pid": 1, "window_id": 1, "app_name": "Fixture",
+                "bounds": {"x": 0, "y": 0, "width": 1000, "height": 700}}
+        right = {"pid": 2, "window_id": 2, "app_name": "Player", "focused": True,
+                 "bounds": {"x": 1000, "y": 0, "width": 1000, "height": 700}}
+        self.windows = [right, left] if self.window_open else [left]
+        return self.windows
+
+    async def refresh_elements(self, query=None):
+        if not self.window_open:
+            return []
+        el = ElementInfo(1, "fixture-token", "button", "Open", 1500, 350, 60, 26)
+        self.elements = {1: el}
+        return [el]
+
+    async def execute(self, cmd, *, delivery_mode):
+        x = cmd.args.get("x")
+        self.actions.append((cmd.op, x))
+        self.timeline.append(cmd.op)
+        if cmd.op == "open":
+            self.window_open = True
+            self.active_pid = self.active_window_id = 2
+            return ActionResult(ok=True, target_x=1500, target_y=350)
+        if x is not None and x == self.fail_once:
+            self.fail_once = None
+            return ActionResult(ok=False, message="fixture click failed")
+        if self.block_on_click is not None:
+            self.block_on_click.set()
+            await asyncio.Future()
+        return ActionResult(ok=True)
+
+
+class ImageProvider:
+    supports_images = True
+
+    def __init__(self, replies):
+        self.replies = replies
+        self.displays = []
+        self.timing = StreamTiming()
+
+    async def stream(self, messages, *, images):
+        self.displays.append(images[0].display_id)
+        yield self.replies[len(self.displays) - 1]
+
+
+def icon_frame(display, shift_pause=False):
+    image = Image.new("RGB", (1000, 700), "white")
+    draw = ImageDraw.Draw(image)
+    draw.polygon([(228, 265), (228, 295), (255, 280)], fill="black")
+    x = 790 if shift_pause else 710
+    draw.rectangle((x - 10, 267, x - 4, 293), fill="black")
+    draw.rectangle((x + 4, 267, x + 10, 293), fill="black")
+    data = io.BytesIO()
+    image.save(data, format="JPEG")
+    return Frame(data.getvalue(), *image.size, display_id=str(display))
+
+
+def setup(monkeypatch, replies, *, shifted=False, displays=None):
+    driver = RecordedDriver()
+    provider = ImageProvider(replies)
+    monkeypatch.setattr(runtime, "list_monitors", lambda: displays or [LEFT])
+    monkeypatch.setattr(runtime, "_get_os_cursor_pos", lambda: None)
+    monkeypatch.setattr(runtime, "create_provider", lambda *_: provider)
+    monkeypatch.setattr(runtime, "STEP_SETTLE_SEC", 0.0)
+    monkeypatch.setattr(runtime, "capture_frame_now", lambda _edge, mon, **_: (
+        icon_frame(mon.index, shifted and bool(driver.actions))
+    ))
+
+    async def emit(event, data):
+        if event == "cursor.move" and "move_id" in data:
+            driver.timeline.append("glide")
+            sky.cursor_arrived(data["move_id"])
+
+    sky = runtime.SkyfallLoop(Config(mode=ExecutionMode.DRIVE), emit, driver, FrameRingBuffer())
+    return sky, driver, provider
+
+
+@pytest.mark.asyncio
+async def test_icon_only_batch_uses_vision_and_waits_for_each_glide(monkeypatch):
+    sky, driver, provider = setup(monkeypatch, ["click 240 400\nclick 710 400\ndone\n"])
+    sky.cursor_attached = True
+    await sky.handle_utterance("Test the two media buttons")
+    assert provider.displays == ["1"]
+    assert driver.timeline == ["glide", "click", "glide", "click"]
+    assert driver.elements == {}
+
+
+@pytest.mark.asyncio
+async def test_failure_stops_batch_and_only_unfinished_actions_retry(monkeypatch):
+    sky, driver, provider = setup(monkeypatch, ["click 240 400\nclick 710 400\nclick 900 400\ndone\n",
+                                              "click 710 400\nclick 900 400\ndone\n"])
+    driver.fail_once = 710
+    await sky.handle_utterance("Run this sequence")
+    assert provider.displays == ["1", "1"]
+    assert driver.actions == [("click", 240), ("click", 710), ("click", 710), ("click", 900)]
+    assert sky.last_run_summary["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_changed_icon_is_reobserved_before_clicking(monkeypatch):
+    sky, driver, provider = setup(monkeypatch, ["click 240 400\nclick 710 400\ndone\n", "click 790 400\ndone\n"],
+                                  shifted=True)
+    await sky.handle_utterance("Use the two controls")
+    assert provider.displays == ["1", "1"]
+    assert driver.actions == [("click", 240), ("click", 790)]
+
+
+@pytest.mark.asyncio
+async def test_open_on_another_display_rejects_old_pixels_and_accepts_live_label(monkeypatch):
+    sky, driver, provider = setup(monkeypatch, ['open "Player"\nclick 710 400\ndone\n',
+                                              'click_label "Open"\ndone\n'], displays=[LEFT, RIGHT])
+    await sky.handle_utterance("Open the player and use its Open button")
+    assert provider.displays == ["1", "2"]
+    assert driver.actions == [("open", None), ("press_el", None)]
+    assert sky.last_run_summary["status"] == "done"
+
+
+def test_glide_uses_both_displays_and_starts_at_the_current_pointer():
+    assert display_glide_segments((500, 350), (1510, 350), [LEFT, RIGHT]) == [
+        ((500, 350), (999, 350)), ((1000, 350), (1510, 350)),
+    ]
+    assert display_glide_segments((1510, 350), (500, 350), [LEFT, RIGHT]) == [
+        ((1510, 350), (1000, 350)), ((999, 350), (500, 350)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_double_escape_cancels_direct_mcp_batch(monkeypatch):
+    sky, driver, _ = setup(monkeypatch, [])
+    obs = await sky.observe_for_agent(refresh_ax=False)
+    driver.block_on_click = asyncio.Event()
+    action = asyncio.create_task(sky.execute_direct_actions(["click 240 400", "click 710 400"],
+                                                            observation_id=obs["observation_id"]))
+    await asyncio.wait_for(driver.block_on_click.wait(), 1)
+    assert sky.is_busy
+    await sky.cancel("rust_double_escape")
+    assert (await asyncio.wait_for(action, 1))["status"] == "cancelled_by_user"
+    assert not sky.is_busy
+    assert driver.actions == [("click", 240)]
+
+
+@pytest.mark.asyncio
+async def test_stdio_status_and_stop_can_overtake_delegated_task(monkeypatch):
+    release = asyncio.Event()
+    order = []
+
+    async def control(_url, name, _args):
+        order.append(name)
+        if name == "skyfall_do":
+            await release.wait()
+        if name == "skyfall_stop":
+            release.set()
+        return {"content": []}
+
+    frames = (json.dumps({"jsonrpc": "2.0", "id": number, "method": "tools/call", "params": {"name": name}})
+              for number, name in enumerate(("skyfall_do", "skyfall_status", "skyfall_stop")))
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\n".join(frames)))
+    monkeypatch.setattr(sys, "stdout", output)
+    monkeypatch.setattr(mcp_server, "_call_brain_control", control)
+    await asyncio.wait_for(mcp_server.run_mcp_stdio(Config()), 1)
+    assert order == ["skyfall_do", "skyfall_status", "skyfall_stop"]
+    assert [json.loads(line)["id"] for line in output.getvalue().splitlines()] == [1, 2, 0]
+
+
+@pytest.mark.asyncio
+async def test_second_silent_provider_attempt_has_a_deadline(monkeypatch):
+    class SilentClient:
+        closed = False
+        supports_images = True
+        def __init__(self):
+            self.turn_lock = asyncio.Lock()
+            self.sessions = []
+            self.waiting = {}
+            self.cancelled = []
+            self.t = SimpleNamespace(send=self.send)
+
+        async def send(self, message):
+            if message.get("method") == "session/cancel":
+                sid = message["params"]["sessionId"]
+                self.cancelled.append(sid)
+                self.waiting[sid].set()
+
+        def subscribe(self, _sid):
+            return asyncio.Queue()
+
+        def unsubscribe(self, _sid):
+            pass
+
+        async def request(self, method, params, timeout=0):
+            if method == "session/new":
+                sid = f"silent-{len(self.sessions)}"
+                self.sessions.append(sid)
+                self.waiting[sid] = asyncio.Event()
+                return {"sessionId": sid}
+            if method == "session/prompt":
+                await self.waiting[params["sessionId"]].wait()
+            return {}
+
+    client = SilentClient()
+    async def shared(*_):
+        return client
+
+    monkeypatch.setattr(antigravity, "_shared_client", shared)
+    monkeypatch.setitem(antigravity._TTFT_TIMEOUT_BY_EFFORT, "low", 0.08)
+    monkeypatch.setattr(antigravity, "_RETRY_RESPONSE_SECONDS", 0.08)
+    provider = antigravity.AntigravityProvider(transport_factory=lambda _: None)
+    with pytest.raises(ProviderError, match="timed out"):
+        async with asyncio.timeout(1):
+            async for _ in provider.stream([]):
+                pytest.fail("Silent fixture produced text")
+    assert len(client.sessions) == 2
+    assert client.cancelled == client.sessions
+
+
+@pytest.mark.asyncio
+async def test_voice_pause_preview_preserves_following_speech(monkeypatch):
+    from skyfall_brain.audio import mic as mic_module
+
+    speech = struct.pack("<1280h", *([1800] * 1280))
+    silence = bytes(len(speech))
+    chunks = iter([speech] * 6 + [silence] * 11 + [speech] * 6 + [silence] * 25)
+    clock = 0.0
+
+    async def read(_count):
+        nonlocal clock
+        clock += 0.08
+        return next(chunks, b"")
+
+    async def start(*_args, **_kwargs):
+        return SimpleNamespace(stdout=SimpleNamespace(read=read))
+
+    monkeypatch.setattr(mic_module, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    seen = []
+    pcm = await mic_module.MicRecorder()._record_subprocess(
+        ["parecord"], on_level=None, on_pause=lambda data, rate: seen.append((bool(data), rate)),
+        max_seconds=15, silence_seconds=1.35, no_speech_timeout=8, speech_threshold=0.0055,
+        min_speech_ms=80, require_speech=True,
+    )
+    assert seen == [(True, 16000), (False, 16000), (True, 16000)]
+    assert pcm.count(speech) == 12

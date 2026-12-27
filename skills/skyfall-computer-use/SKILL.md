@@ -26,7 +26,7 @@ Skyfall stays strictly loopback-only (`127.0.0.1`). Normal voice/typed Skyfall c
    - Call **`skyfall_observe()`**, then **`skyfall_guide(annotations=[...])`** (`point`, `circle`, `arrow`, `highlight`, `clear`) and optionally **`skyfall_say(text=...)`**. Never click in Guide requests.
 4. **When the user does not specify how to execute:**
    - **Prefer `skyfall_do`** for open-ended, multi-step UI workflows (playing a game, navigating unfamiliar apps, filling multi-dialog wizards) or whenever you are running without vision input (text-only / messaging agent).
-   - **Prefer `skyfall_observe` + `skyfall_act`** when you have vision and need fast, exact inspection, UI verification of something you just built, or 1–2 precise deterministic interactions.
+   - **Prefer `skyfall_observe` + `skyfall_act`** when you have vision and can ground an exact batch in the current screen.
 
 ---
 
@@ -35,10 +35,11 @@ Skyfall stays strictly loopback-only (`127.0.0.1`). Normal voice/typed Skyfall c
 - **Cyan `0..1000` grid:** By default `skyfall_observe(include_grid=true)` overlays a labeled cyan `0..1000` coordinate grid along all four edges of the active monitor (`(0, 0)` = top-left, `(1000, 1000)` = bottom-right). Read coordinates straight off the grid — Skyfall maps them cleanly to exact OS pixels across DPI/Retina displays.
 - **High-res escalation:** Pass `high_res: true` to `skyfall_observe` (2560 px) if icons or dense IDE/spreadsheet text are tiny.
 - **Cursor awareness:** Check `cursor: {x, y, monitor}` in `skyfall_observe` / `skyfall_status`. If the cursor is already sitting on the target control, click it directly without redundant `move` calls.
-- **Multi-monitor switching:** `monitors` lists all displays (`1` = primary; others include `left`, `right`, `above`, `below`) and every open window lists its `monitor`. Pass `monitor: N` to `skyfall_observe` or include `"monitor N"` in `skyfall_act` to switch displays before clicking.
-- **Batch visible deterministic steps:** In `skyfall_act`, combine consecutive actions that are already visible on the current screen into one call — for example:
+- **Multi-monitor switching.** `monitors` and the window list tell you where a window lives. Get a current screenshot for the target display with `skyfall_observe(monitor=N)`. Treat every pixel coordinate as belonging to that screenshot. An `open` can move the active display to the launched window. Use `observe_after: true` when a transition needs a new visual decision.
+- **Batch the full grounded sequence.** Include each consecutive action whose target is visible in the same screenshot. Coordinates work for visible controls without accessibility entries. A field click, text entry, and Return belong in one batch. Preserve the action order and let Skyfall animate the cursor at the configured pace.
   ```json
   {
+    "observation_id": "<id returned by skyfall_observe>",
     "actions": [
       "click 420 92 left",
       "type \"project roadmap\"",
@@ -47,11 +48,13 @@ Skyfall stays strictly loopback-only (`127.0.0.1`). Normal voice/typed Skyfall c
     "observe_after": true
   }
   ```
-  Skyfall automatically inserts a short focus-settle pause between clicks and typing. Never guess coordinates for dialogs or menus that haven't opened yet — set `observe_after: true` to see the updated screen in the same round-trip.
-- **Accessibility shortcuts:** When `elements` includes a clean `#N` target matching your button/input, you may use `press #N` or `type #N "text"`, or click its `(x, y)` directly.
+  Pass the `observation_id` returned with the screenshot. Skyfall inserts a short focus-settle pause between clicks and typing. Use the final observation to verify the result or plan from the next surface.
+- **Continue by exact label across a predictable transition.** For a known destination, `click_label "Open"` asks Skyfall to find a unique current control in the active window. A row and its confirmation can share a batch, with label resolution after the row click if the confirmation becomes enabled. For an unseen or ambiguous next target, finish the grounded prefix with `observe_after: true` and continue from the fresh screenshot.
+- **Use current accessibility IDs.** Use `press #N` or `type #N "text"` from the current snapshot. After an action changes the interface, use a grounded pixel target, an exact label, or a fresh observation for the next action.
+- **Recover from the first failed action.** `skyfall_act` stops the dependent sequence and returns each attempted result. Inspect `results` and the returned observation, verify what happened, and retry the remaining steps only. If a submit or upload may already have succeeded, verify the resulting state before submitting again. `skyfall_status` and `skyfall_stop` remain available while a task is running.
 
 ### Supported `skyfall_act` DSL Lines
-- `click X Y [left|right|middle]` · `double X Y` · `move X Y` · `drag X1 Y1 X2 Y2`
+- `click X Y [left|right|middle]` · `click_label "exact label"` · `double X Y` · `move X Y` · `drag X1 Y1 X2 Y2`
 - `scroll X Y DX DY` (negative `DY` scrolls down, e.g. `scroll 500 500 0 -480`; positive `DY` scrolls up)
 - `zoom in [STEPS] [X Y]` · `zoom out [STEPS] [X Y]` · `zoom reset [X Y]`
 - `type "text"` · `press KEY[+KEY]` (e.g. `press Return`, `press ctrl+l`, `press cmd+t`)

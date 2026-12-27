@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { micMeterLevel } from "../shared/micLevel";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Loader2, Mic, Settings, Square } from "lucide-react";
@@ -189,7 +190,6 @@ export const BarApp: React.FC = () => {
         if (st === "done") {
           window.setTimeout(() => {
             setCursorState((cur) => (cur === "done" ? "idle" : cur));
-            setActivityLabel("");
           }, 2600);
         }
       } else if (msg.type === "voice.listening") {
@@ -202,7 +202,7 @@ export const BarApp: React.FC = () => {
           setMicLevel(0);
         }
       } else if (msg.type === "voice.level") {
-        setMicLevel(Math.max(0, Math.min(1, Number(d.level || 0))));
+        setMicLevel(micMeterLevel(d.level));
       } else if (msg.type === "bubble.transcript") {
         const txt = String(d.text || "");
         setHeardText(txt);
@@ -555,7 +555,7 @@ export const BarApp: React.FC = () => {
     }
     return "";
   })();
-  const isWorking = cursorState === "working" || cursorState === "thinking";
+  const isWorking = ["working", "thinking", "waiting", "paused"].includes(cursorState);
 
   return (
     <div

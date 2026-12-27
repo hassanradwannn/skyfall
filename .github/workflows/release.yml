@@ -113,5 +113,6 @@ jobs:
         with:
           name: Skyfall ${{ github.ref_name }}
           draft: false
+          generate_release_notes: true
           fail_on_unmatched_files: true
           files: release-flat/*

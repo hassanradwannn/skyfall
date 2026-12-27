@@ -253,6 +253,12 @@ async def handle_session(
     pcm_buffer = bytearray()
 
     async def emit(event_type: str, data: dict[str, Any]) -> None:
+        if event_type == "voice.listening":
+            loop.voice_listening = bool(data.get("active"))
+            if not loop.voice_listening:
+                loop.mic_level = 0.0
+        elif event_type == "voice.level" and loop.voice_listening:
+            loop.mic_level = float(data.get("level") or 0.0)
         envelope = {
             "type": event_type,
             "id": uuid.uuid4().hex[:8],
@@ -271,7 +277,7 @@ async def handle_session(
         hub.register_loop(loop)
         await hub.sync_mcp_http()
 
-    async def _on_global_double_esc() -> None:
+    def stop_voice_capture() -> None:
         nonlocal voice_session_active, manual_steer_requested
         voice_session_active = False
         manual_steer_requested = False
@@ -279,7 +285,14 @@ async def handle_session(
         mic.request_stop()
         approval_mic.request_stop()
         pcm_buffer.clear()
-        await emit("voice.listening", {"active": False, "status": ""})
+        current = asyncio.current_task()
+        for pending in (mic_task, approval_mic_task):
+            if pending is not None and pending is not current and not pending.done():
+                pending.cancel()
+
+    loop.on_cancel = stop_voice_capture
+
+    async def _on_global_double_esc() -> None:
         await loop.cancel(reason="global_double_escape")
         await emit("ui.hide_bar", {"reason": "global_double_escape"})
 
@@ -487,7 +500,7 @@ async def handle_session(
                         active_task.add_done_callback(_wake_on_task_done)
                         try:
                             async def _on_lvl_steer(lvl: float) -> None:
-                                await emit("voice.level", {"level": round(lvl, 3)})
+                                await emit("voice.level", {"level": lvl})
 
                             pcm = await mic.record(
                                 on_level=_on_lvl_steer,
@@ -551,30 +564,51 @@ async def handle_session(
                         {"active": True, "status": status_label, "followup": is_followup},
                     )
                     await emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
+                    preview: asyncio.Task[str] | None = None
+
+                    def on_pause(audio: bytes, sample_rate: int) -> None:
+                        nonlocal preview
+                        if preview is not None:
+                            if not preview.done():
+                                preview.cancel()
+                            elif not preview.cancelled():
+                                preview.exception()  # Discard the result from an interrupted pause.
+                        preview = asyncio.create_task(stt.transcribe(audio, sample_rate)) if audio else None
+
+                    async def read_voice() -> str | None:
+                        async def on_level(lvl: float) -> None:
+                            await emit("voice.level", {"level": lvl})
+
+                        try:
+                            pcm = await mic.record(
+                                on_level=on_level,
+                                on_pause=on_pause if stt.spec.startswith(("parakeet:", "canary:", "whisper:")) else None,
+                                max_seconds=15.0,
+                                silence_seconds=1.35,
+                                no_speech_timeout=3.0 if is_followup else 8.0,
+                                speech_threshold=0.0055,
+                                min_speech_ms=80.0,
+                                require_speech=True,
+                            )
+                            if not voice_session_active or len(pcm) < 3200:
+                                return None
+                            await emit("voice.listening", {"active": False, "status": "Transcribing…"})
+                            if preview is not None:
+                                try:
+                                    if text := await preview:
+                                        return text
+                                except Exception:
+                                    pass  # Fall back to the final clip if the local preview was unavailable.
+                            return await stt.transcribe(pcm)
+                        finally:
+                            if preview is not None:
+                                if not preview.done():
+                                    preview.cancel()
+                                elif not preview.cancelled():
+                                    preview.exception()
+
                     try:
-                        async def _on_lvl(lvl: float) -> None:
-                            await emit("voice.level", {"level": round(lvl, 3)})
-
-                        pcm = await mic.record(
-                            on_level=_on_lvl,
-                            max_seconds=15.0,
-                            silence_seconds=1.35,
-                            no_speech_timeout=3.0 if is_followup else 8.0,
-                            speech_threshold=0.0055,
-                            min_speech_ms=80.0,
-                            require_speech=True,
-                        )
-                    except Exception as exc:
-                        await emit("bubble.transcript", {"text": f"Mic error: {exc}", "final": True})
-                        break
-
-                    if not voice_session_active or not pcm or len(pcm) < 3200:
-                        # Silent > 3s on follow-up or user cancelled — stop listening cleanly
-                        break
-
-                    await emit("voice.listening", {"active": False, "status": "Transcribing…"})
-                    try:
-                        heard = await stt.transcribe(pcm)
+                        heard = await read_voice()
                     except ModuleNotFoundError:
                         msg_note = (
                             "Voice captured — install offline voice models in Settings → Voice "
@@ -587,7 +621,7 @@ async def handle_session(
                         await emit("bubble.transcript", {"text": f"Speech error: {exc}", "final": True})
                         break
 
-                    if not voice_session_active:
+                    if not voice_session_active or heard is None:
                         break
                     if not heard:
                         # On the initial listen turn, don't abruptly drop the session if a brief
@@ -677,7 +711,7 @@ async def handle_session(
                             await emit("voice.listening", {"active": True, "status": "Say Allow or Cancel…", "followup": True})
                             try:
                                 async def _on_lvl(lvl: float) -> None:
-                                    await emit("voice.level", {"level": round(lvl, 3)})
+                                    await emit("voice.level", {"level": lvl})
 
                                 pcm = await approval_mic.record(
                                     on_level=_on_lvl,
@@ -751,13 +785,6 @@ async def handle_session(
                         )
                     )
             elif mtype == "input.cancel":
-                voice_session_active = False
-                manual_steer_requested = False
-                steer_wake_event.set()
-                mic.request_stop()
-                approval_mic.request_stop()
-                pcm_buffer.clear()
-                await emit("voice.listening", {"active": False, "status": ""})
                 await loop.cancel(reason=str(data.get("reason") or "escape"))
             elif mtype == "mode.set":
                 try:

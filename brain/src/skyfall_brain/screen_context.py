@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import re
 import threading
 from functools import lru_cache
 from typing import AsyncIterator
+
+from PIL import Image, ImageChops, ImageStat
 
 from .providers.base import Provider
 from .types import Frame, Message
@@ -30,14 +33,18 @@ def _ocr_engine():
     return RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
 
 
-def screen_text(frame: Frame) -> str:
+def _ocr_rows(image):
     try:
         with _OCR_LOCK:
-            rows, _ = _ocr_engine()(frame.jpeg, use_cls=False)
+            rows, _ = _ocr_engine()(image, use_cls=False)
     except (ImportError, OSError, RuntimeError, ValueError):
-        return ""
+        return []
+    return rows or []
+
+
+def screen_text(frame: Frame) -> str:
     lines = []
-    for box, label, confidence in rows or ():
+    for box, label, confidence in _ocr_rows(frame.jpeg):
         text = " ".join(label.split())
         if not text or float(confidence) < 0.55:
             continue
@@ -47,6 +54,49 @@ def screen_text(frame: Frame) -> str:
         if len(lines) == 80:
             break
     return "\n".join(lines)
+
+
+def match_screen_label(
+    frame: Frame, label: str, box: tuple[int, int, int, int],
+) -> list[tuple[float, float]]:
+    """Find exact OCR labels in a verified window, with coordinates relative to its display."""
+    from PIL import ImageOps
+    import numpy as np
+
+    left, top, right, bottom = box
+    if right <= left or bottom <= top:
+        return []
+    with Image.open(io.BytesIO(frame.jpeg)) as source:
+        crop = source.crop(box)
+        # RapidOCR accepts a BGR ndarray. Pad clipped windows so labels near their edge remain legible.
+        pixels = np.asarray(ImageOps.expand(crop, border=8, fill="white").convert("RGB"))[:, :, ::-1].copy()
+    matches = []
+    for corners, text, confidence in _ocr_rows(pixels):
+        if float(confidence) >= 0.8 and " ".join(text.casefold().split()) == label:
+            x = left - 8 + sum(point[0] for point in corners) / len(corners)
+            y = top - 8 + sum(point[1] for point in corners) / len(corners)
+            if left <= x < right and top <= y < bottom:
+                matches.append((x / frame.width, y / frame.height))
+    return matches
+
+
+def same_pixel_targets(reference: Frame, current: Frame, points: list[tuple[int, int]]) -> bool:
+    """Compare only the neighborhoods a batch intends to click, allowing unrelated UI changes."""
+    if (reference.width, reference.height) != (current.width, current.height):
+        return False
+    try:
+        with Image.open(io.BytesIO(reference.jpeg)) as before, Image.open(io.BytesIO(current.jpeg)) as after:
+            for x, y in points:
+                cx = min(reference.width - 1, round(reference.width * x / 1000))
+                cy = min(reference.height - 1, round(reference.height * y / 1000))
+                target = (max(0, cx - 18), max(0, cy - 12),
+                          min(reference.width, cx + 19), min(reference.height, cy + 13))
+                diff = ImageChops.difference(before.crop(target).convert("RGB"), after.crop(target).convert("RGB"))
+                if max(ImageStat.Stat(diff).mean) > 12:
+                    return False
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 async def stream_with_screen(

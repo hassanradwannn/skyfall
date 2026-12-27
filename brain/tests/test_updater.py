@@ -86,7 +86,7 @@ async def test_failed_source_check_does_not_report_up_to_date(source_install, mo
 async def test_source_update_stages_build_without_replacing_running_executable(source_install, tmp_path, monkeypatch):
     repo, _, _, publish = source_install
     latest = publish("Update the desktop", "latest\n")
-    # Fixture leaves local changes in skyfall.txt; update should override them cleanly.
+    (repo / "skyfall.txt").write_text("old\n", encoding="utf-8")
     monkeypatch.setenv("SKYFALL_UPDATE_DIR", str(tmp_path / "update-state"))
     monkeypatch.delenv("SKYFALL_UPDATE_BIN", raising=False)
     monkeypatch.delenv("APPIMAGE", raising=False)
@@ -118,3 +118,16 @@ async def test_source_update_stages_build_without_replacing_running_executable(s
     plan = read_pending(str(executable))
     assert plan is not None and plan.kind == "source"
     assert (await updater.SkyfallUpdater().check()).state == "ready_to_restart"
+
+
+async def test_source_updater_preserves_conflicting_local_changes(source_install, monkeypatch):
+    repo, old, _, publish = source_install
+    publish("Update the desktop", "latest\n")
+    real_which = updater.shutil.which
+    monkeypatch.setattr(updater.shutil, "which", lambda name, **kwargs: (
+        name if name in {"cargo", "npm", "uv"} else real_which(name, **kwargs)
+    ))
+    manager = updater.SkyfallUpdater()
+    assert (await manager.apply()).state == "error"
+    assert updater._git_output(repo, "rev-parse", "HEAD") == old
+    assert (repo / "skyfall.txt").read_text(encoding="utf-8") == "local changes\n"

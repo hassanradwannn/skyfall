@@ -153,9 +153,6 @@ elif [ "\$(uname -s)" = "Linux" ]; then
   fi
 fi
 unset SSH_CONNECTION SSH_CLIENT SSH_TTY
-pkill -x "skyfall-desktop" 2>/dev/null || true
-pkill -f "[s]kyfall_brain serve" 2>/dev/null || true
-sleep 0.2
 if [ -x "$ROOT_DIR/apps/desktop/src-tauri/target/release/skyfall-desktop" ]; then
   exec "$ROOT_DIR/apps/desktop/src-tauri/target/release/skyfall-desktop" "\$@"
 else

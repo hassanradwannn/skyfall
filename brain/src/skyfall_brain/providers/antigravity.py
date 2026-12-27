@@ -113,6 +113,8 @@ _TTFT_TIMEOUT_BY_EFFORT: dict[str, float] = {
     "xhigh": 90.0,
     "max": 90.0,
 }
+_RETRY_RESPONSE_SECONDS = 12.0
+_STREAM_IDLE_SECONDS = 20.0
 
 
 class _TTFTStallError(Exception):
@@ -716,25 +718,33 @@ class AntigravityProvider:
         max_tokens: int = 800,
     ) -> AsyncIterator[str]:
         self.timing = StreamTiming()
+        first_response_limit = float(_TTFT_TIMEOUT_BY_EFFORT.get(self.effort.lower().strip(), 25.0))
+        deadline = time.monotonic() + first_response_limit + _RETRY_RESPONSE_SECONDS
         argv = self._build_argv()
-        client = await _shared_client(argv, self._transport_factory)
+        try:
+            async with asyncio.timeout_at(deadline):
+                client = await _shared_client(argv, self._transport_factory)
+                client = await self._acquire_turn_lock(client, argv, timeout=8.0)
+        except TimeoutError as exc:
+            raise ProviderError("Antigravity did not become ready before the deadline.") from exc
         self.timing.mark_headers()
 
-        client = await self._acquire_turn_lock(client, argv, timeout=8.0)
         try:
             for attempt in range(2):
+                attempt_limit = first_response_limit if attempt == 0 else _RETRY_RESPONSE_SECONDS
+                attempt_deadline = min(deadline, time.monotonic() + attempt_limit)
                 try:
                     async for chunk in self._stream_turn(
                         client,
                         argv,
                         messages,
                         images,
-                        allow_ttft_watchdog=(attempt == 0),
+                        first_response_deadline=attempt_deadline,
                     ):
                         yield chunk
                     return
                 except _TTFTStallError:
-                    if attempt == 0 and self.timing.first_token_at is None:
+                    if attempt == 0 and self.timing.first_token_at is None and time.monotonic() < deadline:
                         continue
                     raise ProviderError("Antigravity timed out before returning a response. Please try again.")
         finally:
@@ -747,12 +757,18 @@ class AntigravityProvider:
         messages: Sequence[Message],
         images: Sequence[Frame],
         *,
-        allow_ttft_watchdog: bool = True,
+        first_response_deadline: float | None = None,
     ) -> AsyncIterator[str]:
+        if first_response_deadline is None:
+            first_response_deadline = time.monotonic() + _TTFT_TIMEOUT_BY_EFFORT.get(self.effort.lower().strip(), 25.0)
         sess_key = (tuple(argv), self.raw_model, self.effort)
-        session_id, _created = await self._get_or_create_session(client, argv)
-        # Re-fetch client in case auth retry swapped it
-        client = await _shared_client(argv, self._transport_factory)
+        try:
+            async with asyncio.timeout_at(first_response_deadline):
+                session_id, _created = await self._get_or_create_session(client, argv)
+                # Re-fetch client in case auth retry swapped it.
+                client = await _shared_client(argv, self._transport_factory)
+        except TimeoutError as exc:
+            raise _TTFTStallError("Antigravity session setup exceeded its deadline.") from exc
 
         if images and not client.supports_images:
             raise ProviderError("This ACP agent does not support image input.")
@@ -795,28 +811,21 @@ class AntigravityProvider:
         emitted_chunks: list[str] = []
         turn_completed = False
         stalled_ttft = False
-        ttft_limit = float(_TTFT_TIMEOUT_BY_EFFORT.get((self.effort or "low").lower().strip(), 25.0))
-        t_prompt_start = time.monotonic()
+        idle_deadline = first_response_deadline
         try:
             while True:
                 get_task = asyncio.create_task(q.get())
-                wait_timeout: float | None = None
-                if allow_ttft_watchdog and self.timing.first_token_at is None and ttft_limit > 0:
-                    rem = ttft_limit - (time.monotonic() - t_prompt_start)
-                    if rem <= 0:
-                        get_task.cancel()
-                        stalled_ttft = True
-                        raise _TTFTStallError(f"No first token after {ttft_limit:.1f}s")
-                    wait_timeout = rem
                 done, pending = await asyncio.wait(
                     {prompt_task, get_task},
-                    timeout=wait_timeout,
+                    timeout=max(0.0, idle_deadline - time.monotonic()),
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
                     get_task.cancel()
-                    stalled_ttft = True
-                    raise _TTFTStallError(f"No first token after {ttft_limit:.1f}s")
+                    stalled_ttft = self.timing.first_token_at is None
+                    if stalled_ttft:
+                        raise _TTFTStallError("No first response before the deadline.")
+                    raise ProviderError("Antigravity stopped streaming. Check completed actions before retrying.")
                 if get_task in done:
                     evt = get_task.result()
                     if evt is None:
@@ -828,6 +837,7 @@ class AntigravityProvider:
                         self.timing.mark_token()
                         emitted_chunks.append(chunk)
                         yield chunk
+                        idle_deadline = time.monotonic() + _STREAM_IDLE_SECONDS
                 else:
                     get_task.cancel()
 

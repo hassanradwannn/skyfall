@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CloudCursor } from "./CloudCursor";
+import { micMeterLevel } from "../shared/micLevel";
 import { createFlight, sampleFlight, type CursorPace, type FlightPath, type Point } from "../shared/motion";
 import type { BrainEnvelope, CursorState, GuideDemo, GuideInk, GuideRect, SomPoint } from "../shared/protocol";
 
@@ -98,6 +99,7 @@ export const OverlayApp: React.FC = () => {
   const [clicking, setClicking] = useState(false);
   const [parked, setParked] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
+  const [voiceActive, setVoiceActive] = useState(false);
 
   // Floating jet-black Montserrat speech bubble (handles replies AND hands-free voice asks!)
   const [bubbleTargetText, setBubbleTargetText] = useState("");
@@ -665,15 +667,6 @@ export const OverlayApp: React.FC = () => {
           setStatusLabel(String(d.label || ""));
           break;
         }
-        case "monitor.active": {
-          refreshOffset();
-          window.setTimeout(refreshOffset, 60);
-          if (typeof d.center_x === "number" && typeof d.center_y === "number") {
-            posRef.current = { x: d.center_x, y: d.center_y };
-            setPos(posRef.current);
-          }
-          break;
-        }
         case "cursor.move": {
           const x = Number(d.x ?? posRef.current.x);
           const y = Number(d.y ?? posRef.current.y);
@@ -687,6 +680,10 @@ export const OverlayApp: React.FC = () => {
           if (current?.path.to.x === x && current.path.to.y === y) {
             current.moveId = moveId ?? current.moveId;
           } else {
+            if (typeof d.from_x === "number" && typeof d.from_y === "number") {
+              posRef.current = { x: d.from_x, y: d.from_y };
+              setPos(posRef.current);
+            }
             flightRef.current = {
               path: createFlight(posRef.current, { x, y }, pace, performance.now()),
               moveId,
@@ -785,6 +782,8 @@ export const OverlayApp: React.FC = () => {
           break;
         }
         case "voice.listening": {
+          setVoiceActive(Boolean(d.active));
+          if (!d.active) setMicLevel(0);
           if (!Boolean(d.active) && cursorStateRef.current === "listening") {
             setCursorState("idle");
             setStatusLabel("");
@@ -793,7 +792,7 @@ export const OverlayApp: React.FC = () => {
           break;
         }
         case "voice.level": {
-          setMicLevel(Math.max(0, Math.min(1, Number(d.level || 0))));
+          setMicLevel(micMeterLevel(d.level));
           break;
         }
       }
@@ -808,12 +807,9 @@ export const OverlayApp: React.FC = () => {
       }
     });
 
-    const unlistenMicPromise = listen<number>("skyfall://mic-level", (ev) => {
-      setMicLevel(Math.max(0, Math.min(1, ev.payload || 0)));
-    });
-
     const unlistenVoiceIntent = listen<boolean>("skyfall://voice-intent", (ev) => {
       const wantListen = Boolean(ev.payload);
+      setVoiceActive(wantListen);
       if (wantListen) {
         if (cursorStateRef.current === "idle" || cursorStateRef.current === "done" || cursorStateRef.current === "error") {
           setCursorState("listening");
@@ -838,6 +834,7 @@ export const OverlayApp: React.FC = () => {
       setCursorState("idle");
       setStatusLabel("");
       setMicLevel(0);
+      setVoiceActive(false);
       setBubbleTargetText("");
       setBubbleVisibleLen(0);
       setTranscriptText("");
@@ -854,7 +851,6 @@ export const OverlayApp: React.FC = () => {
       for (const unlisten of unlistenGeometry) {
         unlisten.then((fn) => fn());
       }
-      unlistenMicPromise.then((fn) => fn());
       unlistenVoiceIntent.then((fn) => fn());
       unlistenForceIdle.then((fn) => fn());
     };
@@ -1134,9 +1130,10 @@ export const OverlayApp: React.FC = () => {
           className="sf-cursor-anchor"
           style={{ transform: `translate3d(${cursorX}px, ${cursorY}px, 0)` }}
         >
-          <CloudCursor state={cursorState} angleDeg={angleDeg} clicking={clicking} micLevel={micLevel} />
+          <CloudCursor state={cursorState} angleDeg={angleDeg} clicking={clicking} micLevel={micLevel}
+            listening={voiceActive || cursorState === "listening"} />
 
-          {cursorState !== "idle" && statusLabel && (
+          {(cursorState === "done" || cursorState === "error" || guideDemo !== null) && statusLabel && (
             <div className={`sf-status-pill ${pillAbove ? "pill-above" : ""} ${pillLeft ? "pill-left" : ""}`}>
               {cursorState === "listening" || guideDemo !== null ? (
                 <span className="sf-listen-dot" />

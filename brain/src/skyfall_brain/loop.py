@@ -22,6 +22,7 @@ from .audio.tts import SpeechSynthesizer
 from .capture import (
     MonitorInfo,
     capture_frame_now,
+    display_glide_segments,
     grab_screen_thumb,
     list_monitors,
     monitor_for_point,
@@ -39,7 +40,7 @@ from .instant import InstantMatcher
 from .providers import ProviderError, create_provider
 from .providers.antigravity import reset_warm_sessions
 from .safety import assess
-from .screen_context import stream_with_screen
+from .screen_context import match_screen_label, same_pixel_targets, stream_with_screen
 from .types import CursorState, ElementInfo, ExecutionMode, ForegroundGrant, Frame, Message
 
 EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
@@ -52,6 +53,8 @@ MAX_CONSECUTIVE_SAME_ERROR = 5
 DEFAULT_CAPTURE_EDGE = 1920
 HIGH_RES_CAPTURE_EDGE = 2560
 AX_REFRESH_BUDGET_SEC = 0.45
+MODEL_RESPONSE_LIMIT = {"low": 45.0, "medium": 60.0, "high": 90.0, "max": 120.0}
+MODEL_STREAM_IDLE_SEC = 30.0
 STEP_SETTLE_MIN_SEC = 0.08
 STEP_SETTLE_SEC = 0.30
 STEP_SETTLE_AFTER_WAIT_SEC = 0.12
@@ -144,6 +147,7 @@ Emit ONE command per line using ONLY this grammar (no markdown fences or extra p
   say "natural conversational answer when speaking to the user"
   move X Y
   click X Y [left|right|middle]
+  click_label "exact visible control label"
   double X Y
   drag X1 Y1 X2 Y2
   scroll X Y DX DY
@@ -168,10 +172,9 @@ Rules:
 - CONVERSATION & TEXT BUBBLES: Whenever the user asks a normal/conversational question (e.g. "what are you?", "summarize this", "what's on my screen?", "what move should I play?") OR whenever you need to tell the user something important (like explaining a blocker or answering a mid-task question), reply naturally and helpfully in a `say "..."` text bubble — do NOT click anything for pure questions, and end with bare `done`.
 - When the user asks for direct UI actions, emit the exact action lines directly — do NOT emit `say "..."` on every routine step unless something fails, needs explanation, or the user asked to be told.
 - UNLIMITED MULTI-STEP WORKFLOWS & ACTION BATCHING (CRITICAL): You operate in a continuous observe -> act -> re-observe loop across ALL apps with NO artificial step limit.
-  - BATCH DETERMINISTIC VISIBLE ACTIONS: Whenever 2 or more consecutive actions are ALREADY clearly visible on the CURRENT screen (e.g. clicking an input field then typing text then pressing Return, clicking a source item then clicking its visible destination, toggling multiple visible switches, or filling visible form fields), emit ALL of those consecutive lines together in ONE response instead of stopping after a single click!
-  - For a request that finishes with the actions you just emitted, end with bare `done`.
-  - Whenever further actions depend on NEW UI that is not yet visible (a menu, dialog, page load, search results, opponent reply, etc.), emit all reliable actions for the CURRENT screen and OMIT `done` — Skyfall will observe the updated screen and call you again until the entire goal is complete, then end with bare `done`.
-  - NEVER blindly guess coordinates for dialogs, menus, or pages that are not yet visible.
+  - In one response, emit every consecutive action grounded in the same screenshot. Use pixel coordinates for visible controls without accessibility entries. Execute in order. A click on a field, typing, and submitting can share a response. So can selecting a visible file followed by its visible Open button when selection enables it.
+  - Use `click_label "exact label"` for a known named target whose appearance or location may change, such as a dialog button enabled by selection or a control in the window opened by the previous line. The executor resolves a unique current target in the active window and stops the dependent batch when resolution or an action fails. Pixel coordinates belong to the screenshot that supplied them. Never use them across an unseen layout or display change.
+  - If the next decision depends on a new screen and you cannot name a reliable target, emit the grounded prefix and omit `done`. Once the observed goal is complete, emit bare `done`. Use action feedback to retry only the failed or unfinished operation. Verify ambiguous results before attempting the action again, and avoid repeating actions already completed.
 - LIVE MID-TASK STEERING (HIGHEST PRIORITY): The user can speak or type a `HIGHEST-PRIORITY STEER OVERRIDE` at any moment while you are working to correct an error, change strategy, or switch to a completely different task. Treat it as an immediate override — STOP the old task immediately and execute the new steering instruction right away with ZERO hesitation unless it explicitly builds on the old task!
 - MULTI-MONITOR SUPPORT: Connected displays are listed in `Connected monitors` (Monitor 1 = primary; others show `left`, `right`, `above`, `below`), and each open window notes which monitor it is on. The attached screenshot shows the `[ACTIVE]` monitor at full resolution (`0..1000` grid). If you need to see or interact with an app on a different monitor, emit `monitor N` (e.g. `monitor 2` or `monitor left`) and OMIT `done` — Skyfall will immediately switch capture & cursor to Monitor N and show you its full-resolution screenshot on the next step!
 - NEVER put text after `done` — just end with bare `done` when the full task is finished.
@@ -215,7 +218,7 @@ class SkyfallLoop:
         self.mode: ExecutionMode = config.mode
         self.provider_spec: str = config.provider
         self._cancel_event = asyncio.Event()
-        self._active_task: asyncio.Task[None] | None = None
+        self._active_task: asyncio.Task[Any] | None = None
         self._prewarm_task: asyncio.Task[None] | None = None
         self._last_double_esc_ts: float = 0.0
         self._pending_confirms: dict[str, asyncio.Future[bool]] = {}
@@ -241,9 +244,15 @@ class SkyfallLoop:
         self.circle_tracker = PassiveCircleTracker()
         self._pending_guide_renders: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._guide_walk: dict[str, Any] = {}
+        self._agent_observation: tuple[MonitorInfo, Frame, bool] | None = None
+        self._agent_observations: dict[str, tuple[MonitorInfo, Frame, bool]] = {}
+        self.on_cancel: Callable[[], None] | None = None
+        self._cursor_monitors: list[MonitorInfo] = []
+        self.voice_listening = False
+        self.mic_level = 0.0
 
     @property
-    def active_task(self) -> asyncio.Task[None] | None:
+    def active_task(self) -> asyncio.Task[Any] | None:
         return self._active_task
 
     @property
@@ -298,7 +307,7 @@ class SkyfallLoop:
         pointer_y: int | None = None,
         provider_override: str | None = None,
         source: str = "user",
-    ) -> asyncio.Task[None] | None:
+    ) -> asyncio.Task[Any] | None:
         """Launch or steer an utterance synchronously without awaiting completion
         so `self.active_task` is immediately populated for concurrent voice steering."""
         if self._try_resolve_pending_by_voice(text):
@@ -376,7 +385,30 @@ class SkyfallLoop:
             self._last_cursor_x = x
             self._last_cursor_y = y
             return True
+        if self._cursor_on_screen:
+            start_x = self._last_cursor_x if ref_x is None else ref_x
+            start_y = self._last_cursor_y if ref_y is None else ref_y
+            start = (start_x, start_y) if start_x is not None and start_y is not None else None
+        else:
+            start = _get_os_cursor_pos()
+        if self.cursor_attached and self._cursor_on_screen and start is not None:
+            segments = display_glide_segments(start, (x, y), self._cursor_monitors)
+            if segments:
+                for entry, end in segments:
+                    if not await self._emit_cursor_move(*end, start=entry, wait_for_paint=True):
+                        return False
+                return True
+        return await self._emit_cursor_move(x, y, start=start if not self._cursor_on_screen else None,
+                                            wait_for_paint=wait_for_paint)
+
+    async def _emit_cursor_move(
+        self, x: int, y: int, *, start: tuple[int, int] | None, wait_for_paint: bool,
+    ) -> bool:
+        if self._cancel_event.is_set() or self._step_interrupt.is_set():
+            return False
         data: dict[str, Any] = {"x": x, "y": y, "pace": self.config.cursor_pace}
+        if start is not None:
+            data.update({"from_x": start[0], "from_y": start[1]})
         if not self.cursor_attached or not wait_for_paint:
             await self.emit("cursor.move", data)
             self._last_cursor_x = x
@@ -496,10 +528,16 @@ class SkyfallLoop:
         was_cancelled = self._cancel_event.is_set()
         self._cancel_event.set()
         self._step_interrupt.set()
+        self.voice_listening = False
+        self.mic_level = 0.0
+        if self.on_cancel:
+            self.on_cancel()
         self._last_cancel_reason = reason
+        self._agent_observation = None
+        self._agent_observations.clear()
         if self._current_goal or (self.is_busy and not was_cancelled):
             self.last_run_summary = {
-                "status": "cancelled_by_user" if reason in (*_DOUBLE_ESC_REASONS, "bar_stop", "tray_stop", "escape", "preempted_by_user") else "cancelled",
+                "status": "cancelled_by_user" if reason in (*_DOUBLE_ESC_REASONS, "bar_stop", "tray_stop", "escape", "preempted_by_user", "mcp_stop") else "cancelled",
                 "reason": reason,
                 "goal": self._current_goal,
                 "replies": [],
@@ -538,9 +576,14 @@ class SkyfallLoop:
                 self.reset_session()
                 if reason in _DOUBLE_ESC_REASONS:
                     self._schedule_post_reset_prewarm()
-        await self.emit("guide.clear", {})
-        await self.emit("bubble.clear", {})
-        await self.emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
+        try:
+            async with asyncio.timeout(0.4):
+                await self.emit("guide.clear", {})
+                await self.emit("bubble.clear", {})
+                await self.emit("voice.listening", {"active": False, "status": ""})
+                await self.emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
+        except TimeoutError:
+            pass  # Work is already cancelled while the desktop catches up.
 
     async def handle_utterance(
         self,
@@ -683,7 +726,7 @@ class SkyfallLoop:
             if not tokens:
                 return False
             hay = f"{w.get('app_name', '')} {w.get('title', '')}".lower()
-            return any(tok in hay for tok in tokens)
+            return all(tok in hay for tok in tokens)
 
         while True:
             if self._cancel_event.is_set() or self._step_interrupt.is_set():
@@ -709,14 +752,6 @@ class SkyfallLoop:
             for w in wins:
                 if isinstance(w, dict) and _has_bounds(w) and _matches_target(w):
                     return w
-            # Fallback: any substantial brand-new window that appeared right after launch
-            for w in wins:
-                if not isinstance(w, dict) or not _has_bounds(w, min_w=200, min_h=150):
-                    continue
-                wid = w.get("window_id")
-                if wid is not None and int(wid) not in pre_open_wids:
-                    return w
-
             rem = deadline - time.monotonic()
             if rem <= 0:
                 return None
@@ -741,6 +776,114 @@ class SkyfallLoop:
             return []
         except Exception:
             return []
+
+    async def _verify_coordinates(
+        self, cmd: Command, mon: MonitorInfo, observation: tuple[MonitorInfo, Frame, bool] | None,
+    ) -> str:
+        if cmd.op not in ("click", "double", "drag", "scroll", "zoom"):
+            return ""
+        points = [(cmd.args[x], cmd.args[y]) for x, y in (("x", "y"), ("x1", "y1"), ("x2", "y2"))
+                  if isinstance(cmd.args.get(x), int) and isinstance(cmd.args.get(y), int)]
+        if any(not (0 <= x <= 1000 and 0 <= y <= 1000) for x, y in points):
+            return "Coordinates are outside the display. Choose targets from the current screenshot."
+        if not points or observation is None or self.mode in (ExecutionMode.GUIDE, ExecutionMode.DRY_RUN):
+            return ""
+        display, reference, grid = observation
+        if display != mon:
+            return "The active display changed. Observe it or resolve the next control by label."
+        edge = max(reference.width, reference.height)
+        current = await asyncio.to_thread(capture_frame_now, edge, mon, coord_grid=grid)
+        if current is None or not await asyncio.to_thread(same_pixel_targets, reference, current, points):
+            return "A target changed since the screenshot. Observe the new layout before clicking."
+        return ""
+
+    async def _click_label(
+        self, cmd: Command, monitors: list[MonitorInfo], origin: tuple[int | None, int | None],
+    ) -> _DispatchOutcome:
+        label = " ".join(str(cmd.args["label"]).casefold().split())
+        if self.mode == ExecutionMode.GUIDE or not self.driver.connected:
+            return _DispatchOutcome(ok=False, detail="A connected control driver is required for label actions.")
+        origin_pid, origin_id = origin
+        if origin_pid is None or origin_id is None:
+            return _DispatchOutcome(ok=False, detail="No verified window for the label. Observe the screen again.")
+        target_window = None
+        try:
+            async with asyncio.timeout(1.0):
+                wins = await self.driver.refresh_windows()
+        except TimeoutError:
+            wins = []
+        for win in wins:
+            if win.get("window_id") == self.driver.active_window_id and (
+                win.get("pid") == origin_pid or win.get("owner_window_id") == origin_id
+            ) and win.get("is_on_screen", True) and not win.get("minimized"):
+                target_window = win
+                break
+        if target_window is None:
+            return _DispatchOutcome(ok=False, detail="The active window changed. Observe it before continuing.")
+
+        bounds = target_window.get("bounds") or target_window
+        left, top = int(bounds.get("x") or 0), int(bounds.get("y") or 0)
+        width, height = int(bounds.get("width") or 0), int(bounds.get("height") or 0)
+        mon = monitor_for_point(left + width // 2, top + height // 2, monitors)
+        if mon.index != self._active_monitor:
+            await self._select_monitor(mon)
+        hits = [el for el in await self._bounded_refresh_elements(0.24)
+                if el.enabled and not el.is_password and " ".join(el.label.casefold().split()) == label
+                and left <= el.x < left + width and top <= el.y < top + height]
+        if len(hits) == 1 and hits[0].token:
+            return await self._dispatch_command(Command("press_el", {"index": hits[0].index}, cmd.raw),
+                                                active_mon=mon, monitors=monitors, raw_pixels=True)
+        if len(hits) > 1:
+            return _DispatchOutcome(ok=False, detail="Multiple enabled controls have that label. Observe again.")
+        frame = await asyncio.to_thread(capture_frame_now, DEFAULT_CAPTURE_EDGE, mon, coord_grid=False)
+        if frame is None:
+            return _DispatchOutcome(ok=False, detail="No current image for this label.")
+        sx, sy = frame.width / mon.phys_width, frame.height / mon.phys_height
+        box = (max(0, round((left - mon.phys_left) * sx)), max(0, round((top - mon.phys_top) * sy)),
+               min(frame.width, round((left + width - mon.phys_left) * sx)),
+               min(frame.height, round((top + height - mon.phys_top) * sy)))
+        try:
+            async with asyncio.timeout(1.0):
+                matches = await asyncio.to_thread(match_screen_label, frame, label, box)
+        except (ImportError, OSError, ValueError, TimeoutError):
+            matches = []
+        if len(matches) != 1:
+            return _DispatchOutcome(ok=False, detail="The label could not be located uniquely. Observe again.")
+        x, y = (min(1000, round(fraction * 1000)) for fraction in matches[0])
+        observed_target = Command("click", {"x": x, "y": y, "button": "left", "verified_label": label}, cmd.raw)
+        error = await self._verify_coordinates(observed_target, mon, (mon, frame, False))
+        if error:
+            return _DispatchOutcome(ok=False, detail=error)
+        return await self._dispatch_command(observed_target, active_mon=mon, monitors=monitors)
+
+    async def _select_monitor(self, mon: MonitorInfo) -> None:
+        self._active_monitor = mon.index
+        cx, cy = mon.center
+        await self.emit("monitor.active", {
+            "index": mon.index, "left": mon.phys_left, "top": mon.phys_top,
+            "width": mon.phys_width, "height": mon.phys_height, "center_x": cx, "center_y": cy,
+        })
+
+    async def _follow_new_owned_window(
+        self, before: list[dict[str, Any]], after: list[dict[str, Any]],
+        monitors: list[MonitorInfo], origin: tuple[int | None, int | None],
+    ) -> bool:
+        old_ids = {win.get("window_id") for win in before}
+        pid, wid = origin
+        for win in after:
+            if win.get("window_id") is None or win["window_id"] in old_ids:
+                continue
+            is_owned = wid is not None and win.get("owner_window_id") == wid
+            focused = win.get("is_focused") or win.get("focused") or win.get("is_active")
+            if not (is_owned or (focused and pid is not None and win.get("pid") == pid)):
+                continue
+            bounds = win.get("bounds") or win
+            mon = monitor_for_point(int(bounds.get("x") or 0) + int(bounds.get("width") or 0) // 2,
+                                    int(bounds.get("y") or 0) + int(bounds.get("height") or 0) // 2, monitors)
+            if mon.index != self._active_monitor:
+                await self._select_monitor(mon)
+                return True
+        return False
 
     async def _observe_screen(
         self,
@@ -875,6 +1018,7 @@ class SkyfallLoop:
             clock.tier = 0
             monitors = await asyncio.to_thread(list_monitors)
             active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
+            await self._select_monitor(active_mon)
             await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
             parser = StreamLineParser()
             for line in match.lines:
@@ -997,8 +1141,11 @@ class SkyfallLoop:
         all_turn_says: list[str] = []
         last_error_sig = ""
         consecutive_same_error = 0
+        consecutive_failed_steps = 0
+        terminal_error = ""
         step_idx = 0
 
+        await self._select_monitor(active_mon)
         await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
         try:
             while not self._cancel_event.is_set():
@@ -1044,11 +1191,15 @@ class SkyfallLoop:
                 pre_action_thumb: Any = None
                 wait_prefetched_frame: Frame | None = None
                 wait_woke_on_change = False
+                observation = (active_mon, latest_frame, True) if latest_frame else None
+                origin = (self.driver.active_pid, self.driver.active_window_id)
+                source_display = active_mon.index
 
                 async def _run_parsed(cmd: Command) -> None:
                     nonlocal executed_any_command, acted_in_step, saw_done, user_denied
                     nonlocal first_line_dispatched, last_op, step_had_error, pre_action_thumb
                     nonlocal wait_prefetched_frame, wait_woke_on_change, active_mon
+                    nonlocal origin
                     if not first_line_dispatched:
                         first_line_dispatched = True
                         clock.transport_ms = provider.timing.transport_ms
@@ -1066,7 +1217,7 @@ class SkyfallLoop:
                             all_turn_says.append(say_txt)
                     # Inside a multi-action batch, give clicked web/Electron/WebView inputs ~90ms
                     # to finish acquiring focus before sending keystrokes!
-                    if prev_op in ("click", "double", "press_el") and cmd.op in ("type", "type_el", "press"):
+                    if prev_op in ("click", "click_label", "double", "press_el") and cmd.op in ("type", "type_el", "press"):
                         await asyncio.sleep(0.09)
                     # Snapshot a tiny ~8ms pre-action luma thumbnail before the first real UI action
                     # so short-cap early-exit settle can detect the instant the screen responds!
@@ -1077,8 +1228,17 @@ class SkyfallLoop:
                         and self.driver.connected
                     ):
                         pre_action_thumb = await asyncio.to_thread(grab_screen_thumb, active_mon)
-                    outcome = await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors)
-                    if cmd.op in ("monitor", "open") and outcome.ok:
+                    if cmd.op == "click_label":
+                        outcome = await self._click_label(cmd, monitors, origin)
+                    else:
+                        error = await self._verify_coordinates(cmd, active_mon, observation)
+                        if active_mon.index != source_display and cmd.op in ("click", "double", "drag", "scroll", "zoom"):
+                            error = "The active display changed. Observe it or resolve the next control by label."
+                        outcome = (_DispatchOutcome(ok=False, detail=error) if error else
+                                   await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors))
+                    if cmd.op == "open" and outcome.ok:
+                        origin = (self.driver.active_pid, self.driver.active_window_id)
+                    if cmd.op in ("monitor", "open", "click_label") and outcome.ok:
                         new_mon = self._resolve_monitor(monitors, index=self._active_monitor)
                         if new_mon.index != active_mon.index or cmd.op == "monitor":
                             active_mon = new_mon
@@ -1119,12 +1279,16 @@ class SkyfallLoop:
                 interrupt_task = asyncio.create_task(self._wait_any_interrupt())
                 next_task: asyncio.Task[str] | None = None
                 try:
-                    while not self._cancel_event.is_set() and not self._step_interrupt.is_set() and not user_denied:
+                    while not (self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied or step_had_error):
                         next_task = asyncio.create_task(aiter.__anext__())
                         done, _ = await asyncio.wait(
                             {next_task, interrupt_task},
                             return_when=asyncio.FIRST_COMPLETED,
+                            timeout=(MODEL_STREAM_IDLE_SEC if raw_accum else
+                                     MODEL_RESPONSE_LIMIT.get(self.config.effort, 60.0)),
                         )
+                        if not done:
+                            raise ProviderError("The model stopped responding. Check completed actions before retrying.")
                         if interrupt_task in done and next_task not in done:
                             next_task.cancel()
                             try:
@@ -1141,6 +1305,8 @@ class SkyfallLoop:
                         next_task = None
                         if self._cancel_event.is_set() or self._step_interrupt.is_set():
                             break
+                        if saw_done:
+                            continue  # Finish the provider turn without processing trailing commands.
                         raw_accum += delta
                         live_say = _extract_live_say_preview(raw_accum)
                         if live_say is not None:
@@ -1150,7 +1316,7 @@ class SkyfallLoop:
                             if self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied:
                                 break
                             await _run_parsed(cmd)
-                            if self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied:
+                            if self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied or step_had_error or saw_done:
                                 break
                 finally:
                     if not interrupt_task.done():
@@ -1170,11 +1336,13 @@ class SkyfallLoop:
                     except BaseException:
                         pass
 
-                if not self._cancel_event.is_set() and not self._step_interrupt.is_set() and not user_denied:
+                if not (self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied or step_had_error or saw_done):
                     for cmd in parser.flush():
                         if self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied:
                             break
                         await _run_parsed(cmd)
+                        if step_had_error or saw_done:
+                            break
 
                 if self._cancel_event.is_set():
                     return
@@ -1252,23 +1420,25 @@ class SkyfallLoop:
                 # Stop cleanly on user denial, conversational/Guide turns (no acting), or `done`
                 # ONLY when the step did NOT hit an action error (if the model speculatively emitted
                 # `done` at the end of a batch where a click failed, re-observe and let it recover!).
-                if user_denied or not acted_in_step or (saw_done and not step_had_error):
+                if user_denied or (not step_had_error and (not acted_in_step or saw_done)):
                     break
 
                 # Only stop automatically if the exact same ERROR repeats 5 steps straight (never stop valid long workflows!)
                 if step_had_error:
+                    consecutive_failed_steps += 1
                     err_sig = "|".join(step_error_msgs)
                     if err_sig == last_error_sig:
                         consecutive_same_error += 1
                     else:
                         last_error_sig = err_sig
                         consecutive_same_error = 1
-                    if consecutive_same_error >= MAX_CONSECUTIVE_SAME_ERROR:
-                        err_note = f"Stopped after repeated action errors ({err_sig})."
-                        all_turn_says.append(err_note)
-                        await self.emit("bubble.stream", {"text": err_note, "streaming": False})
+                    if max(consecutive_same_error, consecutive_failed_steps) >= MAX_CONSECUTIVE_SAME_ERROR:
+                        terminal_error = f"Stopped after repeated action errors ({err_sig})."
+                        all_turn_says.append(terminal_error)
+                        await self.emit("bubble.stream", {"text": terminal_error, "streaming": False})
                         break
                 else:
+                    consecutive_failed_steps = 0
                     consecutive_same_error = 0
                     last_error_sig = ""
 
@@ -1321,6 +1491,11 @@ class SkyfallLoop:
                 # woke early on a screen change, use a snappy 150ms AX budget so heavy browser DOMs never stall.
                 do_refresh_ax = not bool(post_steers) and (last_op != "wait" or wait_woke_on_change)
                 obs_ax_budget = 0.15 if last_op in ("wait", "open", "monitor") else AX_REFRESH_BUDGET_SEC
+                if last_op in ("click", "click_label", "double", "press_el", "press") and self.driver.connected:
+                    if prefetched_windows is None:
+                        prefetched_windows = await self.driver.refresh_windows()
+                    if await self._follow_new_owned_window(windows, prefetched_windows, monitors, origin):
+                        prefetched_frame = None
                 latest_frame, windows, elements, monitors, active_mon = await self._observe_screen(
                     refresh_ax=do_refresh_ax,
                     bg_refresh_ax=do_refresh_ax,
@@ -1412,8 +1587,8 @@ class SkyfallLoop:
                     "at": now_w,
                 }
             self.last_run_summary = {
-                "status": "denied" if user_denied else "done",
-                "reason": "denied_by_user" if user_denied else "completed",
+                "status": "denied" if user_denied else "error" if terminal_error else "done",
+                "reason": "denied_by_user" if user_denied else terminal_error or "completed",
                 "goal": text,
                 "replies": list(all_turn_says),
                 "actions": list(all_turn_actions),
@@ -1423,7 +1598,8 @@ class SkyfallLoop:
             self._current_goal = ""
             self._active_source = ""
 
-            await self.emit("cursor.state", {"state": CursorState.DONE.value, "label": "Done"})
+            await self.emit("cursor.state", {"state": CursorState.ERROR.value if terminal_error else CursorState.DONE.value,
+                                             "label": "Stopped" if terminal_error else "Done"})
             await self.emit("telemetry.clock", clock.to_payload())
 
         except ProviderError as exc:
@@ -1468,23 +1644,11 @@ class SkyfallLoop:
 
         mon = active_mon or MonitorInfo(1, 0, 0, max(1, self.driver.screen_width), max(1, self.driver.screen_height), True, "primary")
         mons = monitors or [mon]
+        self._cursor_monitors = mons
 
         if cmd.op == "monitor":
             target_mon = self._resolve_monitor(mons, index=cmd.args.get("index"), hint=cmd.args.get("hint"))
-            self._active_monitor = target_mon.index
-            cx, cy = target_mon.center
-            await self.emit(
-                "monitor.active",
-                {
-                    "index": target_mon.index,
-                    "left": target_mon.phys_left,
-                    "top": target_mon.phys_top,
-                    "width": target_mon.phys_width,
-                    "height": target_mon.phys_height,
-                    "center_x": cx,
-                    "center_y": cy,
-                },
-            )
+            await self._select_monitor(target_mon)
             return _DispatchOutcome(ok=True, acted=True, detail=f"switched to Monitor {target_mon.index}")
 
         # Map 0..1000 normalized grid coordinates onto the active monitor's exact physical OS pixels
@@ -1493,10 +1657,10 @@ class SkyfallLoop:
             scale_y = max(1, mon.phys_height) / 1000.0
             for k in ("x", "x1", "x2"):
                 if isinstance(cmd.args.get(k), int):
-                    cmd.args[k] = mon.phys_left + round(cmd.args[k] * scale_x)
+                    cmd.args[k] = mon.phys_left + min(mon.phys_width - 1, round(cmd.args[k] * scale_x))
             for k in ("y", "y1", "y2"):
                 if isinstance(cmd.args.get(k), int):
-                    cmd.args[k] = mon.phys_top + round(cmd.args[k] * scale_y)
+                    cmd.args[k] = mon.phys_top + min(mon.phys_height - 1, round(cmd.args[k] * scale_y))
             for k in ("w", "w1", "w2"):
                 if isinstance(cmd.args.get(k), int):
                     cmd.args[k] = max(4, round(cmd.args[k] * scale_x))
@@ -1677,7 +1841,9 @@ class SkyfallLoop:
         if cmd.op in ("press_el", "type_el", "focus_el"):
             el = self.driver.elements.get(int(cmd.args["index"]))
 
-        verdict = assess(cmd, mode=self.mode, element=el)
+        label = cmd.args.get("verified_label")
+        labeled_el = ElementInfo(0, "", "control", label, 0, 0, 0, 0) if isinstance(label, str) else None
+        verdict = assess(cmd, mode=self.mode, element=el or labeled_el)
         if verdict.decision == "deny":
             await self.emit("bubble.stream", {"text": verdict.reason, "streaming": False})
             return _DispatchOutcome(ok=False, acted=False, detail=verdict.reason)
@@ -1798,21 +1964,7 @@ class SkyfallLoop:
                 # Automatically follow activated or newly launched windows onto their monitor!
                 dest_mon = monitor_for_point(tx_open, ty_open, mons)
                 if dest_mon.index != self._active_monitor:
-                    self._active_monitor = dest_mon.index
-                    cx, cy = dest_mon.center
-                    await self.emit(
-                        "monitor.active",
-                        {
-                            "index": dest_mon.index,
-                            "left": dest_mon.phys_left,
-                            "top": dest_mon.phys_top,
-                            "width": dest_mon.phys_width,
-                            "height": dest_mon.phys_height,
-                            "center_x": cx,
-                            "center_y": cy,
-                        },
-                    )
-                await self._move_cursor(tx_open, ty_open)
+                    await self._select_monitor(dest_mon)
         return _DispatchOutcome(ok=True, acted=True, detail=result.message)
 
     async def _ask_confirm(self, *, summary: str, require_physical: bool = False) -> bool:
@@ -1888,6 +2040,7 @@ class SkyfallLoop:
             "provider": self.provider_spec,
             "platform": self.config.platform,
             "driver_connected": self.driver.connected,
+            "voice": {"listening": self.voice_listening, "level": self.mic_level},
             "active_monitor": active_mon.index,
             "monitors": [
                 {
@@ -1918,10 +2071,11 @@ class SkyfallLoop:
     ) -> dict[str, Any]:
         monitors = await asyncio.to_thread(list_monitors)
         if monitor is not None:
-            target = self._resolve_monitor(monitors, index=monitor)
-            self._active_monitor = target.index
-        active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
-        self._active_monitor = active_mon.index
+            active_mon = self._resolve_monitor(monitors, index=monitor)
+        else:
+            active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
+        if not self.is_busy:
+            self._active_monitor = active_mon.index
 
         edge = HIGH_RES_CAPTURE_EDGE if high_res else DEFAULT_CAPTURE_EDGE
         frame_coro = (
@@ -2014,6 +2168,12 @@ class SkyfallLoop:
             "elements": el_out,
         }
         if include_image and frame is not None:
+            self._agent_observation = (active_mon, frame, include_grid)
+            observation_id = uuid.uuid4().hex
+            self._agent_observations[observation_id] = self._agent_observation
+            if len(self._agent_observations) > 8:
+                del self._agent_observations[next(iter(self._agent_observations))]
+            out["observation_id"] = observation_id
             out["image_jpeg_b64"] = base64.b64encode(frame.jpeg).decode("ascii")
             out["image_width"] = frame.width
             out["image_height"] = frame.height
@@ -2027,13 +2187,39 @@ class SkyfallLoop:
         observe_after: bool = False,
         high_res: bool = False,
         include_grid: bool = True,
+        observation_id: str | None = None,
     ) -> dict[str, Any]:
-        if self.is_busy and self._active_source == "user":
+        if self.is_busy:
             return {
                 "ok": False,
-                "status": "busy_with_user",
-                "error": "Skyfall is currently running a user-initiated command. Wait until idle or let the user finish.",
+                "status": "busy_with_user" if self._active_source == "user" else "busy_with_agent",
+                "error": "Skyfall is already running a command. Wait for it to finish or stop it.",
             }
+        if observation_id and observation_id not in self._agent_observations:
+            return {"ok": False, "status": "stale_observation", "error": "Observe the target display again."}
+        observation = self._agent_observations.get(observation_id) if observation_id else self._agent_observation
+        self._cancel_event.clear()
+        self._step_interrupt.clear()
+        self._task_fg_grant = False
+        task = asyncio.create_task(self._run_direct_actions(lines, mode=mode, observe_after=observe_after,
+                                                           high_res=high_res, include_grid=include_grid,
+                                                           observation=observation))
+        self._active_task = task
+        self._active_source = "mcp"
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise
+            return {"ok": False, "status": "cancelled_by_user", "cancelled_by_user": True}
+        finally:
+            if self._active_task is task and task.done():
+                self._active_source = ""
+
+    async def _run_direct_actions(
+        self, lines: list[str], *, mode: str | None, observe_after: bool, high_res: bool, include_grid: bool,
+        observation: tuple[MonitorInfo, Frame, bool] | None,
+    ) -> dict[str, Any]:
         cleaned = [str(line).strip() for line in lines if str(line).strip()]
         if not cleaned:
             return {"ok": False, "status": "invalid", "error": "No actions provided."}
@@ -2046,11 +2232,11 @@ class SkyfallLoop:
             except ValueError:
                 return {"ok": False, "status": "invalid", "error": f"Unknown mode: {mode}"}
 
-        self._cancel_event.clear()
-        self._step_interrupt.clear()
         self._last_cancel_reason = ""
         monitors = await asyncio.to_thread(list_monitors)
-        active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
+        active_mon = self._resolve_monitor(monitors, index=observation[0].index if observation else self._active_monitor)
+        origin = (self.driver.active_pid, self.driver.active_window_id)
+        source_display = active_mon.index
         results: list[dict[str, Any]] = []
         any_error = False
         user_denied = False
@@ -2059,6 +2245,7 @@ class SkyfallLoop:
 
         if temp_mode is not None:
             self.mode = temp_mode
+        await self._select_monitor(active_mon)
         await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Agent"})
         try:
             parser = StreamLineParser()
@@ -2069,14 +2256,23 @@ class SkyfallLoop:
                 if not parsed_cmds:
                     any_error = True
                     results.append({"line": raw_line, "ok": False, "detail": "unrecognized Skyfall DSL syntax"})
-                    continue
+                    break
                 for cmd in parsed_cmds:
                     if self._cancel_event.is_set():
                         break
-                    if last_op in ("click", "double", "press_el") and cmd.op in ("type", "type_el", "press"):
+                    if last_op in ("click", "click_label", "double", "press_el") and cmd.op in ("type", "type_el", "press"):
                         await asyncio.sleep(0.09)
                     active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
-                    outcome = await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors)
+                    if cmd.op == "click_label":
+                        outcome = await self._click_label(cmd, monitors, origin)
+                    else:
+                        error = await self._verify_coordinates(cmd, active_mon, observation)
+                        if active_mon.index != source_display and cmd.op in ("click", "double", "drag", "scroll", "zoom"):
+                            error = "The active display changed. Observe it or use an exact control label."
+                        outcome = (_DispatchOutcome(ok=False, detail=error) if error else
+                                   await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors))
+                    if cmd.op == "open" and outcome.ok:
+                        origin = (self.driver.active_pid, self.driver.active_window_id)
                     last_op = cmd.op
                     if outcome.acted:
                         acted_any = True
@@ -2094,15 +2290,16 @@ class SkyfallLoop:
                             "detail": outcome.detail,
                         }
                     )
-                    if user_denied or self._cancel_event.is_set():
+                    if any_error or user_denied or self._cancel_event.is_set() or self._step_interrupt.is_set():
                         break
-                if user_denied or self._cancel_event.is_set():
+                if any_error or user_denied or self._cancel_event.is_set() or self._step_interrupt.is_set():
                     break
         finally:
             if temp_mode is not None:
                 self.mode = prev_mode
-            if not self._cancel_event.is_set() and not self.is_busy:
-                await self.emit("cursor.state", {"state": CursorState.DONE.value, "label": "Done"})
+            if not self._cancel_event.is_set() and self._active_task is asyncio.current_task():
+                await self.emit("cursor.state", {"state": CursorState.ERROR.value if any_error else CursorState.DONE.value,
+                                                 "label": "Stopped" if any_error else "Done"})
 
         cancelled = self._cancel_event.is_set()
         payload: dict[str, Any] = {
@@ -2286,7 +2483,11 @@ class SkyfallLoop:
     ) -> dict[str, Any]:
         """Unified read-only Guide Mode entrypoint supporting both legacy DSL `annotations`
         and structured deterministic demonstrations (`point`, `box`, `drag`, `sequence`)."""
+        if self.is_busy:
+            return {"ok": False, "error": "Skyfall is already working. Wait for it to finish or stop it."}
         monitors = await asyncio.to_thread(list_monitors)
+        if self.is_busy:
+            return {"ok": False, "error": "Skyfall is already working. Wait for it to finish or stop it."}
         if not monitors:
             return {"ok": False, "error": "No active display available."}
         if monitor is not None:
@@ -2461,6 +2662,8 @@ class SkyfallLoop:
 
         if monitor is not None:
             monitors = await asyncio.to_thread(list_monitors)
+            if self.is_busy:
+                return {"ok": False, "status": "busy", "error": "Skyfall is already running another task."}
             target = self._resolve_monitor(monitors, index=monitor)
             self._active_monitor = target.index
 

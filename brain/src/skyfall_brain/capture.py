@@ -175,6 +175,36 @@ def monitor_for_point(x: int, y: int, monitors: list[MonitorInfo] | None = None)
     return mons[0]
 
 
+def display_glide_segments(
+    start: tuple[int, int], target: tuple[int, int], monitors: list[MonitorInfo],
+) -> list[tuple[tuple[int, int], tuple[int, int]]]:
+    """Clip a physical cursor path to each display it crosses, in travel order."""
+    if len(monitors) < 2 or monitor_for_point(*start, monitors) == monitor_for_point(*target, monitors):
+        return []
+    dx, dy = target[0] - start[0], target[1] - start[1]
+    intervals = []
+    for mon in monitors:
+        enter, leave = 0.0, 1.0
+        for coord, delta, lower, size in zip(start, (dx, dy), (mon.phys_left, mon.phys_top),
+                                               (mon.phys_width, mon.phys_height)):
+            upper = lower + size - 1
+            if delta == 0:
+                if not lower <= coord <= upper:
+                    leave = -1.0
+                    break
+                continue
+            a, b = sorted(((lower - coord) / delta, (upper - coord) / delta))
+            enter, leave = max(enter, a), min(leave, b)
+        if enter <= leave:
+            intervals.append((enter, leave))
+
+    def point(t: float) -> tuple[int, int]:
+        return round(start[0] + dx * t), round(start[1] + dy * t)
+
+    segments = [(point(enter), point(leave)) for enter, leave in sorted(intervals)]
+    return segments if segments and segments[-1][1] == target else []
+
+
 def _grab_pil_sync(monitor: MonitorInfo | None = None) -> Image.Image | None:
     # Fast native cross-platform capture via `mss` (~12ms on Windows, Linux X11, macOS, zero external binaries)
     try:

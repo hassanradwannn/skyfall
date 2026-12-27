@@ -6,6 +6,7 @@ interface CloudCursorProps {
   angleDeg: number;
   clicking: boolean;
   micLevel: number;
+  listening?: boolean;
 }
 
 /**
@@ -20,6 +21,7 @@ export const CloudCursor: React.FC<CloudCursorProps> = ({
   angleDeg,
   clicking,
   micLevel,
+  listening,
 }) => {
   const isActive = state !== "idle";
 
@@ -37,11 +39,12 @@ export const CloudCursor: React.FC<CloudCursorProps> = ({
       style={{ transform: `rotate(${angleDeg.toFixed(2)}deg)` }}
     >
       {/* Subtle compact voice pulse ring ONLY when actively listening */}
-      {state === "listening" && (
+      {(listening ?? state === "listening") && (
         <div
           className="sf-listen-ring"
           style={{
-            transform: `translate(-50%, -50%) scale(${0.95 + micLevel * 0.4})`,
+            transform: `translate(-50%, -50%) scale(${0.90 + micLevel * 0.5})`,
+            opacity: 0.42 + micLevel * 0.58,
           }}
         />
       )}

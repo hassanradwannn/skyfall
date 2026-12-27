@@ -138,7 +138,9 @@ class _BackgroundNeedsForegroundDriver(CuaDriverBridge):
         return ActionResult(ok=True, route=delivery_mode, effect="confirmed")
 
 
-async def test_loop_asks_foreground_and_retries_when_approved():
+async def test_loop_asks_foreground_and_retries_when_approved(monkeypatch):
+    from skyfall_brain import loop as loop_mod
+    monkeypatch.setattr(loop_mod, "_get_os_cursor_pos", lambda: None)
     events: list[tuple[str, dict[str, Any]]] = []
     cfg = Config(provider="fake:demo", mode=ExecutionMode.BACKGROUND, ask_before_foreground=True)
     driver = _BackgroundNeedsForegroundDriver()
@@ -2991,7 +2993,8 @@ def test_v0235_all_monitor_wait_open_autofollow_preroute_ttft_and_debounce(monke
 
     def _cap_track(edge=1920, mon=None, **_kw):
         captured_mons_open.append(mon.index if mon else 1)
-        return Frame(jpeg=b"\xff\xd8\xff\xd9", width=640, height=360, ts=time.monotonic(), seq=0)
+        jpeg, w, h = cap_mod.encode_jpeg(img_static, max_edge=edge)
+        return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0)
 
     monkeypatch.setattr(loop_mod, "list_monitors", lambda: mons3)
     monkeypatch.setattr(loop_mod, "capture_frame_now", _cap_track)
@@ -3007,7 +3010,7 @@ def test_v0235_all_monitor_wait_open_autofollow_preroute_ttft_and_debounce(monke
         await sky.handle_utterance("open Spotify and unpause my music")
         # Turn 1 captured Monitor 1, `open "Spotify"` waited for window & auto-followed to Monitor 2,
         # and Turn 2 immediately captured Monitor 2 (only 2 turns total instead of 4!)
-        assert captured_mons_open == [1, 2]
+        assert captured_mons_open == [1, 2, 2]  # Last capture verifies the click on display 2.
         assert sky._active_monitor == 2
 
     asyncio.run(_run_open_follow())
@@ -3054,7 +3057,12 @@ def test_v0235_all_monitor_wait_open_autofollow_preroute_ttft_and_debounce(monke
             self.timing.mark_done()
 
     p_one = _OneTurnProvider()
-    monkeypatch.setattr(loop_mod, "capture_frame_now", lambda edge=1920, mon=None, **_kw: (captured_mons_pre.append(mon.index if mon else 1), Frame(jpeg=b"\xff\xd8\xff\xd9", width=640, height=360, ts=time.monotonic(), seq=0))[1])
+    def _cap_pre(edge=1920, mon=None, **_kw):
+        captured_mons_pre.append(mon.index if mon else 1)
+        jpeg, w, h = cap_mod.encode_jpeg(img_static, max_edge=edge)
+        return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0)
+
+    monkeypatch.setattr(loop_mod, "capture_frame_now", _cap_pre)
     monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: p_one)
 
     async def _run_preroute():
@@ -3064,7 +3072,7 @@ def test_v0235_all_monitor_wait_open_autofollow_preroute_ttft_and_debounce(monke
         sky = SkyfallLoop(config=Config(mode=ExecutionMode.DRIVE), emit=emit, driver=_AlreadyOpenDriver(), frames=FrameRingBuffer())
         assert sky._active_monitor == 1
         await sky.handle_utterance("unpause Spotify")
-        assert captured_mons_pre == [2]
+        assert captured_mons_pre == [2, 2]
         assert p_one.calls == 1
 
     asyncio.run(_run_preroute())

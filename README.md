@@ -1,21 +1,22 @@
 # Skyfall
 
-Cross-platform (**Windows, Linux, and macOS**) open-source desktop AI agent inspired by OpenAI Skydive, unifying the best MIT-licensed foundations from **Freefall**, **Opensky**, and **Cua Driver** (`trycua/cua`).
+Skyfall is an open-source desktop assistant for Windows, Linux, and macOS. Speak or type a request to work with apps on your screen. The animated cursor shows what Skyfall is doing, and the command bar follows the active display during a task. Guide mode can demonstrate a step while you stay in control.
 
-## Highlights
+## Install and try it
 
-- **Visible Cloud-Orb Companion Cursor & Streaming Speech Bubbles:** Always-on-top, click-through, capture-excluded (`WDA_EXCLUDEFROMCAPTURE` / `NSWindow.sharingType = .none` / Wayland Layer-Shell) overlay featuring the animated glowing blue cloud cursor, dark `"Working ■"` status pill, and real-time type-on dark response bubbles with a live streaming dot (`●`).
-- **Background by Default + Ask-to-Escalate Foreground:** Launches in **Background Mode** via embedded `cua-driver` (Windows UIA/UWP/CDP, Linux AT-SPI/X11/Wayland, macOS AX) so your physical mouse stays free. Whenever a target surface requires foreground input (`background_unavailable`), Skyfall asks you right beside the cursor (`Cancel` / `Allow Once` / `Allow for Task`).
-- **Universal `vendor:model` Providers + First-Class Antigravity:**
-  - `antigravity:<model>` — Persistent warm `agy acp` (Agent Client Protocol) reusing your cached Google Antigravity sign-in (no API key).
-  - `antigravity-sdk:<model>` — Official `google-antigravity` Python SDK (Gemini API, Vertex, or local LiteRT Gemma 4).
-  - `gemini-live:<model>` & `openai-realtime:<model>` — Full-duplex live voice + continuous screen streaming.
-  - `openai:`, `anthropic:`, `gemini:`, `openrouter:`, `deepseek:`, `chatgpt:` (Codex CLI), `ollama:`, `lmstudio:`, `vllm:`, `openai-compatible:`, and `fake:demo` (offline test mode).
-- **4-Tier Ultra-Low-Latency Pipeline:**
-  - **Tier 0 (<25 ms):** Instant local command grammar (`scroll down`, `next tab`, `zoom in`, `open downloads`, `click`, `again`) — zero LLM calls.
-  - **Tier 1:** Cached UIA / AT-SPI / AX element tokens (`#N`) + Set-of-Mark (`show numbers`).
-  - **Tier 2:** Always-warm `ChangeGate` continuous screen ring buffer + streaming line-by-line DSL execution + parallel safety/decision gate.
-  - **Tier 3:** Full-duplex Gemini Live / OpenAI Realtime + speculative local ONNX STT (`parakeet:v3` / `whisper`) & local `Kokoro-82M` / `Cartesia Sonic` TTS.
+1. Download a base installer from [the latest release](https://github.com/hassanradwannn/skyfall/releases/latest). Choose `.exe` or `.msi` on Windows, `.AppImage` or `.deb` on Linux, or `.dmg` on macOS.
+2. Open Skyfall and finish setup. Choose a provider and microphone in Settings. Antigravity can use the sign-in from your `agy` CLI. Use **Demo** to try the interface offline.
+3. Open the command bar, type a request, or select the microphone. Use **Stop** or press **Esc twice** to cancel. Global shortcuts depend on your desktop session and the permissions you grant to Skyfall.
+4. Get future builds from **Check for Updates** in the tray or the update controls in Settings. Supported installations use the smaller update capsules automatically.
+
+## What you can do
+
+- In **Drive**, Skyfall visibly moves the cursor between actions. In **Background**, it uses supported background controls and can ask before switching to foreground input. **Guide** draws read-only instructions.
+- A vision model sees the active display, including visible controls without accessibility entries. Skyfall can batch consecutive actions from that screenshot, check their targets, and re-observe when a step fails or changes the screen.
+- When a verified app window opens on another display, Skyfall follows it. It can then locate a unique named control in the current window, or take a fresh screenshot when another decision is needed.
+- Bundled offline speech models support voice input and optional spoken replies. The chosen provider receives the text and screen context it needs for planning. Text-only models can use local screen text and accessibility observations.
+
+Skyfall builds on [Freefall](https://github.com/walidboulanouar/freefall), [OpenSky](https://github.com/saadkamal/opensky), and [Cua Driver](https://github.com/trycua/cua). See the [license](LICENSE).
 
 ## Custom ACP and text-only models
 
@@ -32,19 +33,19 @@ External agents (Antigravity, Claude Code, Codex, Cursor, Hermes, etc.) can opti
 - **Setup:** Use stdio (`skyfall-brain mcp`) on demand, or opt in to the loopback-only Bearer-authenticated HTTP endpoint (`http://127.0.0.1:8767/mcp`, off by default) under **Settings → Agents / MCP**.
 - **Portable Agent Skill:** Drop [`skills/skyfall-computer-use/SKILL.md`](skills/skyfall-computer-use/SKILL.md) into any agent's skills directory (or click **Copy Agent Skill** in Settings).
 
-## Keyboard Shortcuts
+## Default keyboard shortcuts
 
 | Shortcut (Win/Linux · macOS) | Action |
 | :--- | :--- |
-| `Ctrl+Space` · `⌃Space` | Tap = toggle Command Bar · Hold = Push-to-Talk |
-| `Ctrl+D` · `⌘D` | Toggle Live Voice/Screen Mode |
+| `Ctrl+Space` · `⌃Space` | Open or hide the command bar |
+| `Ctrl+Shift+L` · `⌃⇧L` | Start or stop listening |
 | `Ctrl+Shift+M` · `⌃⇧M` | Toggle Background Mode ↔ Visible Drive Mode |
 | `Ctrl+Shift+G` · `⌃⇧G` | Toggle Guide Mode (draws arrows/circles, never clicks) |
-| `Ctrl+Shift+N` · `⌃⇧N` | Show Control Numbers (Set-of-Mark) |
-| `Esc` (single) | Silence speech / clear bubble & Guide ink |
-| `Esc` × 2 (within 1 s) | Hard OS-level emergency kill switch |
+| `Esc` × 2 | Abort current work, including work from an external agent |
 
-## Quick Start
+## Build from source
+
+Use Python 3.12 with `uv`, Node.js 22, and a stable Rust toolchain. The [CI workflow](.github/workflows/ci.yml) lists the native dependencies by platform.
 
 ### 1. Python Brain
 ```bash

@@ -24,6 +24,7 @@ class Command:
         """True if this command mutates OS input/app state (blocked in Guide mode)."""
         return self.op in {
             "click",
+            "click_label",
             "double",
             "drag",
             "scroll",
@@ -82,6 +83,9 @@ def parse_line(raw_line: str) -> Command | None:
                 if r.lower().startswith("x") and r[1:].isdigit():
                     count = max(1, min(3, int(r[1:])))
             return Command("click", {"x": x, "y": y, "button": button, "count": count}, raw=line)
+
+    elif op == "click_label" and len(rest) == 1 and rest[0].strip():
+        return Command("click_label", {"label": rest[0].strip()}, raw=line)
 
     elif op == "double" and len(rest) >= 2:
         x, y = _parse_int(rest[0]), _parse_int(rest[1])

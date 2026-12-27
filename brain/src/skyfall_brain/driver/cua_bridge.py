@@ -546,12 +546,14 @@ class CuaDriverBridge:
         rid = self._next_id
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
-        await self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
         try:
             async with asyncio.timeout(timeout):
+                await self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
                 msg = await fut
         finally:
             self._pending.pop(rid, None)
+            if not fut.done():
+                fut.cancel()
         if "error" in msg:
             raise RuntimeError(str(msg["error"]))
         return msg.get("result") or {}

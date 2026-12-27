@@ -44,4 +44,10 @@ jobs:
           npm run build
       - name: Check Rust Tauri Host
         working-directory: apps/desktop/src-tauri
-        run: cargo check
+        run: cargo check --locked --tests
+      - name: Verify Linux launcher migration
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop/src-tauri
+        run: |
+          rustc --test src/linux_launcher.rs -o "$RUNNER_TEMP/skyfall-launcher-tests"
+          "$RUNNER_TEMP/skyfall-launcher-tests"

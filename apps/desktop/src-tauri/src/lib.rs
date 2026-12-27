@@ -2,6 +2,8 @@ mod autostart;
 mod brain_sidecar;
 mod update_install;
 mod overlay_platform;
+#[cfg(target_os = "linux")]
+mod linux_launcher;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,14 @@ struct BrainState {
     current_mode: Mutex<String>,
     last_listen_toggle: Mutex<Option<std::time::Instant>>,
     voice_listening: Mutex<bool>,
+    work_bar: Mutex<WorkBar>,
+}
+
+#[derive(Default)]
+struct WorkBar {
+    anchor: Option<(i32, i32)>,
+    working: bool,
+    auto_shown: bool,
 }
 
 fn default_toggle_listen() -> String {
@@ -436,6 +446,50 @@ fn focus_main_window(app: &AppHandle, focus: bool) {
     }
 }
 
+fn update_work_bar(app: &AppHandle, anchor: Option<(i32, i32)>, working: Option<bool>) {
+    let changed = if let Ok(mut bar) = app.state::<BrainState>().work_bar.lock() {
+        let next_anchor = anchor.or(bar.anchor);
+        let next_working = working.unwrap_or(bar.working);
+        let changed = bar.working != next_working || (next_working && bar.anchor != next_anchor);
+        bar.anchor = next_anchor;
+        bar.working = next_working;
+        changed
+    } else {
+        false
+    };
+    if !changed {
+        return;
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let window = win.clone();
+        let owner = app.clone();
+        let _ = win.run_on_main_thread(move || {
+            let state = owner.state::<BrainState>();
+            let Ok(mut bar) = state.work_bar.lock() else { return };
+            if !bar.working {
+                if std::mem::take(&mut bar.auto_shown) && !window.is_focused().unwrap_or(false) {
+                    let _ = window.hide();
+                }
+                return;
+            }
+            if let Some(monitor) = find_monitor_for_point(&window, bar.anchor) {
+                let origin = monitor.position();
+                let width = window.outer_size().map(|size| size.width as i32).unwrap_or(420);
+                let x = origin.x + ((monitor.size().width as i32 - width) / 2).max(0);
+                let top = if cfg!(target_os = "windows") { 18.0 } else { 40.0 };
+                let y = origin.y + (top * monitor.scale_factor()).round() as i32;
+                let _ = window.set_position(PhysicalPosition::new(x, y));
+            }
+            if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+                bar.auto_shown = true;
+                let _ = window.unminimize();
+                let _ = window.show();
+            }
+            let _ = window.set_always_on_top(true);
+        });
+    }
+}
+
 fn emit_to_main(app: &AppHandle, event: &str) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.emit(event, ());
@@ -625,10 +679,10 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                                         "cursor.move"
                                         | "cursor.click_fx"
                                         | "guide.draw"
-                                        | "guide.demo"
-                                        | "monitor.active" => {
+                                        | "guide.demo" => {
                                             ensure_overlay_visible_sized(&app, pt);
                                         }
+                                        "monitor.active" => update_work_bar(&app, pt, None),
                                         "bubble.stream"
                                         | "bubble.transcript"
                                         | "som.numbers" => {
@@ -639,6 +693,7 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                                                 .and_then(|d| d.get("state"))
                                                 .and_then(|s| s.as_str())
                                                 .unwrap_or("idle");
+                                            update_work_bar(&app, None, Some(matches!(st, "thinking" | "working" | "waiting" | "paused")));
                                             if st != "idle" {
                                                 ensure_overlay_visible_sized(&app, None);
                                             }
@@ -655,16 +710,8 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                                                 ensure_overlay_visible_sized(&app, None);
                                             }
                                         }
-                                        "voice.level" => {
-                                            if let Some(lvl) = val
-                                                .get("data")
-                                                .and_then(|d| d.get("level"))
-                                                .and_then(|v| v.as_f64())
-                                            {
-                                                let _ = app.emit("skyfall://mic-level", lvl);
-                                            }
-                                        }
                                         "ui.hide_bar" => {
+                                            update_work_bar(&app, None, Some(false));
                                             if let Ok(mut guard) = app.state::<BrainState>().voice_listening.lock() {
                                                 *guard = false;
                                             }
@@ -682,6 +729,7 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                     }
 
                     writer.abort();
+                    update_work_bar(&app, None, Some(false));
                     if let Ok(mut guard) = app.state::<BrainState>().tx.lock() {
                         *guard = None;
                     }
@@ -752,10 +800,12 @@ fn spawn_single_instance_listener(app: AppHandle, listener: TcpListener) {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             if let Ok(mut conn) = stream {
-                let mut buf = [0u8; 32];
-                let _ = conn.read(&mut buf);
-                focus_main_window(&app, true);
-                emit_to_main(&app, "skyfall://focus-bar");
+                let _ = conn.set_read_timeout(Some(Duration::from_millis(220)));
+                let mut command = [0u8; 5];
+                if conn.read_exact(&mut command).is_ok() && &command == b"SHOW\n" {
+                    focus_main_window(&app, true);
+                    emit_to_main(&app, "skyfall://focus-bar");
+                }
             }
         }
     });
@@ -763,6 +813,10 @@ fn spawn_single_instance_listener(app: AppHandle, listener: TcpListener) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    if let Err(err) = linux_launcher::migrate_installed_launcher() {
+        eprintln!("Skyfall could not refresh its source-install launcher: {err}");
+    }
     let port: u16 = std::env::var("SKYFALL_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -793,6 +847,7 @@ pub fn run() {
             current_mode: Mutex::new("drive".into()),
             last_listen_toggle: Mutex::new(None),
             voice_listening: Mutex::new(false),
+            work_bar: Mutex::new(WorkBar::default()),
         })
         .setup(move |app| {
             if let Ok(mut guard) = listener_slot.lock() {

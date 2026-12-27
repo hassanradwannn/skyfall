@@ -153,9 +153,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "skyfall_act",
         "description": (
-            "Direct Computer-Use execution: run one or an atomic batch of Skyfall DSL actions through "
-            "Skyfall's cua-driver and animated Cloud Cursor. All coordinates use 0..1000 on the active monitor. "
-            "Supported lines: `click X Y [left|right|middle]`, `double X Y`, `move X Y`, `drag X1 Y1 X2 Y2`, "
+            "Run an ordered batch of Skyfall DSL actions through the animated cursor. The first failure stops the batch. "
+            "Batch consecutive visible targets, binding pixel coordinates to the current observation. "
+            "Supported lines: `click X Y [left|right|middle]`, `click_label \"exact label\"`, `double X Y`, `move X Y`, `drag X1 Y1 X2 Y2`, "
             "`scroll X Y DX DY`, `zoom in [STEPS] [X Y]`, `zoom out [STEPS] [X Y]`, `zoom reset [X Y]`, "
             "`type \"text\"`, `press KEY[+KEY]`, `press #N`, `type #N \"text\"`, `open \"App or URL\"`, "
             "`monitor N`, `wait MS`."
@@ -167,6 +167,10 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Ordered list of Skyfall DSL action lines to execute.",
+                },
+                "observation_id": {
+                    "type": "string",
+                    "description": "ID returned by the screenshot used to choose this batch's pixel coordinates.",
                 },
                 "mode": {
                     "type": "string",
@@ -454,6 +458,7 @@ async def dispatch_mcp_tool(loop: Any, name: str, args: dict[str, Any]) -> dict[
                 observe_after=bool(args.get("observe_after", False)),
                 high_res=bool(args.get("high_res", False)),
                 include_grid=bool(args.get("include_grid", True)),
+                observation_id=str(args["observation_id"]) if args.get("observation_id") else None,
             )
             return _pack_tool_result(res, is_error=not res.get("ok", False))
 
@@ -731,7 +736,12 @@ async def _call_brain_control(control_url: str, name: str, args: dict[str, Any])
     """Forward one MCP `tools/call` to the running Skyfall Brain's `/v1/control` socket."""
     req_id = uuid.uuid4().hex[:10]
     try:
-        async with websockets.connect(control_url, max_size=16 * 1024 * 1024, open_timeout=5.0) as ws:
+        timeout = 5.0 if name in ("skyfall_status", "skyfall_stop", "skyfall_steer") else 60.0
+        if name == "skyfall_do" and args.get("wait", True):
+            timeout = max(1.0, min(900.0, float(args.get("timeout_seconds") or 300.0))) + 10.0
+        async with asyncio.timeout(timeout), websockets.connect(
+            control_url, max_size=16 * 1024 * 1024, open_timeout=5.0, close_timeout=0.5,
+        ) as ws:
             await ws.send(
                 json.dumps(
                     {"type": "mcp.call", "id": req_id, "name": name, "arguments": args},
@@ -747,6 +757,11 @@ async def _call_brain_control(control_url: str, name: str, args: dict[str, Any])
                     if isinstance(res, dict):
                         return res
                     return _pack_tool_result({"ok": False, "error": "Malformed response from Skyfall Brain."}, is_error=True)
+    except TimeoutError:
+        return _pack_tool_result(
+            {"ok": False, "error": "Skyfall did not reply before the deadline. Check status before retrying."},
+            is_error=True,
+        )
     except OSError:
         return _pack_tool_result(
             {
@@ -771,20 +786,22 @@ async def run_mcp_stdio(cfg: Config, *, control_url: str | None = None) -> None:
     async def _call(tname: str, targs: dict[str, Any]) -> dict[str, Any]:
         return await _call_brain_control(url, tname, targs)
 
-    while True:
-        line = await asyncio.to_thread(sys.stdin.readline)
-        if not line:
-            break
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(req, dict):
-            continue
+    async def respond(req: dict[str, Any]) -> None:
         resp = await handle_mcp_jsonrpc(req, call_tool=_call)
         if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+            async with write_lock:
+                await asyncio.to_thread(write_response, resp)
+
+    def write_response(resp: dict[str, Any]) -> None:
+        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+    write_lock = asyncio.Lock()
+    async with asyncio.TaskGroup() as replies:
+        while line := await asyncio.to_thread(sys.stdin.readline):
+            try:
+                req = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(req, dict):
+                replies.create_task(respond(req))

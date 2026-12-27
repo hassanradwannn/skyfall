@@ -246,7 +246,7 @@ class SkyfallUpdater:
     """Manages automatic background checks, manual checks, and internal updates."""
 
     def __init__(self) -> None:
-        self.repo_root = None if os.environ.get("APPIMAGE") else locate_repo_root()
+        self.repo_root = None if os.environ.get("APPIMAGE") or getattr(sys, "frozen", False) else locate_repo_root()
         desktop = os.environ.get("SKYFALL_UPDATE_BIN")
         if self.repo_root and desktop and not os.environ.get("SKYFALL_REPO_DIR"):
             target_dir = (self.repo_root / "apps" / "desktop" / "src-tauri" / "target").resolve()
@@ -372,7 +372,8 @@ class SkyfallUpdater:
                     plan = await self._apply_source_update(self.repo_root, step)
                 else:
                     plan = await self._apply_release_update(step)
-                await self._ensure_or_update_cua_driver(step)
+                if plan.kind not in {"capsule_win", "capsule_linux", "capsule_macos", "appimage"}:
+                    await self._ensure_or_update_cua_driver(step)
                 write_pending(plan)
                 (update_dir() / "handoff-error.txt").unlink(missing_ok=True)
                 if self.repo_root:
@@ -491,7 +492,7 @@ class SkyfallUpdater:
         marker.touch()
         try:
             await step("Updating the source checkout…")
-            await self._run_step_cmd(["git", "reset", "--hard", "origin/main"], repo, timeout=45.0)
+            await self._run_step_cmd(["git", "merge", "--ff-only", "origin/main"], repo, timeout=45.0)
         except Exception:
             if not pending_rebuild:
                 marker.unlink(missing_ok=True)

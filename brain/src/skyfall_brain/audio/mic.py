@@ -629,6 +629,7 @@ class MicRecorder:
         self,
         *,
         on_level: LevelCallback | None = None,
+        on_pause: Callable[[bytes, int], None] | None = None,
         max_seconds: float = 15.0,
         silence_seconds: float = 1.15,
         no_speech_timeout: float = 8.0,
@@ -649,6 +650,7 @@ class MicRecorder:
                 return await self._record_subprocess(
                     backend,
                     on_level=on_level,
+                    on_pause=on_pause,
                     max_seconds=max_seconds,
                     silence_seconds=silence_seconds,
                     no_speech_timeout=no_speech_timeout,
@@ -658,6 +660,7 @@ class MicRecorder:
                 )
             return await self._record_sounddevice(
                 on_level=on_level,
+                on_pause=on_pause,
                 max_seconds=max_seconds,
                 silence_seconds=silence_seconds,
                 no_speech_timeout=no_speech_timeout,
@@ -688,6 +691,7 @@ class MicRecorder:
         backend: str,
         *,
         on_level: LevelCallback | None,
+        on_pause: Callable[[bytes, int], None] | None = None,
         max_seconds: float,
         silence_seconds: float,
         no_speech_timeout: float,
@@ -739,6 +743,7 @@ class MicRecorder:
         speech_ms = 0.0
         noise_floor = min(0.001, speech_threshold * 0.25)
         last_voice_at = started_at
+        preview_sent = False
 
         while not self._stop_event.is_set():
             now = time.monotonic()
@@ -761,6 +766,9 @@ class MicRecorder:
             # Never absorb voice-level frames (>= 0.010) into noise_floor; cap noise_floor <= 0.015.
             adaptive_thresh = max(speech_threshold, min(0.05, noise_floor * 2.5 + 0.003))
             if rms >= adaptive_thresh:
+                if on_pause and preview_sent:
+                    on_pause(b"", SAMPLE_RATE)
+                    preview_sent = False
                 if not speech_started:
                     speech_started = True
                     for _ms, prev_chunk in pre_roll:
@@ -783,8 +791,13 @@ class MicRecorder:
                         pre_roll_ms -= old_ms
                 if not heard_speech and rms < 0.010:
                     noise_floor = min(0.015, noise_floor * 0.90 + rms * 0.10)
-                elif heard_speech and (now - last_voice_at >= silence_seconds):
-                    break
+                elif heard_speech:
+                    quiet_for = now - last_voice_at
+                    if quiet_for >= silence_seconds:
+                        break
+                    if on_pause and not preview_sent and quiet_for >= 0.70:
+                        on_pause(bytes(speech_buf), SAMPLE_RATE)
+                        preview_sent = True
 
         if require_speech and not heard_speech:
             return b""
@@ -797,6 +810,7 @@ class MicRecorder:
         self,
         *,
         on_level: LevelCallback | None,
+        on_pause: Callable[[bytes, int], None] | None = None,
         max_seconds: float,
         silence_seconds: float,
         no_speech_timeout: float,
@@ -962,6 +976,7 @@ class MicRecorder:
             speech_ms = 0.0
             noise_floor = min(0.001, speech_threshold * 0.25)
             last_voice_at = started_at
+            preview_sent = False
             total_raw_bytes = 0
             switched_fallback = False
 
@@ -1026,6 +1041,9 @@ class MicRecorder:
                 # Never absorb speech-level frames (>= 0.010) into noise_floor; cap noise_floor <= 0.015.
                 adaptive_thresh = max(speech_threshold, min(0.05, noise_floor * 2.5 + 0.003))
                 if rms >= adaptive_thresh:
+                    if on_pause and preview_sent:
+                        on_pause(b"", capture_rate)
+                        preview_sent = False
                     if not speech_started:
                         speech_started = True
                         for _ms, prev_chunk in pre_roll:
@@ -1048,8 +1066,13 @@ class MicRecorder:
                             pre_roll_ms -= old_ms
                     if not heard_speech and rms < 0.010:
                         noise_floor = min(0.015, noise_floor * 0.90 + rms * 0.10)
-                    elif heard_speech and (now - last_voice_at >= silence_seconds):
-                        break
+                    elif heard_speech:
+                        quiet_for = now - last_voice_at
+                        if quiet_for >= silence_seconds:
+                            break
+                        if on_pause and not preview_sent and quiet_for >= 0.70:
+                            on_pause(bytes(speech_buf), capture_rate)
+                            preview_sent = True
         finally:
             await _run_pa_async(_close_stream_sync, stream_obj)
             _ACTIVE_SD_STREAMS = max(0, _ACTIVE_SD_STREAMS - 1)
