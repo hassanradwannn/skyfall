@@ -355,6 +355,7 @@ class CuaDriverBridge:
         self._tool_props: dict[str, set[str]] = {}
         self.elements: dict[int, ElementInfo] = {}
         self.windows: list[dict[str, Any]] = []
+        self.bar_bounds: tuple[int, int, int, int] | None = None
         self.screen_width: int = 1920
         self.screen_height: int = 1080
         self.scale_factor: float = 1.0
@@ -685,6 +686,20 @@ class CuaDriverBridge:
                 return self.windows
             sc = wins.get("structuredContent") or {}
             raw_list = sc.get("windows") or []
+            self.bar_bounds = None
+            for win in raw_list:
+                if not isinstance(win, dict) or not desktop_focus.on_screen(win):
+                    continue
+                app = str(win.get("app_name") or "").strip().casefold()
+                if "skyfall" not in app or str(win.get("title") or "").strip().casefold() != "skyfall":
+                    continue
+                scaled = self._scale_macos_window(win)
+                bounds = scaled.get("bounds") or scaled
+                width, height = int(bounds.get("width") or 0), int(bounds.get("height") or 0)
+                if width > 0 and 0 < height <= 192:
+                    x, y = int(bounds.get("x") or 0), int(bounds.get("y") or 0)
+                    self.bar_bounds = (x, y, x + width, y + height)
+                    break
             filtered = [
                 self._scale_macos_window(w)
                 for w in raw_list

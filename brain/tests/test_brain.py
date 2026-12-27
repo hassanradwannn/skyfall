@@ -767,7 +767,7 @@ def test_multimonitor_switch_and_negative_x_click(monkeypatch):
     ]
     captured_monitors: list[int] = []
 
-    def _fake_capture(_max=1920, monitor=None):
+    def _fake_capture(_max=1920, monitor=None, **_kw):
         captured_monitors.append(monitor.index if monitor else 1)
         return None
 

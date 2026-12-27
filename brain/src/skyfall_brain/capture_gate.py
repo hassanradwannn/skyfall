@@ -70,6 +70,12 @@ def frame_luma_thumb(img: Image.Image, size: tuple[int, int] = THUMB_SIZE) -> Im
     return img.convert("L").resize(size, Image.Resampling.BILINEAR)
 
 
+def frame_watch_thumb(img: Image.Image) -> Image.Image:
+    """Keep small controls visible at one cell per eight pixels, up to a bounded size."""
+    edge = min(480, max(1, round(max(img.size) / 8)))
+    return frame_luma_thumb(img, fit_size(*img.size, max_edge=edge))
+
+
 def luma_thumb_diff(a: Image.Image | None, b: Image.Image | None) -> float:
     """Return mean pixel luma difference (0..255) between two thumbnails."""
     if a is None or b is None:

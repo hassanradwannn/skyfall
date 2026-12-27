@@ -23,6 +23,10 @@ import {
 } from "../shared/protocol";
 
 type ViewMode = "bar" | "settings" | "onboarding";
+type Activity = { state: CursorState; label: string };
+
+const IDLE_ACTIVITY: Activity = { state: "idle", label: "" };
+const BUSY_STATES = new Set<CursorState>(["working", "thinking", "waiting", "paused"]);
 
 const INITIAL_SETTINGS: SkyfallSettings = {
   onboarded: false,
@@ -61,8 +65,7 @@ export const BarApp: React.FC = () => {
   const [voiceStatus, setVoiceStatus] = useState("");
   const [heardText, setHeardText] = useState("");
   const [micLevel, setMicLevel] = useState(0);
-  const [cursorState, setCursorState] = useState<CursorState>("idle");
-  const [activityLabel, setActivityLabel] = useState("");
+  const [activity, setActivity] = useState<Activity>(IDLE_ACTIVITY);
   const [lastClock, setLastClock] = useState<ClockTelemetry | null>(null);
   const [voiceModelProgress, setVoiceModelProgress] = useState<{ active: boolean; message: string }>({
     active: false,
@@ -73,7 +76,7 @@ export const BarApp: React.FC = () => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<any>(null);
   const listeningRef = useRef(false);
-  const cursorStateRef = useRef<CursorState>("idle");
+  const activityRef = useRef<Activity>(IDLE_ACTIVITY);
   const connectedRef = useRef(false);
   const diagnosticsRef = useRef<DiagnosticsState | null>(null);
   const pendingPatchesRef = useRef<Record<string, unknown>[]>([]);
@@ -87,9 +90,14 @@ export const BarApp: React.FC = () => {
     listeningRef.current = listening;
   }, [listening]);
 
-  useEffect(() => {
-    cursorStateRef.current = cursorState;
-  }, [cursorState]);
+  const applyActivity = (data: Record<string, unknown>) => {
+    const next = {
+      state: (data.state as CursorState) || "idle",
+      label: String(data.label || ""),
+    } satisfies Activity;
+    activityRef.current = next;
+    setActivity(next);
+  };
 
   useEffect(() => {
     connectedRef.current = connected;
@@ -177,25 +185,23 @@ export const BarApp: React.FC = () => {
           setModelCatalogs((prev) => ({ ...prev, [cat.vendor]: cat }));
         }
       } else if (msg.type === "task.status") {
-        setSettings((prev) => ({
-          ...prev,
-          mode: (d.mode as ExecutionMode) || prev.mode,
-          provider: (d.provider as string) || prev.provider,
-        }));
+        if (d.activity && typeof d.activity === "object") {
+          applyActivity(d.activity as Record<string, unknown>);
+        }
+        if (d.mode || d.provider) {
+          setSettings((prev) => ({
+            ...prev,
+            mode: (d.mode as ExecutionMode) || prev.mode,
+            provider: (d.provider as string) || prev.provider,
+          }));
+        }
       } else if (msg.type === "telemetry.clock") {
         setLastClock(d as unknown as ClockTelemetry);
       } else if (msg.type === "learning.state") {
         setLesson(d.active ? { guided: Boolean(d.guided), steps: Number(d.steps) || 0,
                                 unresolved: Number(d.unresolved) || 0 } : null);
       } else if (msg.type === "cursor.state") {
-        const st = (d.state as CursorState) || "idle";
-        setCursorState(st);
-        setActivityLabel(String(d.label || ""));
-        if (st === "done") {
-          window.setTimeout(() => {
-            setCursorState((cur) => (cur === "done" ? "idle" : cur));
-          }, 2600);
-        }
+        applyActivity(d);
       } else if (msg.type === "voice.listening") {
         const active = Boolean(d.active);
         setListening(active);
@@ -244,6 +250,8 @@ export const BarApp: React.FC = () => {
           invoke("send_brain_event", { eventType: "settings.update", data: patch }).catch(() => {});
         }
         invoke("send_brain_event", { eventType: "session.sync", data: {} }).catch(() => {});
+      } else {
+        applyActivity(IDLE_ACTIVITY);
       }
     });
 
@@ -295,7 +303,7 @@ export const BarApp: React.FC = () => {
     const unlistenVoiceIntent = listen<boolean>("skyfall://voice-intent", (ev) => {
       const wantListen = Boolean(ev.payload);
       if (wantListen) {
-        const busy = cursorStateRef.current === "working" || cursorStateRef.current === "thinking";
+        const busy = BUSY_STATES.has(activityRef.current.state);
         setView("bar");
         setListening(true);
         setHeardText("");
@@ -312,8 +320,7 @@ export const BarApp: React.FC = () => {
       setVoiceStatus("");
       setHeardText("");
       setMicLevel(0);
-      setCursorState("idle");
-      setActivityLabel("");
+      applyActivity(IDLE_ACTIVITY);
     });
 
     return () => {
@@ -353,7 +360,7 @@ export const BarApp: React.FC = () => {
     if (!text) return;
     // If idle and listening, close idle mic before sending typed command;
     // while working, keep concurrent voice-steering mic open so user can steer by voice OR typing!
-    const currentlyWorking = cursorState === "working" || cursorState === "thinking";
+    const currentlyWorking = BUSY_STATES.has(activityRef.current.state);
     if (listeningRef.current && !currentlyWorking) stopVoice();
     setHeardText("");
     if (!textOverride) setInput("");
@@ -371,8 +378,7 @@ export const BarApp: React.FC = () => {
     stopVoice();
     setHeardText("");
     setVoiceStatus("");
-    setCursorState("idle");
-    setActivityLabel("");
+    applyActivity(IDLE_ACTIVITY);
     await invoke("send_brain_event", {
       eventType: "input.cancel",
       data: { reason },
@@ -386,7 +392,7 @@ export const BarApp: React.FC = () => {
       window.setTimeout(() => setVoiceStatus((cur) => (cur === "Connecting to Brain…" ? "" : cur)), 2500);
       return;
     }
-    const busy = cursorStateRef.current === "working" || cursorStateRef.current === "thinking";
+    const busy = BUSY_STATES.has(activityRef.current.state);
     setListening(true);
     setHeardText("");
     setVoiceStatus(reason ? "Say Allow or Cancel…" : busy ? "Listening to steer…" : "Listening…");
@@ -560,7 +566,7 @@ export const BarApp: React.FC = () => {
     }
     return "";
   })();
-  const isWorking = ["working", "thinking", "waiting", "paused"].includes(cursorState);
+  const isWorking = BUSY_STATES.has(activity.state);
 
   return (
     <div
@@ -612,9 +618,9 @@ export const BarApp: React.FC = () => {
       </form>
 
       {isWorking ? (
-        <span className="sf-bar-pill sf-bar-pill-working" data-tauri-drag-region>
+        <span className="sf-bar-pill sf-bar-pill-working" role="status" data-tauri-drag-region>
           <Loader2 size={11} className="sf-spin" />
-          <span>{activityLabel || (cursorState === "thinking" ? "Thinking" : "Working")}</span>
+          <span>{activity.label || (activity.state === "thinking" ? "Thinking" : "Working")}</span>
         </span>
       ) : listening ? (
         <span className="sf-bar-pill sf-bar-pill-listening" data-tauri-drag-region>

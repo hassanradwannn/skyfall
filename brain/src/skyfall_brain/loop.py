@@ -18,7 +18,10 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
+
+if TYPE_CHECKING:
+    from PIL.Image import Image
 
 from .audio.tts import SpeechSynthesizer
 from .capture import (
@@ -237,7 +240,8 @@ class SkyfallLoop:
         memory: LocalMemory | None = None,
     ) -> None:
         self.config = config
-        self.emit = emit
+        self._send_event = emit
+        self._cursor_activity = {"state": CursorState.IDLE.value, "label": ""}
         self.driver = driver
         self.frames = frames
         self.instant = InstantMatcher()
@@ -288,6 +292,15 @@ class SkyfallLoop:
     @property
     def active_task(self) -> asyncio.Task[Any] | None:
         return self._active_task
+
+    @property
+    def cursor_activity(self) -> dict[str, str]:
+        return self._cursor_activity.copy()
+
+    async def emit(self, event_type: str, data: dict[str, Any]) -> None:
+        if event_type == "cursor.state":
+            self._cursor_activity = {"state": data["state"], "label": data.get("label", "")}
+        await self._send_event(event_type, data)
 
     @property
     def is_busy(self) -> bool:
@@ -1077,7 +1090,7 @@ class SkyfallLoop:
         frame_coro = (
             asyncio.sleep(0, result=prefetched_frame)
             if prefetched_frame is not None
-            else asyncio.to_thread(capture_frame_now, max_edge, active_mon)
+            else asyncio.to_thread(capture_frame_now, max_edge, active_mon, retain_watch_thumb=True)
         )
         win_coro = (
             asyncio.sleep(0, result=prefetched_windows)
@@ -1270,11 +1283,11 @@ class SkyfallLoop:
                         "center_y": cy,
                     },
                 )
+        await self.emit("cursor.state", {"state": CursorState.THINKING.value, "label": "Thinking"})
         latest_frame, windows, elements, monitors, active_mon = await self._observe_screen(
             refresh_ax=False,
             prefetched_windows=prefetched_wins_t1,
         )
-        await self.emit("cursor.state", {"state": CursorState.THINKING.value, "label": "Thinking"})
         clock.observe_ms = round((time.monotonic() - t_obs) * 1000.0, 2)
 
         primary = "cmd" if self.config.platform == "macos" else "ctrl"
@@ -1347,10 +1360,11 @@ class SkyfallLoop:
         step_idx = 0
 
         await self._select_monitor(active_mon)
-        await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
         try:
             while not self._cancel_event.is_set():
                 step_idx += 1
+                if self._cursor_activity["state"] != CursorState.THINKING:
+                    await self.emit("cursor.state", {"state": CursorState.THINKING.value, "label": "Thinking"})
 
                 # Build bounded message list:
                 #   [system, *last_5_session_turns, pinned_goal_if_trimmed, *last_5_steps, current_user_msg]
@@ -1434,6 +1448,8 @@ class SkyfallLoop:
                         say_txt = str(cmd.args.get("text") or "").strip()
                         if say_txt:
                             all_turn_says.append(say_txt)
+                    elif cmd.op != "wait_change" and self._cursor_activity["state"] != CursorState.WORKING:
+                        await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
                     # Inside a multi-action batch, give clicked web/Electron/WebView inputs ~90ms
                     # to finish acquiring focus before sending keystrokes!
                     if prev_op in ("click", "click_label", "double", "press_el") and cmd.op in ("type", "type_el", "press"):
@@ -1453,6 +1469,10 @@ class SkyfallLoop:
                         outcome = await self._click_label(
                             cmd, monitors, origin,
                             follow_pending_dialog=prev_op in ("open", "click", "click_label", "double", "press", "press_el"),
+                        )
+                    elif cmd.op == "wait_change" and not prev_op and observation is not None:
+                        outcome = await self._dispatch_command(
+                            cmd, active_mon=active_mon, monitors=monitors, observed_thumb=observation[1].watch_thumb,
                         )
                     else:
                         error = await self._verify_coordinates(
@@ -1482,6 +1502,8 @@ class SkyfallLoop:
                     if cmd.op in ("wait", "wait_change"):
                         wait_prefetched_frame = outcome.prefetched_frame
                         wait_woke_on_change = outcome.woke_on_change
+                        if cmd.op == "wait_change" and outcome.woke_on_change:
+                            await self.emit("cursor.state", {"state": CursorState.THINKING.value, "label": "Thinking"})
                     elif cmd.is_acting:
                         wait_prefetched_frame = None
                         wait_woke_on_change = False
@@ -1949,6 +1971,7 @@ class SkyfallLoop:
         active_mon: MonitorInfo | None = None,
         monitors: list[MonitorInfo] | None = None,
         raw_pixels: bool = False,
+        observed_thumb: Image | None = None,
     ) -> _DispatchOutcome:
         if self._cancel_event.is_set() or self._step_interrupt.is_set():
             return _DispatchOutcome(ok=False, detail="cancelled")
@@ -2018,7 +2041,10 @@ class SkyfallLoop:
                     wait_for_monitors_change_sync,
                     mon,
                     mons,
+                    observed_thumb=observed_thumb,
+                    bar_bounds=self.driver.bar_bounds if watch_for_change else None,
                     max_edge=DEFAULT_CAPTURE_EDGE,
+                    min_wait_s=0.0 if observed_thumb is not None else 0.25,
                     max_wait_s=wait_s,
                     stable_change_s=0.18 if watch_for_change else 0.0,
                     stop_check=lambda: stopped.is_set() or self._step_interrupt.is_set() or self._cancel_event.is_set(),
@@ -2030,8 +2056,6 @@ class SkyfallLoop:
             elapsed_ms = round((time.monotonic() - t_wait0) * 1000)
             if watch_for_change and not woke:
                 return _DispatchOutcome(ok=False, detail=f"No meaningful screen change after {elapsed_ms}ms.")
-            if watch_for_change:
-                await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
             if woke:
                 if changed_mon is not None and len(mons) > 1 and changed_mon != mon.index:
                     detail_txt = f"Monitor {changed_mon} changed after {elapsed_ms}ms"
@@ -2414,6 +2438,7 @@ class SkyfallLoop:
             }
         return {
             "busy": self.is_busy,
+            "activity": self.cursor_activity,
             "active_source": self._active_source or ("user" if self.is_busy else "idle"),
             "current_goal": self._current_goal if self.is_busy else "",
             "mode": self.mode.value,
@@ -2670,6 +2695,8 @@ class SkyfallLoop:
                     last_op = cmd.op
                     if cmd.op == "wait_change" and outcome.woke_on_change:
                         waited_for_change = True
+                        if observe_after:
+                            await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
                     if outcome.acted:
                         acted_any = True
                         self.driver.invalidate_elements()

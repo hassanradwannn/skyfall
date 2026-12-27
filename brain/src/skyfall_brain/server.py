@@ -431,7 +431,7 @@ async def handle_session(
     await emit("settings.state", redact_settings_for_ui(ui_settings))
     schedule_diagnostics(force=True)
     await emit("updater.state", updater.status.to_dict())
-    await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
+    await loop.emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
 
     def _can_auto_steer_voice() -> bool:
         if not config.listen_for_steers:
@@ -568,7 +568,7 @@ async def handle_session(
                         "voice.listening",
                         {"active": True, "status": status_label, "followup": is_followup},
                     )
-                    await emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
+                    await loop.emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
                     preview: asyncio.Task[str] | None = None
 
                     def on_pause(audio: bytes, sample_rate: int) -> None:
@@ -648,7 +648,7 @@ async def handle_session(
                 voice_session_active = False
                 await emit("voice.listening", {"active": False, "status": ""})
                 if not loop.is_busy:
-                    await emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
+                    await loop.emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
 
         mic_task = asyncio.create_task(_run_native_mic())
 
@@ -766,7 +766,8 @@ async def handle_session(
                 mic.request_stop()
                 approval_mic.request_stop()
             elif mtype == "input.voice.partial":
-                await emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
+                if not loop.is_busy:
+                    await loop.emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
                 if txt := data.get("text"):
                     await emit("bubble.transcript", {"text": str(txt), "final": False})
             elif mtype == "input.voice.final":
@@ -859,6 +860,7 @@ async def handle_session(
                     },
                 )
                 await emit("settings.state", redact_settings_for_ui(cur_ui))
+                await emit("task.status", {"activity": loop.cursor_activity})
                 schedule_diagnostics(force=False)
                 await emit("updater.state", updater.status.to_dict())
             elif mtype == "models.list":

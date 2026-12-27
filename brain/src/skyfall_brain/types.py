@@ -6,7 +6,10 @@ import base64
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+
+if TYPE_CHECKING:
+    from PIL.Image import Image
 
 
 class ExecutionMode(str, Enum):
@@ -47,6 +50,7 @@ class Frame:
     scale_factor: float = 1.0
     target_pid: int | None = None
     target_window_id: int | None = None
+    watch_thumb: Image | None = field(default=None, repr=False, compare=False)
 
     def data_url(self) -> str:
         return "data:image/jpeg;base64," + base64.b64encode(self.jpeg).decode("ascii")

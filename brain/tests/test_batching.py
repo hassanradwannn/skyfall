@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 
 from skyfall_brain import capture, loop as runtime, mcp_server
 from skyfall_brain.capture import MonitorInfo, display_glide_segments
-from skyfall_brain.capture_gate import FrameRingBuffer
+from skyfall_brain.capture_gate import FrameRingBuffer, frame_watch_thumb
 from skyfall_brain.commands import Command
 from skyfall_brain.config import Config
 from skyfall_brain.driver import cua_bridge, desktop_focus
@@ -92,7 +92,7 @@ def icon_frame(display, shift_pause=False):
     draw.rectangle((x + 4, 267, x + 10, 293), fill="black")
     data = io.BytesIO()
     image.save(data, format="JPEG")
-    return Frame(data.getvalue(), *image.size, display_id=str(display))
+    return Frame(data.getvalue(), *image.size, display_id=str(display), watch_thumb=frame_watch_thumb(image))
 
 
 def setup(monkeypatch, replies, *, shifted=False, displays=None):
@@ -274,17 +274,57 @@ def test_screen_watch_detects_small_dimmer_popup_on_another_display(monkeypatch,
     assert 0.4 <= current_time < 0.7
 
 
+@pytest.mark.parametrize(("visible_after", "wake_after"), [(0.0, 0.18), (0.16, 0.48)])
+def test_wait_change_uses_the_observation_and_confirms_at_the_settle_deadline(monkeypatch, visible_after, wake_after):
+    monitor = MonitorInfo(1, 0, 0, 960, 540, True)
+    base = Image.new("RGB", (960, 540), "#252525")
+    bar_changed = base.copy()
+    bar_bounds = (280, 20, 700, 62)
+    ImageDraw.Draw(bar_changed).rectangle((280, 20, 699, 61), fill="#e7e7e7")
+    popup = bar_changed.copy()
+    ImageDraw.Draw(popup).rectangle((220, 190, 283, 215), fill="#808080")
+    current_time = 0.0
+
+    def sleep(seconds):
+        nonlocal current_time
+        current_time += seconds
+
+    monkeypatch.setattr(capture, "time", SimpleNamespace(monotonic=lambda: current_time, sleep=sleep))
+    monkeypatch.setattr(capture, "_grab_pil_sync", lambda _mon: popup if current_time >= visible_after else bar_changed)
+    frame, woke, changed = capture.wait_for_monitors_change_sync(
+        monitor, observed_thumb=frame_watch_thumb(base), bar_bounds=bar_bounds,
+        min_wait_s=0, max_wait_s=0.7, poll_s=0.15, stable_change_s=0.18,
+    )
+
+    assert frame is not None and frame.watch_thumb is not None and woke and changed == monitor.index
+    assert current_time == pytest.approx(wake_after)
+
+
+@pytest.mark.parametrize("act_first", [False, True])
 @pytest.mark.asyncio
-async def test_wait_change_holds_locally_and_reobserves_before_acting(monkeypatch):
-    sky, driver, provider = setup(monkeypatch, ["wait_change 5000\nclick 240 400\n", "click 710 400\ndone\n"])
+async def test_wait_change_holds_locally_and_reobserves_before_acting(monkeypatch, act_first):
+    prefix = "click 240 400\n" if act_first else ""
+    sky, driver, provider = setup(monkeypatch, [prefix + "wait_change 5000\nclick 900 400\n", "click 710 400\ndone\n"])
+    initial_actions = [("click", 240)] if act_first else []
     watching = asyncio.Event()
     changed = threading.Event()
     event_loop = asyncio.get_running_loop()
     fresh = icon_frame(1)
+    planning_states = []
+    stream = provider.stream
+
+    async def record_phase(*args, **kwargs):
+        planning_states.append(sky.cursor_activity["state"])
+        async for piece in stream(*args, **kwargs):
+            yield piece
+
+    monkeypatch.setattr(provider, "stream", record_phase)
 
     def watch(mon, monitors, **options):
         assert options["stable_change_s"] > 0
         assert options["max_wait_s"] == 30.0
+        assert (options["observed_thumb"] is None) == act_first
+        assert options["min_wait_s"] == (0.25 if act_first else 0.0)
         event_loop.call_soon_threadsafe(watching.set)
         assert changed.wait(timeout=2)
         return fresh, True, mon.index
@@ -293,11 +333,13 @@ async def test_wait_change_holds_locally_and_reobserves_before_acting(monkeypatc
     task = asyncio.create_task(sky.handle_utterance("Continue when the screen changes"))
     try:
         await asyncio.wait_for(watching.wait(), 1.0)
-        assert provider.displays == ["1"] and driver.actions == []
+        assert provider.displays == ["1"] and driver.actions == initial_actions
+        assert (await sky.agent_status())["activity"] == {"state": "waiting", "label": "Waiting for change"}
         changed.set()
         await asyncio.wait_for(task, 1.0)
         assert provider.displays == ["1", "1"]
-        assert driver.actions == [("click", 710)]
+        assert planning_states == ["thinking", "thinking"]
+        assert driver.actions == initial_actions + [("click", 710)]
     finally:
         changed.set()
         if not task.done():

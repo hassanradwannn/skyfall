@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import math
 import os
 import shutil
 import subprocess
@@ -18,6 +19,7 @@ import tempfile
 import time
 
 from dataclasses import dataclass
+from typing import Any
 
 from PIL import Image
 
@@ -25,8 +27,8 @@ from .capture_gate import (
     ChangeGate,
     FrameRingBuffer,
     encode_jpeg,
-    fit_size,
     frame_luma_thumb,
+    frame_watch_thumb,
     luma_thumb_change_metrics,
     luma_thumb_diff,
 )
@@ -271,6 +273,7 @@ def capture_frame_now(
     *,
     quality: int = 72,
     coord_grid: bool = True,
+    retain_watch_thumb: bool = False,
 ) -> Frame | None:
     """Synchronous one-shot screen capture of a monitor (1920px default for crisp VLM loops,
     2560px when high-res precision escalation is requested)."""
@@ -278,7 +281,7 @@ def capture_frame_now(
     if img is None:
         return None
     jpeg, w, h = encode_jpeg(img, max_edge, quality, coord_grid=coord_grid)
-    return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0)
+    return Frame(jpeg=jpeg, width=w, height=h, watch_thumb=frame_watch_thumb(img) if retain_watch_thumb else None)
 
 
 def grab_screen_thumb(monitor: MonitorInfo | None = None) -> Image.Image | None:
@@ -325,6 +328,8 @@ def wait_for_monitors_change_sync(
     monitors: list[MonitorInfo] | None = None,
     *,
     baseline_thumbs: dict[int, Image.Image] | None = None,
+    observed_thumb: Image.Image | None = None,
+    bar_bounds: tuple[int, int, int, int] | None = None,
     max_edge: int = 1920,
     quality: int = 72,
     min_wait_s: float = 0.25,
@@ -350,13 +355,6 @@ def wait_for_monitors_change_sync(
     if detailed_watch:
         changed_cells_threshold = max(18, changed_cells_threshold)
 
-    def thumb_for(image: Image.Image) -> Image.Image:
-        if not detailed_watch:
-            return frame_luma_thumb(image)
-        # Preserve small controls across display resolutions without an unbounded comparison.
-        long_edge = min(480, max(1, round(max(image.size) / 8)))
-        return frame_luma_thumb(image, fit_size(*image.size, max_edge=long_edge))
-
     def changed(before: Image.Image, after: Image.Image) -> bool:
         mean, cells = luma_thumb_change_metrics(before, after, pixel_threshold=pixel_threshold)
         return cells >= changed_cells_threshold or mean >= mean_diff_threshold
@@ -377,6 +375,30 @@ def wait_for_monitors_change_sync(
     elif active_mon is not None:
         watch_mons = [active_mon]
     active_idx = active_mon.index if active_mon is not None else (watch_mons[0].index if watch_mons else 1)
+    monitors_by_index = {mon.index: mon for mon in watch_mons}
+
+    def without_bar(thumb: Image.Image, idx: int) -> Image.Image:
+        monitor = monitors_by_index.get(idx)
+        if not detailed_watch or bar_bounds is None or monitor is None:
+            return thumb
+        x1, y1, x2, y2 = bar_bounds
+        scale_x = thumb.width / monitor.phys_width
+        scale_y = thumb.height / monitor.phys_height
+        left = max(0, math.floor((x1 - monitor.phys_left) * scale_x))
+        top = max(0, math.floor((y1 - monitor.phys_top) * scale_y))
+        right = min(thumb.width, math.ceil((x2 - monitor.phys_left) * scale_x))
+        bottom = min(thumb.height, math.ceil((y2 - monitor.phys_top) * scale_y))
+        if left >= right or top >= bottom:
+            return thumb
+        masked = thumb.copy()
+        masked.paste(0, (max(0, left - 1), max(0, top - 1),
+                         min(thumb.width, right + 1), min(thumb.height, bottom + 1)))
+        return masked
+
+    def thumb_for(image: Image.Image, idx: int) -> Image.Image:
+        if detailed_watch:
+            return without_bar(frame_watch_thumb(image), idx)
+        return frame_luma_thumb(image)
 
     sct = None
     if _grab_pil_sync is _DEFAULT_GRAB_PIL_SYNC:
@@ -391,14 +413,16 @@ def wait_for_monitors_change_sync(
     try:
         baselines: dict[int, Image.Image] = dict(baseline_thumbs) if baseline_thumbs is not None else {}
         if baseline_thumbs is None:
+            if detailed_watch and observed_thumb is not None:
+                baselines[active_idx] = without_bar(observed_thumb, active_idx)
             if watch_mons:
-                init_imgs = _grab_monitors_batch(watch_mons, sct)
+                init_imgs = _grab_monitors_batch([mon for mon in watch_mons if mon.index not in baselines], sct)
                 for idx, im in init_imgs.items():
-                    baselines[idx] = thumb_for(im)
-            else:
+                    baselines[idx] = thumb_for(im, idx)
+            elif active_idx not in baselines:
                 im = _grab_pil_sync(active_mon)
                 if im is not None:
-                    baselines[active_idx] = thumb_for(im)
+                    baselines[active_idx] = thumb_for(im, active_idx)
 
         # Headless / no-capture fallback: never exit at 0ms when no baseline screen is available
         if not baselines:
@@ -427,7 +451,7 @@ def wait_for_monitors_change_sync(
                 side_only = [m for m in watch_mons if m.index != active_idx]
                 mid_imgs = _grab_monitors_batch(side_only, sct)
                 for idx, im in mid_imgs.items():
-                    th = thumb_for(im)
+                    th = thumb_for(im, idx)
                     side_mid_thumbs[idx] = th
                     base_th = baselines.get(idx)
                     if base_th is not None and changed(base_th, th):
@@ -465,7 +489,7 @@ def wait_for_monitors_change_sync(
                 if image is None or baseline is None or idx in side_ambient:
                     candidates.pop(idx, None)
                     continue
-                thumb = thumb_for(image)
+                thumb = thumb_for(image, idx)
                 if first_poll and idx in side_mid_changed and changed(side_mid_thumbs[idx], thumb):
                     side_ambient.add(idx)
                     continue
@@ -478,7 +502,7 @@ def wait_for_monitors_change_sync(
                     if candidate is None or changed(candidate[0], thumb):
                         candidates[idx] = thumb, now
                         continue
-                    if now - candidate[1] < stable_change_s:
+                    if now < candidate[1] + stable_change_s:
                         continue
                 woke_on_change = True
                 changed_mon_idx = idx
@@ -498,16 +522,23 @@ def wait_for_monitors_change_sync(
                             last_active_img = im_s
                 break
 
-            remaining = max_wait_s - (time.monotonic() - t0)
+            now = time.monotonic()
+            remaining = max_wait_s - (now - t0)
             if remaining <= 0:
                 break
-            if _sleep_interruptible(min(poll_s, remaining)):
+            pause = min(poll_s, remaining)
+            if candidates:
+                # Confirm at the settling deadline instead of adding another full polling interval.
+                confirm_at = min(since for _, since in candidates.values()) + stable_change_s
+                pause = min(pause, max(0.0, confirm_at - now))
+            if _sleep_interruptible(pause):
                 return None, False, None
 
         if last_active_img is None or (stable_change_s > 0 and not woke_on_change):
             return None, woke_on_change, changed_mon_idx
         jpeg, w, h = encode_jpeg(last_active_img, max_edge, quality)
-        return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0), woke_on_change, changed_mon_idx
+        watch_thumb = frame_watch_thumb(last_active_img) if stable_change_s > 0 else None
+        return Frame(jpeg=jpeg, width=w, height=h, watch_thumb=watch_thumb), woke_on_change, changed_mon_idx
     finally:
         if sct is not None:
             try:
@@ -556,7 +587,7 @@ def wait_for_screen_change_sync(
     if last_img is None:
         return None
     jpeg, w, h = encode_jpeg(last_img, max_edge, quality)
-    return Frame(jpeg=jpeg, width=w, height=h, ts=time.monotonic(), seq=0)
+    return Frame(jpeg=jpeg, width=w, height=h, watch_thumb=frame_watch_thumb(last_img))
 
 
 def wait_for_screen_change_or_timeout_sync(
