@@ -6,7 +6,7 @@ import base64
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Literal, NamedTuple
 
 
 class ExecutionMode(str, Enum):
@@ -84,6 +84,25 @@ class ElementInfo:
     is_password: bool = False
 
 
+class WindowIdentity(NamedTuple):
+    window_id: int
+    pid: int
+
+
+@dataclass(frozen=True, slots=True)
+class FocusedWindow:
+    identity: WindowIdentity
+    owner: WindowIdentity | None = None
+    center: tuple[int, int] | None = None
+    sheet: bool | None = None  # None means the platform could not check for an attached sheet.
+
+
+@dataclass(frozen=True, slots=True)
+class FocusHandoff:
+    kind: Literal["opened", "closed"]
+    target: FocusedWindow | None
+
+
 @dataclass(slots=True)
 class ActionResult:
     ok: bool
@@ -94,4 +113,4 @@ class ActionResult:
     target_x: int | None = None
     target_y: int | None = None
     detail: dict[str, Any] = field(default_factory=dict)
-    restored_owner: int | None = None  # Native HWND that regained focus when the target closed.
+    focus_handoff: FocusHandoff | None = None

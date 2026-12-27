@@ -6,12 +6,7 @@ import ctypes
 import os
 from ctypes import wintypes
 from functools import cache
-from typing import NamedTuple
-
-
-class WindowIdentity(NamedTuple):
-    hwnd: int
-    pid: int
+from ..types import WindowIdentity
 
 
 @cache

@@ -13,12 +13,12 @@ from skyfall_brain.capture import MonitorInfo, display_glide_segments
 from skyfall_brain.capture_gate import FrameRingBuffer
 from skyfall_brain.commands import Command
 from skyfall_brain.config import Config
-from skyfall_brain.driver import cua_bridge, windows_focus
+from skyfall_brain.driver import cua_bridge, desktop_focus
 from skyfall_brain.driver.cua_bridge import CuaDriverBridge
 from skyfall_brain.providers.base import StreamTiming
 from skyfall_brain.providers import antigravity
 from skyfall_brain.providers.base import ProviderError
-from skyfall_brain.types import ActionResult, ElementInfo, ExecutionMode, Frame
+from skyfall_brain.types import ActionResult, ElementInfo, ExecutionMode, FocusedWindow, FocusHandoff, Frame, WindowIdentity
 
 
 LEFT = MonitorInfo(1, 0, 0, 1000, 700, True, "primary")
@@ -162,8 +162,8 @@ async def test_windows_click_accepts_only_a_proven_owner_handoff(monkeypatch, ca
     bridge.connected = True
     bridge.screen_width = 1000
     bridge.windows = [{"window_id": 0x20, "pid": 2, "x": 1000, "y": 0, "width": 800, "height": 600}]
-    dialog = windows_focus.WindowIdentity(0x20, 2)
-    owner = windows_focus.WindowIdentity(0x10, 1)
+    dialog = WindowIdentity(0x20, 2)
+    owner = WindowIdentity(0x10, 1)
     foreground = owner if case == "unfocused" else dialog
     shown = True
     clicks = []
@@ -175,7 +175,8 @@ async def test_windows_click_accepts_only_a_proven_owner_handoff(monkeypatch, ca
         assert tool == "click"
         clicks.append(args["target"])
         shown = case == "still_open"
-        foreground = {"wrong_hwnd": (0x11, owner.pid), "wrong_pid": (owner.hwnd, 42)}.get(case, owner)
+        foreground = {"wrong_hwnd": WindowIdentity(0x11, owner.pid),
+                      "wrong_pid": WindowIdentity(owner.window_id, 42)}.get(case, owner)
         if case == "success":
             return {"structuredContent": {"route": "foreground"}}
         message = (
@@ -189,21 +190,26 @@ async def test_windows_click_accepts_only_a_proven_owner_handoff(monkeypatch, ca
             message = f"foreground_unavailable: {message}"
         return {"isError": True, "structuredContent": {"code": code, "message": message}}
 
+    async def focus(*_):
+        return FocusedWindow(foreground, owner if foreground == dialog else None)
+
+    async def is_visible(identity):
+        return shown if identity == dialog else True
+
     monkeypatch.setattr(cua_bridge, "sys", SimpleNamespace(platform="win32"))
-    monkeypatch.setattr(windows_focus, "foreground_window", lambda: foreground)
-    monkeypatch.setattr(windows_focus, "owner_window", lambda hwnd: owner if hwnd == dialog.hwnd else None)
-    monkeypatch.setattr(windows_focus, "is_visible", lambda hwnd: shown and hwnd == dialog.hwnd)
+    monkeypatch.setattr(desktop_focus, "focused_window", focus)
+    monkeypatch.setattr(desktop_focus, "is_visible", is_visible)
     monkeypatch.setattr(bridge, "call_tool", call)
 
     delivery = "background" if case == "background" else "foreground"
     result = await bridge.execute(Command("click", {"x": 1500, "y": 350}), delivery_mode=delivery)
     assert clicks == [{"kind": "window", "pid": 2, "window_id": 0x20}]
     if case in ("confirmed", "unwrapped", "success"):
-        assert result.ok and result.restored_owner == owner.hwnd
+        assert result.ok and result.focus_handoff == FocusHandoff("closed", FocusedWindow(owner))
         assert (bridge.active_window_id, bridge.active_pid) == owner
         assert (result.target_x, result.target_y) == (1500, 350)
     else:
-        assert not result.ok and result.restored_owner is None
+        assert not result.ok and result.focus_handoff is None
 
 
 @pytest.mark.asyncio
@@ -220,7 +226,7 @@ async def test_delegated_batch_follows_owned_dialog_and_returns_to_owner(monkeyp
         elif cmd.args.get("x") == 1710:
             driver.window_open = False
             driver.active_pid = driver.active_window_id = 1
-            result.restored_owner = 1
+            result.focus_handoff = FocusHandoff("closed", FocusedWindow(WindowIdentity(1, 1), center=LEFT.center))
         return result
 
     async def refresh():
@@ -232,7 +238,6 @@ async def test_delegated_batch_follows_owned_dialog_and_returns_to_owner(monkeyp
 
     monkeypatch.setattr(driver, "execute", execute)
     monkeypatch.setattr(driver, "refresh_windows", refresh)
-    monkeypatch.setattr(windows_focus, "window_center", lambda _: LEFT.center)
     await sky.handle_utterance("Select the two visible controls in the dialog and verify the owner again")
     assert provider.displays == ["1", "2", "1"]
     assert driver.actions == [("click", 240), ("click", 1240), ("click", 1710)]
@@ -248,20 +253,145 @@ async def test_direct_batch_stops_using_closed_dialog_observation(monkeypatch, o
     async def execute(cmd, *, delivery_mode):
         result = await original_execute(cmd, delivery_mode=delivery_mode)
         if cmd.args.get("x") == 1710:
-            result.restored_owner = 1
+            result.focus_handoff = FocusHandoff("closed", FocusedWindow(WindowIdentity(1, 1), center=owner_display.center))
         return result
 
     monkeypatch.setattr(driver, "execute", execute)
-    monkeypatch.setattr(windows_focus, "window_center", lambda _: owner_display.center)
     obs = await sky.observe_for_agent(monitor=2, refresh_ax=False)
     outcome = await sky.execute_direct_actions(["click 240 400", "click 710 400", "click 900 400"],
                                                observation_id=obs["observation_id"], observe_after=True)
     assert [result["ok"] for result in outcome["results"]] == [True, True, False]
-    assert "The dialog closed" in outcome["results"][-1]["detail"]
+    assert "The active dialog changed" in outcome["results"][-1]["detail"]
     assert outcome["active_monitor"] == outcome["observation"]["active_monitor"] == owner_display.index
     assert driver.actions == [("click", 1240), ("click", 1710)]
     stale = await sky.execute_direct_actions(["click 900 400"], observation_id=obs["observation_id"])
     assert stale["status"] == "stale_observation"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["win32", "linux", "darwin"])
+@pytest.mark.parametrize("delayed", [False, True])
+async def test_native_dialog_sequence_finishes_in_one_turn_on_each_platform(monkeypatch, platform, delayed):
+    sky, driver, provider = setup(monkeypatch, ['click 240 400\nclick_label "Open"\ndone\n'], displays=[LEFT, RIGHT])
+    owner = FocusedWindow(WindowIdentity(1, 1), center=LEFT.center)
+    dialog = FocusedWindow(WindowIdentity(2, 2), owner=owner.identity, center=RIGHT.center)
+    focus = owner
+    driver.screen_width = LEFT.phys_width
+    actions = []
+    start_dialog = None
+    original_refresh = driver.refresh_windows
+
+    async def native_focus(*_):
+        return focus
+
+    async def is_visible(identity):
+        return identity == owner.identity or driver.window_open
+
+    async def refresh():
+        windows = await original_refresh()
+        driver.active_window_id, driver.active_pid = focus.identity
+        if focus == dialog:
+            windows[0].update(owner_window_id=owner.identity.window_id, owner_pid=owner.identity.pid)
+        return windows
+
+    async def show_dialog():
+        nonlocal focus
+        if delayed:
+            await asyncio.sleep(0.05)
+        driver.window_open = True
+        focus = dialog
+
+    async def call_tool(tool, args, **kwargs):
+        nonlocal focus, start_dialog
+        assert tool == "click"
+        actions.append(args)
+        if len(actions) == 1:
+            if delayed:
+                start_dialog = asyncio.create_task(show_dialog())
+            else:
+                await show_dialog()
+            return {"structuredContent": {"effect": "confirmed"}}
+        assert args["element_token"] == "fixture-token"
+        driver.window_open = False
+        focus = owner
+        if platform == "win32":
+            return {"isError": True, "structuredContent": {"code": "tool_invocation_failed", "message":
+                "foreground_unavailable: exact target HWND 0x2 or a verified same-process post-action window "
+                "was not foreground after the click (actual foreground HWND 0x1)"}}
+        if platform == "linux":
+            return {"structuredContent": {"effect": "confirmed", "foreground": {"window_change": "closed: window 2"}}}
+        return {"structuredContent": {"effect": "unverifiable", "path": "ax"}}
+
+    monkeypatch.setattr(cua_bridge, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(cua_bridge, "_macos_frontmost_pid", lambda: focus.identity.pid)
+    monkeypatch.setattr(desktop_focus, "focused_window", native_focus)
+    monkeypatch.setattr(desktop_focus, "is_visible", is_visible)
+    monkeypatch.setattr(driver, "call_tool", call_tool)
+    monkeypatch.setattr(driver, "refresh_windows", refresh)
+    monkeypatch.setattr(driver, "execute", CuaDriverBridge.execute.__get__(driver))
+    try:
+        await sky.handle_utterance("Open the dialog and press its Open button")
+    finally:
+        if start_dialog is not None:
+            await start_dialog
+    assert sky.last_run_summary["status"] == "done"
+    assert provider.displays == ["1"]
+    assert len(actions) == 2
+    assert focus == owner and sky._active_monitor == 1
+
+
+@pytest.mark.asyncio
+async def test_attached_sheet_can_close_with_return_on_the_same_window(monkeypatch):
+    bridge = CuaDriverBridge(dry_fallback=True)
+    bridge.connected = True
+    window = WindowIdentity(42, 11)
+    focus = FocusedWindow(window, center=LEFT.center, sheet=True)
+
+    async def native_focus(*_):
+        return focus
+
+    async def call_tool(tool, _args):
+        nonlocal focus
+        assert tool == "press_key"
+        focus = FocusedWindow(window, center=LEFT.center, sheet=False)
+        return {"structuredContent": {"effect": "unverifiable"}}
+
+    monkeypatch.setattr(desktop_focus, "focused_window", native_focus)
+    monkeypatch.setattr(bridge, "call_tool", call_tool)
+    result = await bridge.execute(Command("press", {"keys": "Return"}), delivery_mode="foreground")
+    assert result.ok and result.effect == "confirmed"
+    assert result.focus_handoff == FocusHandoff("closed", focus)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_compositor_receipt_can_confirm_a_close_without_a_global_focus_query(monkeypatch, legacy):
+    bridge = CuaDriverBridge(dry_fallback=True)
+    bridge.connected = True
+    bridge.elements[1] = ElementInfo(1, "token", "button", "OK", 200, 200, 50, 30)
+    bridge.active_window_id = 42
+    bridge.active_pid = 11
+    bridge.windows = [{"window_id": 42, "pid": 11, "is_on_screen": True}]
+
+    async def unavailable(*_):
+        return None
+
+    async def call_tool(tool, _args, **_kwargs):
+        if tool == "list_windows":
+            assert not legacy
+            return {"structuredContent": {"windows": [{"window_id": 15, "pid": 11, "is_focused": True,
+                                                       "bounds": {"x": 0, "y": 0, "width": 1000, "height": 700}}]}}
+        assert tool == "click"
+        if legacy:
+            return {"structuredContent": {"focus_window_closed": 42, "focus_outcome": "window_closed"}}
+        return {"structuredContent": {"effect": "confirmed", "evidence": [{"kind": "window_change"}]}}
+
+    monkeypatch.setattr(desktop_focus, "focused_window", unavailable)
+    monkeypatch.setattr(bridge, "call_tool", call_tool)
+    result = await bridge.execute(Command("press_el", {"index": 1}), delivery_mode="foreground")
+    follow = None if legacy else FocusedWindow(WindowIdentity(15, 11), center=LEFT.center)
+    assert result.ok and result.focus_handoff == FocusHandoff("closed", follow)
+    assert bridge.active_window_id == (None if legacy else 15)
 
 
 def test_glide_uses_both_displays_and_starts_at_the_current_pointer():

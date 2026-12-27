@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -29,8 +30,8 @@ from PIL import Image
 
 from ..capture_gate import encode_jpeg
 from ..commands import Command
-from ..types import ActionResult, ElementInfo, Frame
-from . import windows_focus
+from ..types import ActionResult, ElementInfo, FocusedWindow, FocusHandoff, Frame, WindowIdentity
+from . import desktop_focus, windows_focus
 
 _POST_CLICK_FOCUS_ERROR = re.compile(
     r"exact target HWND (0x[0-9a-f]+) or a verified same-process post-action window "
@@ -158,11 +159,9 @@ def _macos_frontmost_pid() -> int | None:
     if sys.platform != "darwin":
         return None
     try:
-        from AppKit import NSWorkspace  # type: ignore[import-not-found]
+        from .macos_focus import frontmost_pid
 
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        if app is not None:
-            return int(app.processIdentifier())
+        return frontmost_pid()
     except Exception:
         pass
     try:
@@ -244,19 +243,19 @@ def _extract_error_info(raw: dict[str, Any]) -> tuple[str, str]:
     return code, msg
 
 
-def _click_restored_owner(
-    raw: dict[str, Any], target: windows_focus.WindowIdentity, owner: windows_focus.WindowIdentity,
-) -> bool:
-    if raw.get("isError"):
-        code, msg = _extract_error_info(raw)
-        if code in ("", "tool_invocation_failed") and msg.startswith("foreground_unavailable: "):
-            code = "foreground_unavailable"
-        match = _POST_CLICK_FOCUS_ERROR.search(msg) if code == "foreground_unavailable" else None
-        if match is None or (int(match[1], 16), int(match[2], 16)) != (target.hwnd, owner.hwnd):
-            return False
-    # An owned window can legitimately return focus across processes when it closes.
-    # Require the exact original owner, even if another window belongs to its process.
-    return not windows_focus.is_visible(target.hwnd) and windows_focus.foreground_window() == owner
+def _reports_post_click_focus_error(raw: dict[str, Any], target: WindowIdentity, owner: WindowIdentity) -> bool:
+    code, msg = _extract_error_info(raw)
+    if code in ("", "tool_invocation_failed") and msg.startswith("foreground_unavailable: "):
+        code = "foreground_unavailable"
+    match = _POST_CLICK_FOCUS_ERROR.search(msg) if code == "foreground_unavailable" else None
+    return match is not None and (int(match[1], 16), int(match[2], 16)) == (target.window_id, owner.window_id)
+
+
+def _reports_opened_window(result: dict[str, Any], window: WindowIdentity) -> bool:
+    windows = result.get("new_windows") or []
+    return isinstance(windows, list) and any(
+        isinstance(item, dict) and desktop_focus.window_identity(item) == window for item in windows
+    )
 
 
 def _cua_version_tuple(exe: str) -> tuple[int, ...]:
@@ -362,6 +361,7 @@ class CuaDriverBridge:
         self.primary_top: int = 0
         self.active_pid: int | None = None
         self.active_window_id: int | None = None
+        self._dialog_owners: dict[WindowIdentity, WindowIdentity] = {}
         self._desktop_primed = False
         self._primed_windows: set[tuple[int, int]] = set()
 
@@ -662,6 +662,15 @@ class CuaDriverBridge:
                     out[k] = round(float(out[k]) * sf)
         return out
 
+    async def focused_window(self, fresh_windows: list[dict[str, Any]] | None = None) -> FocusedWindow | None:
+        windows = self.windows if fresh_windows is None else fresh_windows
+        focus = await desktop_focus.focused_window(windows, self.scale_factor)
+        if focus is None and fresh_windows is not None:
+            focus = desktop_focus.recorded_focus(fresh_windows)
+        if focus is not None and focus.owner is None and (owner := self._dialog_owners.get(focus.identity)):
+            focus = replace(focus, owner=owner)
+        return focus
+
     async def refresh_windows(self) -> list[dict[str, Any]]:
         """Refresh the list of open application windows (excluding desktop shell & Skyfall)."""
         if not self.connected:
@@ -680,14 +689,17 @@ class CuaDriverBridge:
                 for w in raw_list
                 if isinstance(w, dict) and self._is_real_window(w)
             ]
-            foreground = windows_focus.foreground_window()
-            if foreground is not None:
+            focus = await self.focused_window(filtered)
+            foreground = focus.identity if focus is not None else None
+            if focus is not None:
                 for win in filtered:
-                    if (win.get("window_id"), win.get("pid")) == foreground:
-                        owner = windows_focus.owner_window(foreground.hwnd)
-                        if owner is not None:
-                            win["owner_window_id"] = owner.hwnd
-                            win["owner_pid"] = owner.pid
+                    if desktop_focus.window_identity(win) == foreground:
+                        win["is_focused"] = True
+                        if focus.sheet is not None:
+                            win["has_sheet"] = focus.sheet
+                        if focus.owner is not None:
+                            win["owner_window_id"] = focus.owner.window_id
+                            win["owner_pid"] = focus.owner.pid
                         break
             # Sort topmost / current-Space windows first so `_window_at` hits the front window accurately
             filtered.sort(
@@ -695,7 +707,7 @@ class CuaDriverBridge:
                     1 if w.get("on_current_space", True) else 0,
                     0 if w.get("minimized", False) else 1,
                     1 if w.get("is_on_screen", True) else 0,
-                    (w.get("window_id"), w.get("pid")) == foreground,
+                    foreground is not None and desktop_focus.window_identity(w) == foreground,
                     1 if (w.get("is_focused") or w.get("focused") or w.get("is_active")) else 0,
                     int(w.get("z_index") or 0),
                 ),
@@ -717,6 +729,88 @@ class CuaDriverBridge:
         except Exception:
             pass
         return self.windows
+
+    async def _focus_handoff(
+        self, raw: dict[str, Any], target: WindowIdentity | None, before: FocusedWindow | None,
+    ) -> FocusHandoff | None:
+        error = bool(raw.get("isError"))
+        if error and (before is None or before.owner is None
+                      or not _reports_post_click_focus_error(raw, before.identity, before.owner)):
+            return None  # A pre-delivery refusal can never confirm a click.
+
+        result = raw.get("structuredContent") or {}
+        if before is None:
+            return await self._reported_focus_handoff(result, target) if not error else None
+
+        after = await self.focused_window()
+        if after is not None and before.identity == after.identity:
+            if not error and before.sheet is not None and after.sheet is not None and before.sheet != after.sheet:
+                return FocusHandoff("opened" if after.sheet else "closed", after)
+            return None
+
+        if await desktop_focus.is_visible(before.identity) is False:
+            owner_focused = after is not None and after.identity == before.owner
+            if error and not owner_focused:
+                return None
+            self._dialog_owners.pop(before.identity, None)
+            self.windows = [w for w in self.windows if desktop_focus.window_identity(w) != before.identity]
+            # A successful close is confirmed even if the WM chose another app.
+            # Only keep following the verified owner or a window of the same app.
+            follow = after is not None and (owner_focused or after.identity.pid == before.identity.pid)
+            return FocusHandoff("closed", after if follow else None)
+
+        if not error and after is not None and (
+            after.owner == before.identity
+            or (after.identity.pid == before.identity.pid and _reports_opened_window(result, after.identity))
+        ):
+            self._dialog_owners[after.identity] = before.identity
+            if len(self._dialog_owners) > 16:
+                self._dialog_owners.pop(next(iter(self._dialog_owners)))
+            return FocusHandoff("opened", after)
+        return await self._reported_focus_handoff(result, target) if not error else None
+
+    async def _reported_focus_handoff(
+        self, result: dict[str, Any], target: WindowIdentity | None,
+    ) -> FocusHandoff | None:
+        if target is None:
+            return None
+        if result.get("focus_window_closed") == target.window_id:
+            return FocusHandoff("closed", None)
+        opened = result.get("app_window_opened")
+        modal_opened = (result.get("focus_modal_for") == target.window_id
+                        and isinstance(opened, dict) and opened.get("focused") is True)
+        evidence = result.get("evidence")
+        window_changed = (result.get("effect") == "confirmed" and isinstance(evidence, list)
+                          and any(isinstance(item, dict) and item.get("kind") == "window_change" for item in evidence))
+        if not (modal_opened or window_changed):
+            return None
+        # A compositor may expose the exact modal in its action receipt even
+        # when a separate foreground query is unavailable, e.g. on Wayland.
+        old_windows = self.windows
+        try:
+            async with asyncio.timeout(0.3):
+                windows = await self.refresh_windows()
+        except TimeoutError:
+            return None
+        if windows is old_windows:
+            return None
+        visible = {window: record for record in windows if desktop_focus.on_screen(record)
+                   and (window := desktop_focus.window_identity(record)) is not None}
+        if (window_changed and target not in visible and any(
+                desktop_focus.window_identity(record) == target and desktop_focus.on_screen(record)
+                for record in old_windows)):
+            focus = desktop_focus.recorded_focus(windows)
+            follow = focus is not None and (focus.identity == self._dialog_owners.get(target)
+                                            or focus.identity.pid == target.pid)
+            self._dialog_owners.pop(target, None)
+            return FocusHandoff("closed", focus if follow else None)
+        if modal_opened:
+            for window, record in visible.items():
+                if window.window_id != opened.get("window_id"):
+                    continue
+                self._dialog_owners[window] = target
+                return FocusHandoff("opened", FocusedWindow(window, target, desktop_focus.center_of(record)))
+        return None
 
     def _windows_at(self, x: int, y: int) -> list[dict[str, Any]]:
         """Return all real visible windows containing screen point (x, y) in top-to-bottom order."""
@@ -1249,27 +1343,24 @@ class CuaDriverBridge:
         else:
             return ActionResult(ok=True, route="noop", effect="confirmed")
 
-        async def call() -> tuple[dict[str, Any], windows_focus.WindowIdentity | None]:
-            foreground = None
-            owner = None
-            if click_window is not None and sys.platform == "win32" and delivery_mode == "foreground":
-                target = args.get("target") or {}
-                if target.get("kind") != "window":
-                    target = click_window
-                foreground = windows_focus.foreground_window()
-                if (
-                    foreground is not None
-                    and (target.get("window_id"), target.get("pid")) == foreground
-                    and windows_focus.is_visible(foreground.hwnd)
-                ):
-                    owner = windows_focus.owner_window(foreground.hwnd)
+        async def call() -> tuple[dict[str, Any], FocusHandoff | None]:
+            if cmd.op not in ("click", "double", "press_el", "press"):
+                return await self.call_tool(tool_name, args), None
+            target_args = args.get("target") or {}
+            if target_args.get("kind") != "window":
+                target_args = click_window or {}
+            target = desktop_focus.window_identity(target_args)
+            before = None
+            if args.get("delivery_mode") == "foreground" and (target is not None or cmd.op == "press"):
+                focus = await self.focused_window()
+                if focus is not None and (target is None or focus.identity == target):
+                    before = focus
+                    target = focus.identity
             raw = await self.call_tool(tool_name, args)
-            if owner is not None and foreground is not None and _click_restored_owner(raw, foreground, owner):
-                return raw, owner
-            return raw, None
+            return raw, await self._focus_handoff(raw, target, before)
 
         try:
-            raw, restored_owner = await call()
+            raw, handoff = await call()
         except Exception as exc:
             return ActionResult(ok=False, route="error", effect="error", message=str(exc))
 
@@ -1282,7 +1373,7 @@ class CuaDriverBridge:
         #    so focus stays pinned on the clicked input!
         tried_child_pids: set[int] = set()
         for _retry in range(2):
-            if restored_owner is not None or not raw.get("isError"):
+            if handoff is not None or not raw.get("isError"):
                 break
             code, err_msg = _extract_error_info(raw)
             err_blob = f"{code} {err_msg}".lower()
@@ -1356,21 +1447,23 @@ class CuaDriverBridge:
             else:
                 break
             try:
-                raw, restored_owner = await call()
+                raw, handoff = await call()
             except Exception as exc:
                 return ActionResult(ok=False, route="error", effect="error", message=str(exc))
 
         sc = raw.get("structuredContent") or {}
-        if restored_owner is not None:
-            self.active_pid = restored_owner.pid
-            self.active_window_id = restored_owner.hwnd
+        if handoff is not None:
+            destination = handoff.target.identity if handoff.target is not None else None
+            self.active_pid = destination.pid if destination is not None else None
+            self.active_window_id = destination.window_id if destination is not None else None
             return ActionResult(
                 ok=True,
-                route="foreground",
-                message="Dialog closed and focus returned to its owner.",
+                route=str(sc.get("route") or delivery_mode),
+                message="The dialog closed." if handoff.kind == "closed" else "The dialog opened.",
                 target_x=cmd.args.get("x"),
                 target_y=cmd.args.get("y"),
-                restored_owner=restored_owner.hwnd,
+                detail=sc if not raw.get("isError") else {},
+                focus_handoff=handoff,
             )
         if raw.get("isError"):
             code, err_msg = _extract_error_info(raw)

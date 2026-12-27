@@ -34,7 +34,7 @@ from .capture_gate import FrameRingBuffer
 from .clock import ActionClock
 from .commands import Command, StreamLineParser
 from .config import Config
-from .driver import windows_focus
+from .driver import desktop_focus
 from .driver.cua_bridge import CuaDriverBridge
 from .gesture_circle import PassiveCircleTracker
 from .instant import InstantMatcher
@@ -140,7 +140,7 @@ class _DispatchOutcome:
     detail: str = ""
     prefetched_frame: Frame | None = None
     woke_on_change: bool = False
-    focus_restored: bool = False
+    focus_changed: bool = False
 
 
 SYSTEM_PROMPT_TEMPLATE = """You are Skyfall, a fast, natural desktop AI assistant running on {platform}.
@@ -781,10 +781,10 @@ class SkyfallLoop:
 
     async def _verify_coordinates(
         self, cmd: Command, mon: MonitorInfo, observation: tuple[MonitorInfo, Frame, bool] | None,
-        *, source_display: int | None = None, focus_restored: bool = False,
+        *, source_display: int | None = None, focus_changed: bool = False,
     ) -> str:
-        if focus_restored and cmd.is_acting and cmd.op != "open":
-            return "The dialog closed. Observe its owner or use an exact control label before continuing."
+        if focus_changed and cmd.is_acting and cmd.op != "open":
+            return "The active dialog changed. Observe the current window or use an exact control label."
         if cmd.op not in ("click", "double", "drag", "scroll", "zoom"):
             return ""
         if source_display is not None and mon.index != source_display:
@@ -806,6 +806,7 @@ class SkyfallLoop:
 
     async def _click_label(
         self, cmd: Command, monitors: list[MonitorInfo], origin: tuple[int | None, int | None],
+        *, follow_pending_dialog: bool = False,
     ) -> _DispatchOutcome:
         label = " ".join(str(cmd.args["label"]).casefold().split())
         if self.mode == ExecutionMode.GUIDE or not self.driver.connected:
@@ -813,22 +814,30 @@ class SkyfallLoop:
         origin_pid, origin_id = origin
         if origin_pid is None or origin_id is None:
             return _DispatchOutcome(ok=False, detail="No verified window for the label. Observe the screen again.")
-        target_window = None
-        try:
-            async with asyncio.timeout(1.0):
-                wins = await self.driver.refresh_windows()
-        except TimeoutError:
-            wins = []
-        for win in wins:
-            if win.get("window_id") == self.driver.active_window_id and (
-                win.get("pid") == origin_pid or win.get("owner_window_id") == origin_id
-            ) and win.get("is_on_screen", True) and not win.get("minimized"):
-                target_window = win
-                break
-        if target_window is None:
-            return _DispatchOutcome(ok=False, detail="The active window changed. Observe it before continuing.")
+        for attempt in range(2):
+            try:
+                async with asyncio.timeout(1.0):
+                    wins = await self.driver.refresh_windows()
+            except TimeoutError:
+                wins = []
+            target = next((win for win in wins if win.get("window_id") == self.driver.active_window_id
+                           and (origin in ((win.get("pid"), win.get("window_id")),
+                                           (win.get("owner_pid"), win.get("owner_window_id"))))
+                           and desktop_focus.on_screen(win)), None)
+            if target is None:
+                return _DispatchOutcome(ok=False, detail="The active window changed. Observe it before continuing.")
+            retry_dialog = follow_pending_dialog and attempt == 0
+            outcome = await self._click_label_in_window(cmd, label, target, monitors,
+                                                        origin if retry_dialog else None)
+            if outcome is not None:
+                return outcome
+        return _DispatchOutcome(ok=False, detail="The label could not be located uniquely. Observe again.")
 
-        bounds = target_window.get("bounds") or target_window
+    async def _click_label_in_window(
+        self, cmd: Command, label: str, target: dict[str, Any], monitors: list[MonitorInfo],
+        pending_origin: tuple[int | None, int | None] | None,
+    ) -> _DispatchOutcome | None:
+        bounds = target.get("bounds") or target
         left, top = int(bounds.get("x") or 0), int(bounds.get("y") or 0)
         width, height = int(bounds.get("width") or 0), int(bounds.get("height") or 0)
         mon = monitor_for_point(left + width // 2, top + height // 2, monitors)
@@ -837,6 +846,8 @@ class SkyfallLoop:
         hits = [el for el in await self._bounded_refresh_elements(0.24)
                 if el.enabled and not el.is_password and " ".join(el.label.casefold().split()) == label
                 and left <= el.x < left + width and top <= el.y < top + height]
+        if pending_origin is not None and await self._related_dialog_ready(target, pending_origin, 0 if hits else 0.18):
+            return None  # A fresh label lookup can follow the new surface in the same batch.
         if len(hits) == 1 and hits[0].token:
             return await self._dispatch_command(Command("press_el", {"index": hits[0].index}, cmd.raw),
                                                 active_mon=mon, monitors=monitors, raw_pixels=True)
@@ -855,13 +866,37 @@ class SkyfallLoop:
         except (ImportError, OSError, ValueError, TimeoutError):
             matches = []
         if len(matches) != 1:
+            if pending_origin is not None and await self._related_dialog_ready(target, pending_origin, 0):
+                return None
             return _DispatchOutcome(ok=False, detail="The label could not be located uniquely. Observe again.")
         x, y = (min(1000, round(fraction * 1000)) for fraction in matches[0])
         observed_target = Command("click", {"x": x, "y": y, "button": "left", "verified_label": label}, cmd.raw)
         error = await self._verify_coordinates(observed_target, mon, (mon, frame, False))
         if error:
             return _DispatchOutcome(ok=False, detail=error)
+        if pending_origin is not None and await self._related_dialog_ready(target, pending_origin, 0):
+            return None
         return await self._dispatch_command(observed_target, active_mon=mon, monitors=monitors)
+
+    async def _related_dialog_ready(
+        self, target: dict[str, Any], origin: tuple[int | None, int | None], wait: float,
+    ) -> bool:
+        previous = desktop_focus.window_identity(target)
+        owner = (origin[1], origin[0])
+        until = time.monotonic() + wait
+        while not self._cancel_event.is_set() and not self._step_interrupt.is_set():
+            focus = await self.driver.focused_window()
+            if focus is not None:
+                if focus.identity == previous and focus.sheet is True and not target.get("has_sheet"):
+                    return True
+                if focus.identity != previous and focus.owner == owner:
+                    return True
+                if focus.identity not in (previous, owner):
+                    return False
+            if time.monotonic() >= until:
+                break
+            await asyncio.sleep(0.025)
+        return False
 
     async def _select_monitor(self, mon: MonitorInfo) -> None:
         self._active_monitor = mon.index
@@ -878,15 +913,16 @@ class SkyfallLoop:
         old_ids = {win.get("window_id") for win in before}
         pid, wid = origin
         for win in after:
-            if win.get("window_id") is None or win["window_id"] in old_ids:
+            if win.get("window_id") is None or win["window_id"] in old_ids or not desktop_focus.on_screen(win):
                 continue
             is_owned = wid is not None and win.get("owner_window_id") == wid and win.get("owner_pid", pid) == pid
             focused = win.get("is_focused") or win.get("focused") or win.get("is_active")
-            if not (is_owned or (focused and pid is not None and win.get("pid") == pid)):
+            if not (focused and (is_owned or (pid is not None and win.get("pid") == pid))):
                 continue
-            bounds = win.get("bounds") or win
-            mon = monitor_for_point(int(bounds.get("x") or 0) + int(bounds.get("width") or 0) // 2,
-                                    int(bounds.get("y") or 0) + int(bounds.get("height") or 0) // 2, monitors)
+            center = desktop_focus.center_of(win)
+            if center is None:
+                continue
+            mon = monitor_for_point(*center, monitors)
             if mon.index != self._active_monitor:
                 await self._select_monitor(mon)
                 return True
@@ -1201,13 +1237,13 @@ class SkyfallLoop:
                 observation = (active_mon, latest_frame, True) if latest_frame else None
                 origin = (self.driver.active_pid, self.driver.active_window_id)
                 source_display = active_mon.index
-                focus_restored = False
+                focus_changed = False
 
                 async def _run_parsed(cmd: Command) -> None:
                     nonlocal executed_any_command, acted_in_step, saw_done, user_denied
                     nonlocal first_line_dispatched, last_op, step_had_error, pre_action_thumb
                     nonlocal wait_prefetched_frame, wait_woke_on_change, active_mon
-                    nonlocal origin, focus_restored
+                    nonlocal origin, focus_changed
                     if not first_line_dispatched:
                         first_line_dispatched = True
                         clock.transport_ms = provider.timing.transport_ms
@@ -1237,19 +1273,22 @@ class SkyfallLoop:
                     ):
                         pre_action_thumb = await asyncio.to_thread(grab_screen_thumb, active_mon)
                     if cmd.op == "click_label":
-                        outcome = await self._click_label(cmd, monitors, origin)
+                        outcome = await self._click_label(
+                            cmd, monitors, origin,
+                            follow_pending_dialog=prev_op in ("open", "click", "click_label", "double", "press", "press_el"),
+                        )
                     else:
                         error = await self._verify_coordinates(
-                            cmd, active_mon, observation, source_display=source_display, focus_restored=focus_restored,
+                            cmd, active_mon, observation, source_display=source_display, focus_changed=focus_changed,
                         )
                         outcome = (_DispatchOutcome(ok=False, detail=error) if error else
                                    await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors))
-                    focus_restored |= outcome.focus_restored
-                    if outcome.ok and (cmd.op == "open" or outcome.focus_restored):
+                    focus_changed |= outcome.focus_changed
+                    if outcome.ok and (cmd.op == "open" or outcome.focus_changed):
                         origin = (self.driver.active_pid, self.driver.active_window_id)
-                    if outcome.ok and (cmd.op in ("monitor", "open", "click_label") or outcome.focus_restored):
+                    if outcome.ok and (cmd.op in ("monitor", "open", "click_label") or outcome.focus_changed):
                         new_mon = self._resolve_monitor(monitors, index=self._active_monitor)
-                        if new_mon.index != active_mon.index or cmd.op == "monitor":
+                        if new_mon.index != active_mon.index or cmd.op == "monitor" or outcome.focus_changed:
                             active_mon = new_mon
                             pre_action_thumb = None
                             wait_prefetched_frame = None
@@ -1275,7 +1314,7 @@ class SkyfallLoop:
                             step_error_msgs.append(f"{cmd.op}:{outcome.detail or 'failed'}")
                         if outcome.ok:
                             status = "ok"
-                            if outcome.detail and (cmd.op == "wait" or outcome.focus_restored):
+                            if outcome.detail and (cmd.op == "wait" or outcome.focus_changed):
                                 status = f"ok ({outcome.detail})"
                         else:
                             status = f"error: {outcome.detail or 'failed'}"
@@ -1483,7 +1522,8 @@ class SkyfallLoop:
                     settle = (
                         0.05
                         if last_op == "monitor"
-                        else (STEP_SETTLE_AFTER_WAIT_SEC if last_op == "wait" else STEP_SETTLE_SEC)
+                        else (STEP_SETTLE_MIN_SEC if focus_changed else
+                              STEP_SETTLE_AFTER_WAIT_SEC if last_op == "wait" else STEP_SETTLE_SEC)
                     )
                     if settle > 0:
                         try:
@@ -1502,14 +1542,14 @@ class SkyfallLoop:
                 # woke early on a screen change, use a snappy 150ms AX budget so heavy browser DOMs never stall.
                 do_refresh_ax = not bool(post_steers) and (last_op != "wait" or wait_woke_on_change)
                 obs_ax_budget = 0.15 if last_op in ("wait", "open", "monitor") else AX_REFRESH_BUDGET_SEC
-                if last_op in ("click", "click_label", "double", "press_el", "press") and self.driver.connected:
-                    foreground = windows_focus.foreground_window()
+                if (last_op in ("click", "click_label", "double", "press_el", "press")
+                        and self.driver.connected and not focus_changed):
+                    focus = await self.driver.focused_window()
                     # The parallel window read can finish before a native dialog opens.
                     # Repeat it only when the current foreground is a verified owned window it missed.
                     if prefetched_windows is None or (
-                        foreground is not None
-                        and windows_focus.owner_window(foreground.hwnd) == (origin[1], origin[0])
-                        and not any(w.get("window_id") == foreground.hwnd and w.get("owner_window_id") == origin[1]
+                        focus is not None and focus.owner == (origin[1], origin[0])
+                        and not any(w.get("window_id") == focus.identity.window_id and w.get("owner_window_id") == origin[1]
                                     for w in prefetched_windows)
                     ):
                         prefetched_windows = await self.driver.refresh_windows()
@@ -1984,8 +2024,9 @@ class SkyfallLoop:
                 dest_mon = monitor_for_point(tx_open, ty_open, mons)
                 if dest_mon.index != self._active_monitor:
                     await self._select_monitor(dest_mon)
-        if result.restored_owner is not None:
-            center = windows_focus.window_center(result.restored_owner)
+        handoff = result.focus_handoff
+        if handoff is not None:
+            center = handoff.target.center if handoff.target is not None else None
             if center is not None:
                 dest_mon = monitor_for_point(*center, mons)
                 if dest_mon.index != self._active_monitor:
@@ -1993,7 +2034,7 @@ class SkyfallLoop:
             self._agent_observation = None
             self._agent_observations.clear()
         return _DispatchOutcome(
-            ok=True, acted=True, detail=result.message, focus_restored=result.restored_owner is not None,
+            ok=True, acted=True, detail=result.message, focus_changed=handoff is not None,
         )
 
     async def _ask_confirm(self, *, summary: str, require_physical: bool = False) -> bool:
@@ -2266,7 +2307,7 @@ class SkyfallLoop:
         active_mon = self._resolve_monitor(monitors, index=observation[0].index if observation else self._active_monitor)
         origin = (self.driver.active_pid, self.driver.active_window_id)
         source_display = active_mon.index
-        focus_restored = False
+        focus_changed = False
         results: list[dict[str, Any]] = []
         any_error = False
         user_denied = False
@@ -2294,15 +2335,18 @@ class SkyfallLoop:
                         await asyncio.sleep(0.09)
                     active_mon = self._resolve_monitor(monitors, index=self._active_monitor)
                     if cmd.op == "click_label":
-                        outcome = await self._click_label(cmd, monitors, origin)
+                        outcome = await self._click_label(
+                            cmd, monitors, origin,
+                            follow_pending_dialog=last_op in ("open", "click", "click_label", "double", "press", "press_el"),
+                        )
                     else:
                         error = await self._verify_coordinates(
-                            cmd, active_mon, observation, source_display=source_display, focus_restored=focus_restored,
+                            cmd, active_mon, observation, source_display=source_display, focus_changed=focus_changed,
                         )
                         outcome = (_DispatchOutcome(ok=False, detail=error) if error else
                                    await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors))
-                    focus_restored |= outcome.focus_restored
-                    if outcome.ok and (cmd.op == "open" or outcome.focus_restored):
+                    focus_changed |= outcome.focus_changed
+                    if outcome.ok and (cmd.op == "open" or outcome.focus_changed):
                         origin = (self.driver.active_pid, self.driver.active_window_id)
                     last_op = cmd.op
                     if outcome.acted:
@@ -2351,7 +2395,7 @@ class SkyfallLoop:
         }
         if observe_after and not cancelled:
             if acted_any:
-                await asyncio.sleep(0.18)
+                await asyncio.sleep(STEP_SETTLE_MIN_SEC if focus_changed else 0.18)
             payload["observation"] = await self.observe_for_agent(
                 high_res=high_res,
                 include_grid=include_grid,
