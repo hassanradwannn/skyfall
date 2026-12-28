@@ -630,6 +630,7 @@ class MicRecorder:
         *,
         on_level: LevelCallback | None = None,
         on_pause: Callable[[bytes, int], None] | None = None,
+        on_speech: Callable[[], Awaitable[None]] | None = None,
         max_seconds: float = 15.0,
         silence_seconds: float = 1.15,
         no_speech_timeout: float = 8.0,
@@ -651,6 +652,7 @@ class MicRecorder:
                     backend,
                     on_level=on_level,
                     on_pause=on_pause,
+                    on_speech=on_speech,
                     max_seconds=max_seconds,
                     silence_seconds=silence_seconds,
                     no_speech_timeout=no_speech_timeout,
@@ -661,6 +663,7 @@ class MicRecorder:
             return await self._record_sounddevice(
                 on_level=on_level,
                 on_pause=on_pause,
+                on_speech=on_speech,
                 max_seconds=max_seconds,
                 silence_seconds=silence_seconds,
                 no_speech_timeout=no_speech_timeout,
@@ -692,6 +695,7 @@ class MicRecorder:
         *,
         on_level: LevelCallback | None,
         on_pause: Callable[[bytes, int], None] | None = None,
+        on_speech: Callable[[], Awaitable[None]] | None = None,
         max_seconds: float,
         silence_seconds: float,
         no_speech_timeout: float,
@@ -778,8 +782,10 @@ class MicRecorder:
                 speech_buf.extend(chunk)
                 speech_ms += chunk_ms
                 last_voice_at = now
-                if speech_ms >= min_speech_ms:
+                if not heard_speech and speech_ms >= min_speech_ms:
                     heard_speech = True
+                    if on_speech is not None:
+                        await on_speech()
             else:
                 if speech_started:
                     speech_buf.extend(chunk)
@@ -811,6 +817,7 @@ class MicRecorder:
         *,
         on_level: LevelCallback | None,
         on_pause: Callable[[bytes, int], None] | None = None,
+        on_speech: Callable[[], Awaitable[None]] | None = None,
         max_seconds: float,
         silence_seconds: float,
         no_speech_timeout: float,
@@ -1053,8 +1060,10 @@ class MicRecorder:
                     speech_buf.extend(chunk)
                     speech_ms += chunk_ms
                     last_voice_at = now
-                    if speech_ms >= min_speech_ms:
+                    if not heard_speech and speech_ms >= min_speech_ms:
                         heard_speech = True
+                        if on_speech is not None:
+                            await on_speech()
                 else:
                     if speech_started:
                         speech_buf.extend(chunk)

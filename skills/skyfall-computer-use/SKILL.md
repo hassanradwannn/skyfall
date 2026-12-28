@@ -37,6 +37,7 @@ Skyfall stays strictly loopback-only (`127.0.0.1`). Normal voice/typed Skyfall c
 - **Glide and click in one action.** Use `click X Y left` or `click X Y right` for a known target. Skyfall glides at the configured pace and clicks on arrival. Use `move X Y` for cursor motion on its own.
 - **Multi-monitor switching.** `monitors` and the window list tell you where a window lives. Get a current screenshot for the target display with `skyfall_observe(monitor=N)`. Treat every pixel coordinate as belonging to that screenshot. An `open` can move the active display to the launched window. Use `observe_after: true` when a transition needs a new visual decision.
 - **Batch the full grounded sequence.** Include each consecutive action whose target is visible in the same screenshot. Coordinates work for visible controls without accessibility entries. A field click, text entry, and Return belong in one batch. Preserve the action order and let Skyfall animate the cursor at the configured pace.
+- **Keep the current window.** Act directly when the target app and control are visible. Reopen an app only when you need to launch, restore, or bring forward its window. When searching a list, finish any grounded selections, scroll the pane by roughly one visible page with overlap, then observe the new rows.
   ```json
   {
     "observation_id": "<id returned by skyfall_observe>",

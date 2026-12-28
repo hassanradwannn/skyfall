@@ -140,7 +140,14 @@ fn position_overlay(app: &AppHandle, target_pt: Option<(i32, i32)>, show: bool) 
         let w_main = win.clone();
         let _ = win.run_on_main_thread(move || {
             let already_visible = w_main.is_visible().unwrap_or(false);
-            let mon_opt = find_monitor_for_point(&w_main, target_pt);
+            let mon_opt = match target_pt {
+                Some(_) => find_monitor_for_point(&w_main, target_pt),
+                None => w_main
+                    .current_monitor()
+                    .ok()
+                    .flatten()
+                    .or_else(|| find_monitor_for_point(&w_main, None)),
+            };
             let needs_move = if let Some(ref mon) = mon_opt {
                 if let (Ok(cur_pos), Ok(cur_sz)) = (w_main.outer_position(), w_main.outer_size()) {
                     let mp = mon.position();
@@ -709,7 +716,11 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                                                 .and_then(|v| v.as_bool())
                                                 .unwrap_or(false);
                                             if let Ok(mut guard) = app.state::<BrainState>().voice_listening.lock() {
-                                                *guard = active;
+                                                let processing = data
+                                                    .and_then(|d| d.get("processing"))
+                                                    .and_then(|v| v.as_bool())
+                                                    .unwrap_or(false);
+                                                *guard = active || processing;
                                             }
                                             if active {
                                                 ensure_overlay_visible_sized(&app, None);

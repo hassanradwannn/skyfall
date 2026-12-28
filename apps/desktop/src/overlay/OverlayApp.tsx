@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CloudCursor } from "./CloudCursor";
 import { micMeterLevel } from "../shared/micLevel";
+import { transcriptHoldMs } from "../shared/transcript";
 import { createFlight, sampleFlight, type CursorPace, type FlightPath, type Point } from "../shared/motion";
 import type { BrainEnvelope, CursorState, GuideDemo, GuideInk, GuideRect, SomPoint } from "../shared/protocol";
 
@@ -752,19 +753,21 @@ export const OverlayApp: React.FC = () => {
           const text = String(d.text || "");
           cancelTranscriptFade();
           setTranscriptText(text);
-          if (d.final && text) {
+          if (text) {
             transcriptFadeTimer.current = window.setTimeout(() => {
               transcriptFadeTimer.current = null;
               setTranscriptText("");
-            }, 2400);
+            }, transcriptHoldMs(text));
           }
           break;
         }
         case "bubble.clear": {
-          cancelTranscriptFade();
           setBubbleTargetText("");
           setBubbleVisibleLen(0);
-          setTranscriptText("");
+          if (d.transcript) {
+            cancelTranscriptFade();
+            setTranscriptText("");
+          }
           break;
         }
         case "guide.draw": {
@@ -895,6 +898,7 @@ export const OverlayApp: React.FC = () => {
   const pillLeft = cursorX > vw - 88;
   const bubbleLeft = Math.max(16, Math.min(vw - 380, cursorX - 160));
   const bubbleTop = cursorY + 72 > vh - 140 ? Math.max(16, cursorY - 125) : cursorY + 66;
+  const transcriptBottom = Math.max(12, Math.min(vh - 150, vh - bubbleTop + 8));
   const shownBubbleText = bubbleTargetText.slice(0, bubbleVisibleLen);
   const showDot = bubbleStreaming || bubbleVisibleLen < bubbleTargetText.length;
 
@@ -1176,7 +1180,8 @@ export const OverlayApp: React.FC = () => {
 
       {/* Live user voice transcript pill */}
       {transcriptText && (
-        <div className="sf-transcript-bubble" style={{ left: bubbleLeft, top: Math.max(12, bubbleTop - 44) }}>
+        <div className="sf-transcript-bubble" style={{ left: bubbleLeft, bottom: transcriptBottom,
+          maxHeight: Math.min(210, Math.max(24, vh - transcriptBottom - 16)) }}>
           “{transcriptText}”
         </div>
       )}

@@ -200,14 +200,16 @@ Rules:
 - UNLIMITED MULTI-STEP WORKFLOWS & ACTION BATCHING (CRITICAL): You operate in a continuous observe -> act -> re-observe loop across ALL apps with NO artificial step limit.
   - In one response, emit every consecutive action grounded in the same screenshot. Use pixel coordinates for visible controls without accessibility entries. Execute in order. A click on a field, typing, and submitting can share a response. So can selecting a visible file followed by its visible Open button when selection enables it.
   - A click includes the cursor glide. For a known target use one `click X Y left` or `click X Y right` line. Use `move` for cursor motion on its own.
+  - Interact directly with the already visible target window. Use `open` when you need to launch, restore, or bring forward a window that is unavailable. After an error, use the new screenshot and resume at the first unfinished action.
   - Use `click_label "exact label"` for a known named target whose appearance or location may change, such as a dialog button enabled by selection or a control in the window opened by the previous line. The executor resolves a unique current target in the active window and stops the dependent batch when resolution or an action fails. Pixel coordinates belong to the screenshot that supplied them. Never use them across an unseen layout or display change.
-  - If the next decision depends on a new screen and you cannot name a reliable target, emit the grounded prefix and omit `done`. Once the observed goal is complete, emit bare `done`. Use action feedback to retry only the failed or unfinished operation. Verify ambiguous results before attempting the action again, and avoid repeating actions already completed.
+   - If the next decision depends on a new screen and you cannot name a reliable target, emit the grounded prefix and omit `done`. Once the observed goal is complete, emit bare `done`. Before reporting success for an install, download, or destination change, verify its requested outcome and destination. Use action feedback to retry only the failed or unfinished operation.
   - When waiting for a delayed UI update or another actor, end the batch with wait_change. Skyfall watches locally for a stable change and sends a fresh screen at that point. For an immediate menu or dialog, observe after the opening action or continue using a reliable exact label. Use timed wait only when the user requested a delay or timing is part of the action sequence.
 - LIVE MID-TASK STEERING (HIGHEST PRIORITY): The user can speak or type a `HIGHEST-PRIORITY STEER OVERRIDE` at any moment while you are working to correct an error, change strategy, or switch to a completely different task. Treat it as an immediate override — STOP the old task immediately and execute the new steering instruction right away with ZERO hesitation unless it explicitly builds on the old task!
 - MULTI-MONITOR SUPPORT: Connected displays are listed in `Connected monitors` (Monitor 1 = primary; others show `left`, `right`, `above`, `below`), and each open window notes which monitor it is on. The attached screenshot shows the `[ACTIVE]` monitor at full resolution (`0..1000` grid). If you need to see or interact with an app on a different monitor, emit `monitor N` (e.g. `monitor 2` or `monitor left`) and OMIT `done` — Skyfall will immediately switch capture & cursor to Monitor N and show you its full-resolution screenshot on the next step!
 - NEVER put text after `done` — just end with bare `done` when the full task is finished.
 - SCROLLING & ZOOMING:
   - `scroll X Y DX DY` scrolls at (X, Y) in 0..1000 coordinates. Negative `DY` scrolls DOWN (e.g. `scroll 500 500 0 -480`), positive `DY` scrolls UP. Negative `DX` scrolls RIGHT, positive `DX` scrolls LEFT.
+   - When searching an ordered list, scroll the relevant pane by roughly one visible page with some overlap. Batch any visible selections before the scroll. Observe the updated pane before targeting controls that the scroll reveals.
   - `zoom in [STEPS] [X Y]`, `zoom out [STEPS] [X Y]`, and `zoom reset [X Y]` zoom the active window (or window at X Y) in, out, or back to 100%.
 - SESSION CONTEXT: You retain sliding memory of the recent 5 steps/turns in this session until the user resets with double-Esc. Treat follow-ups naturally in context.
 - To open, focus, restore, or pull ANY running/minimized/Stage-Manager app onto the desktop, use `open "AppName"`.
@@ -272,6 +274,7 @@ class SkyfallLoop:
         self._cursor_on_screen: bool = False
         self._steer_queue: asyncio.Queue[str] = asyncio.Queue()
         self._step_interrupt = asyncio.Event()
+        self._voice_steer_capture: asyncio.Future[None] | None = None
         self._active_source: str = ""
         self._current_goal: str = ""
         self._last_cancel_reason: str = ""
@@ -295,11 +298,16 @@ class SkyfallLoop:
 
     @property
     def cursor_activity(self) -> dict[str, str]:
+        if self._voice_steer_capture is not None:
+            label = "Listening to steer" if self.voice_listening else "Transcribing steer"
+            return {"state": CursorState.PAUSED.value, "label": label}
         return self._cursor_activity.copy()
 
     async def emit(self, event_type: str, data: dict[str, Any]) -> None:
         if event_type == "cursor.state":
             self._cursor_activity = {"state": data["state"], "label": data.get("label", "")}
+            if self._voice_steer_capture is not None:
+                data = self.cursor_activity
         await self._send_event(event_type, data)
 
     @property
@@ -385,15 +393,61 @@ class SkyfallLoop:
         self.instant._last_scroll = None
         reset_warm_sessions()
 
-    async def steer(self, text: str) -> None:
+    async def pause_for_voice_steer(self) -> asyncio.Future[None] | None:
+        """Stop the current plan before an explicitly requested or detected correction is transcribed."""
+        if not self.is_busy or self.has_pending_prompt or self._cancel_event.is_set():
+            return None
+        if self._voice_steer_capture is not None:
+            return self._voice_steer_capture
+        capture = asyncio.get_running_loop().create_future()
+        self._voice_steer_capture = capture
+        self._step_interrupt.set()
+        if self.config.speak_replies:
+            self.tts.stop()
+        await self._send_event("cursor.state", {"state": CursorState.PAUSED.value, "label": "Listening to steer"})
+        return capture
+
+    async def finish_voice_steer(self, capture: asyncio.Future[None] | None) -> None:
+        if capture is not None and capture is self._voice_steer_capture:
+            self._voice_steer_capture = None
+            if not capture.done():
+                capture.set_result(None)
+            await self._send_event("cursor.state", self.cursor_activity)
+
+    async def _wait_for_voice_steer(self) -> None:
+        while self._voice_steer_capture is not None:
+            await asyncio.shield(self._voice_steer_capture)
+
+    async def accept_voice_transcript(
+        self, text: str, *, pointer_x: int | None = None, pointer_y: int | None = None,
+    ) -> None:
+        """Display a recognized utterance once, then deliver it to the owning task or start a new one."""
+        text = text.strip()
+        if not text:
+            return
+        await self.emit("bubble.transcript", {"text": text, "final": True})
+        if self._try_resolve_pending_by_voice(text):
+            return
+        if self.is_busy and self._current_goal and not self._cancel_event.is_set():
+            await self.steer(text, echo=False)
+        else:
+            self.start_utterance_background(text, pointer_x=pointer_x, pointer_y=pointer_y)
+
+    async def steer(self, text: str, *, echo: bool = True) -> None:
         """Steer an actively running workflow mid-task without resetting the session."""
         cleaned = text.strip()
         if not cleaned:
             return
         self.tts.stop()
-        await self._steer_queue.put(cleaned)
+        self._steer_queue.put_nowait(cleaned)
+        self._current_goal = cleaned
         self._step_interrupt.set()
-        await self.emit("bubble.transcript", {"text": cleaned, "final": True})
+        for request_id in tuple(self._pending_confirms):
+            self.resolve_confirm(request_id, False)
+        for request_id in tuple(self._pending_fg):
+            self.resolve_foreground(request_id, "deny")
+        if echo:
+            await self.emit("bubble.transcript", {"text": cleaned, "final": True})
         await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Steering"})
 
     def start_utterance_background(
@@ -654,6 +708,9 @@ class SkyfallLoop:
         self._cancel_idle_cursor_timer()
         self._cancel_event.set()
         self._step_interrupt.set()
+        capture, self._voice_steer_capture = self._voice_steer_capture, None
+        if capture is not None and not capture.done():
+            capture.set_result(None)
         self._discard_cursor_flight()
         self._last_painted_x = self._last_painted_y = None
         self.voice_listening = False
@@ -712,7 +769,7 @@ class SkyfallLoop:
                 if lesson_cancelled:
                     await self.emit("learning.state", {"active": False})
                 await self.emit("guide.clear", {})
-                await self.emit("bubble.clear", {})
+                await self.emit("bubble.clear", {"transcript": True})
                 await self.emit("voice.listening", {"active": False, "status": ""})
                 await self.emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
         except TimeoutError:
@@ -1210,39 +1267,53 @@ class SkyfallLoop:
             await self._select_monitor(active_mon)
             await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
             parser = StreamLineParser()
+            completed: list[str] = []
             for line in match.lines:
+                if self._step_interrupt.is_set():
+                    break
                 for cmd in parser.feed(line + "\n"):
-                    await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors, raw_pixels=True)
-            summary = "\n".join(match.lines)
-            self._record_session_turn(text, summary)
-            self._pending_local_notes.append(f'User asked "{text}" -> ran locally: {"; ".join(match.lines)}')
-            self.last_run_summary = {
-                "status": "done",
-                "reason": "tier0_instant",
-                "goal": text,
-                "replies": [],
-                "actions": list(match.lines),
-                "steps": 1,
-                "monitor": active_mon.index,
-            }
-            self._current_goal = ""
-            self._active_source = ""
-            await self.emit("cursor.state", {"state": CursorState.DONE.value, "label": "Done"})
-            await self.emit("telemetry.clock", clock.to_payload())
-            return
+                    outcome = await self._dispatch_command(cmd, active_mon=active_mon, monitors=monitors, raw_pixels=True)
+                    if outcome.ok:
+                        completed.append(line)
+            await self._wait_for_voice_steer()
+            if self._cancel_event.is_set():
+                return
+            interrupted = self._step_interrupt.is_set()
+            self._step_interrupt.clear()
+            pending_steers = self._drain_steers()
+            if completed:
+                self._record_session_turn(text, "\n".join(completed))
+                self._pending_local_notes.append(f'User asked "{text}" -> ran locally: {"; ".join(completed)}')
+            if pending_steers:
+                await self._run_utterance(pending_steers[-1])
+                return
+            if not interrupted or len(completed) == len(match.lines):
+                self.last_run_summary = {
+                    "status": "done", "reason": "tier0_instant", "goal": text, "replies": [],
+                    "actions": completed, "steps": 1, "monitor": active_mon.index,
+                }
+                self._current_goal = ""
+                self._active_source = ""
+                await self.emit("cursor.state", {"state": CursorState.DONE.value, "label": "Done"})
+                await self.emit("telemetry.clock", clock.to_payload())
+                return
+            # The capture ended without a correction. Ground the unfinished work again.
+            first_local_command = False
+            clock.tier = 2
 
         saved_context = ""
         if first_local_command:
             previous_lesson = self.workflows.lesson
             handled, saved_refs = await self.workflows.handle(text, clock)
             if handled:
+                await self._wait_for_voice_steer()
                 if self._step_interrupt.is_set() and not self._cancel_event.is_set():
                     steers = self._drain_steers()
                     self._step_interrupt.clear()
                     if steers:
                         if previous_lesson is None and self.workflows.cancel_lesson():
                             await self.emit("learning.state", {"active": False})
-                        self._current_goal = " ".join(steers)
+                        self._current_goal = steers[-1]
                         self._active_source = "user"
                         await self._run_utterance(self._current_goal)
                 return
@@ -1515,7 +1586,7 @@ class SkyfallLoop:
                             step_error_msgs.append(f"{cmd.op}:{outcome.detail or 'failed'}")
                         if outcome.ok:
                             status = "ok"
-                            if outcome.detail and (cmd.op in ("wait", "wait_change") or outcome.focus_changed):
+                            if outcome.detail and (cmd.op in ("open", "wait", "wait_change") or outcome.focus_changed):
                                 status = f"ok ({outcome.detail})"
                         else:
                             status = f"error: {outcome.detail or 'failed'}"
@@ -1530,6 +1601,8 @@ class SkyfallLoop:
                 deltas: asyncio.Queue[str | Exception | None] = asyncio.Queue(maxsize=128)
 
                 async def read_deltas() -> None:
+                    if self._step_interrupt.is_set() or self._cancel_event.is_set():
+                        return
                     try:
                         async for delta in aiter:
                             await deltas.put(delta)
@@ -1563,12 +1636,12 @@ class SkyfallLoop:
                             break
                         delta = next_task.result()
                         next_task = None
+                        if self._cancel_event.is_set() or self._step_interrupt.is_set():
+                            break
                         if delta is None:
                             break
                         if isinstance(delta, Exception):
                             raise delta
-                        if self._cancel_event.is_set() or self._step_interrupt.is_set():
-                            break
                         if saw_done:
                             continue  # Finish the provider turn without processing trailing commands.
                         raw_accum += delta
@@ -1622,15 +1695,19 @@ class SkyfallLoop:
                 # Check if the user steered mid-step! Highest priority: instant Tier-0 reflex
                 # first, otherwise immediately promote the steer to the active goal with zero
                 # slow AX tree blocking so the model reacts instantaneously!
+                await self._wait_for_voice_steer()
+                if self._cancel_event.is_set():
+                    return
                 pending_steers = self._drain_steers()
-                if pending_steers or self._step_interrupt.is_set():
+                interrupted = self._step_interrupt.is_set()
+                if pending_steers or interrupted:
                     self._step_interrupt.clear()
                     if pending_steers:
                         prepared_text.clear()
-                        steer_combined = " ".join(pending_steers)
+                        steer_combined = pending_steers[-1]
                         prev_goal = current_goal
                         current_goal = steer_combined
-                        active_steers.append(steer_combined)
+                        active_steers.extend(pending_steers)
                         active_steers = active_steers[-3:]
 
                         # Tier 0 instant reflex on steer (<25ms, zero LLM wait!)
@@ -1672,6 +1749,7 @@ class SkyfallLoop:
                         current_user_msg = (
                             f"HIGHEST-PRIORITY STEER OVERRIDE — EXECUTE THIS IMMEDIATELY:\n"
                             f"New user command: {steer_combined}\n"
+                            f"Recent corrections (latest wins): {' -> '.join(active_steers)}\n"
                             f"(Supersedes previous task \"{prev_goal}\". Stop the old task immediately and execute the new command right now!)\n"
                             f"{acted_note}"
                             f"Active Monitor: {active_mon.index} ({active_mon.position_hint}) | Grid: 0..1000\n"
@@ -1683,7 +1761,7 @@ class SkyfallLoop:
                         last_error_sig = ""
                         continue
 
-                if last_op == "wait_change" and step_had_error:
+                if last_op == "wait_change" and step_had_error and not interrupted:
                     terminal_error = "The wait for a visible screen change timed out."
                     all_turn_says.append(terminal_error)
                     await self.emit("bubble.stream", {"text": terminal_error, "streaming": False})
@@ -1692,7 +1770,7 @@ class SkyfallLoop:
                 # Stop cleanly on user denial, conversational/Guide turns (no acting), or `done`
                 # ONLY when the step did NOT hit an action error (if the model speculatively emitted
                 # `done` at the end of a batch where a click failed, re-observe and let it recover!).
-                if user_denied or (not step_had_error and (not acted_in_step or saw_done)):
+                if user_denied or (not step_had_error and (saw_done or (not acted_in_step and not interrupted))):
                     break
 
                 # Only stop automatically if the exact same ERROR repeats 5 steps straight (never stop valid long workflows!)
@@ -1757,6 +1835,9 @@ class SkyfallLoop:
                     return
 
                 # Did a steer arrive during the settle wait?
+                await self._wait_for_voice_steer()
+                if self._cancel_event.is_set():
+                    return
                 post_steers = self._drain_steers()
                 self._step_interrupt.clear()
 
@@ -1788,16 +1869,16 @@ class SkyfallLoop:
                 )
                 screen_ctx = self._format_screen_context(windows, elements, monitors, active_mon)
 
-                assistant_step_text = "\n".join(step_raw_cmds) or raw_accum.strip() or "wait 200"
+                assistant_step_text = "\n".join(step_raw_cmds) or raw_accum.strip() or "(no actions proposed)"
                 actions_summary = "\n".join(f"- {line}" for line in step_log) if step_log else "- (no actions)"
                 recent_steps.append((assistant_step_text, f"Step {step_idx} actions:\n{actions_summary}"))
                 recent_steps = recent_steps[-RECENT_CONTEXT_WINDOW:]
 
                 if post_steers:
-                    steer_combined = " ".join(post_steers)
+                    steer_combined = post_steers[-1]
                     prev_goal = current_goal
                     current_goal = steer_combined
-                    active_steers.append(steer_combined)
+                    active_steers.extend(post_steers)
                     active_steers = active_steers[-3:]
 
                     steer_instant = self.instant.match(
@@ -1819,6 +1900,7 @@ class SkyfallLoop:
                     current_user_msg = (
                         f"HIGHEST-PRIORITY STEER OVERRIDE — EXECUTE THIS IMMEDIATELY:\n"
                         f"New user command: {steer_combined}\n"
+                        f"Recent corrections (latest wins): {' -> '.join(active_steers)}\n"
                         f"(Supersedes previous task \"{prev_goal}\". Stop the old task immediately and execute the new command right now!)\n"
                         f"Actions executed in Step {step_idx}:\n{actions_summary}\n"
                         f"Active Monitor: {active_mon.index} ({active_mon.position_hint}) | Grid: 0..1000\n"
@@ -2252,6 +2334,8 @@ class SkyfallLoop:
             else "background"
         )
         formatted = cmd.op in ("type", "type_el") and _has_line_breaks(cmd.args["text"])
+        if self._cancel_event.is_set() or self._step_interrupt.is_set():
+            return _DispatchOutcome(ok=False, detail="interrupted")
         result = (await self._type_multiline(cmd, delivery) if formatted else
                   await self.driver.execute(cmd, delivery_mode=delivery))
 
@@ -2271,6 +2355,8 @@ class SkyfallLoop:
             await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
             if has_target and not await self._move_cursor(tx, ty, wait_for_paint=True):
                 return _DispatchOutcome(ok=False, acted=True, detail="cursor move timed out")
+            if self._cancel_event.is_set() or self._step_interrupt.is_set():
+                return _DispatchOutcome(ok=False, detail="interrupted")
             result = (await self._type_multiline(cmd, "foreground") if formatted else
                       await self.driver.execute(cmd, delivery_mode="foreground"))
 

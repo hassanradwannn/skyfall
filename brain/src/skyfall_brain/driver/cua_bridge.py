@@ -869,6 +869,16 @@ class CuaDriverBridge:
         wid = matched.get("window_id")
         self.active_pid = int(pid) if pid is not None else self.active_pid
         self.active_window_id = int(wid) if wid is not None else self.active_window_id
+        app_name = str(matched.get("app_name") or "").strip().casefold()
+        if needle.casefold().removesuffix(".exe") == app_name.removesuffix(".exe") and desktop_focus.on_screen(matched):
+            identity = desktop_focus.window_identity(matched)
+            focus = await self.focused_window(wins)
+            if identity is not None and focus is not None and focus.identity == identity:
+                center = focus.center or desktop_focus.center_of(matched)
+                if center is not None:
+                    return ActionResult(ok=True, route="already_focused", effect="confirmed",
+                                        message="The requested window is already in the foreground.",
+                                        target_x=center[0], target_y=center[1])
 
         if sys.platform.startswith("linux") and wid is not None:
             hex_wid = hex(int(wid))

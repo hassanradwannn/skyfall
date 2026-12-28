@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
@@ -1808,9 +1808,10 @@ def test_listen_for_steers_off_by_default_and_manual_shortcut_triggers_steer(mon
 
     # End-to-end handle_session test:
     # 1) Typed task with listen_for_steers=False never auto-opens steering mic.
-    # 2) Sending input.voice.start while the task is running immediately opens "Listening to steer…",
-    #    records the manual steer, delivers it to the running task, and resets voice.listening=False!
+    # 2) Two manual corrections each pause the old plan before the transcript is ready.
     monkeypatch.setattr(loop_mod, "capture_frame_now", lambda *a, **kw: None)
+    provider_prompts = []
+    drivers = []
 
     class _FakeDriver(_BackgroundNeedsForegroundDriver):
         connected = True
@@ -1833,9 +1834,10 @@ def test_listen_for_steers_off_by_default_and_manual_shortcut_triggers_steer(mon
         async def stream(self, messages, *, images=(), tools=(), max_tokens=800):
             self.calls += 1
             self.timing.mark_headers()
-            if self.calls == 1:
-                await asyncio.sleep(5.0)
-                yield 'say "Original"\ndone\n'
+            provider_prompts.append(messages[-1].content)
+            if self.calls <= 2:
+                await asyncio.sleep(0.46 if self.calls == 1 else 0.35)
+                yield 'click 700 700 left\nsay "Stale plan"\ndone\n'
                 return
             self.timing.mark_token()
             yield 'say "Steered!"\ndone\n'
@@ -1860,7 +1862,7 @@ def test_listen_for_steers_off_by_default_and_manual_shortcut_triggers_steer(mon
             self.record_calls += 1
             try:
                 await asyncio.sleep(0.03)
-                return b"\x01\x02" * 2000 if self.record_calls == 1 else b""
+                return b"\x01\x02" * 2000 if self.record_calls <= 2 else b""
             finally:
                 self.active = False
 
@@ -1869,15 +1871,18 @@ def test_listen_for_steers_off_by_default_and_manual_shortcut_triggers_steer(mon
 
         def __init__(self, spec: str = "parakeet:v3", **_kw) -> None:
             self.spec = spec
+            self.calls = 0
 
         async def prewarm(self) -> bool:
             return True
 
         async def transcribe(self, _pcm: bytes) -> str:
-            return "actually open terminal"
+            self.calls += 1
+            await asyncio.sleep(0.22)
+            return ["Use the E drive for the export", "Save it in the Projects folder on E"][self.calls - 1]
 
     class _FakeWS:
-        def __init__(self, incoming: list[tuple[float, dict[str, Any]]]) -> None:
+        def __init__(self, incoming: list[tuple[float | Callable[[list], bool], dict[str, Any] | bytes]]) -> None:
             self._incoming = list(incoming)
             self.sent: list[dict[str, Any]] = []
 
@@ -1887,13 +1892,17 @@ def test_listen_for_steers_off_by_default_and_manual_shortcut_triggers_steer(mon
         def __aiter__(self):
             return self
 
-        async def __anext__(self) -> str:
+        async def __anext__(self) -> str | bytes:
             if not self._incoming:
                 raise StopAsyncIteration
             delay, payload = self._incoming.pop(0)
-            if delay > 0:
+            if callable(delay):
+                async with asyncio.timeout(4):
+                    while not delay(self.sent):
+                        await asyncio.sleep(0.01)
+            elif delay > 0:
                 await asyncio.sleep(delay)
-            return _json.dumps(payload)
+            return payload if isinstance(payload, bytes) else _json.dumps(payload)
 
     class _FakeUpdater:
         class _Status:
@@ -1915,7 +1924,12 @@ def test_listen_for_steers_off_by_default_and_manual_shortcut_triggers_steer(mon
         async def stop(self) -> None:
             pass
 
-    monkeypatch.setattr(server_mod, "CuaDriverBridge", lambda **_kw: _FakeDriver())
+    def make_driver(**_kw):
+        driver = _FakeDriver()
+        drivers.append(driver)
+        return driver
+
+    monkeypatch.setattr(server_mod, "CuaDriverBridge", make_driver)
     monkeypatch.setattr(server_mod, "MicRecorder", _FakeMic)
     monkeypatch.setattr(server_mod, "SpeechRecognizer", _FakeSTT)
     monkeypatch.setattr(server_mod, "DoubleEscapeWatcher", _NoopEscWatcher)
@@ -1925,14 +1939,18 @@ def test_listen_for_steers_off_by_default_and_manual_shortcut_triggers_steer(mon
     monkeypatch.setattr(loop_mod, "create_provider", lambda _s, _c: _SteerableProvider())
 
     async def _run_session():
-        # Step 1: Send typed task, wait 0.25s (must NOT auto-open steering mic!),
-        # Step 2: Send input.voice.start while busy (MUST open "Listening to steer…" and steer!),
-        # Step 3: Wait for steered task to finish cleanly.
+        def processing(messages):
+            return sum(m["type"] == "voice.listening" and bool(m["data"].get("processing")) for m in messages)
+
+        # Deliver both corrections while an obsolete reply could still commit a click.
         ws = _FakeWS(
             [
                 (0.02, {"type": "input.text", "data": {"text": "open settings"}}),
-                (0.28, {"type": "input.voice.start", "data": {}}),
-                (0.45, {"type": "input.voice.stop", "data": {}}),
+                (lambda _: len(provider_prompts) == 1, {"type": "input.voice.start", "data": {}}),
+                (lambda _: len(provider_prompts) == 2, {"type": "input.voice.start", "data": {}}),
+                (lambda messages: processing(messages) == 2, {"type": "input.voice.stop", "data": {}}),
+                (lambda messages: any(m["type"] == "bubble.stream" and "Steered!" in m["data"].get("text", "")
+                                      for m in messages), {"type": "session.sync", "data": {}}),
             ]
         )
         await server_mod.handle_session(ws, Config(mode=ExecutionMode.DRIVE), _FakeUpdater())  # type: ignore[arg-type]
@@ -1944,11 +1962,17 @@ def test_listen_for_steers_off_by_default_and_manual_shortcut_triggers_steer(mon
         assert active_voice, f"Expected manual steer voice.listening event, got: {voice_events}"
         assert active_voice[0].get("steering") is True
         assert "steer" in str(active_voice[0].get("status", "")).lower()
-        # Steered transcript and steered reply must have arrived!
-        assert any(
-            m.get("type") == "bubble.transcript" and "actually open terminal" in str(m["data"].get("text"))
+        transcripts = [
+            m["data"]["text"]
             for m in ws.sent
-        )
+            if m.get("type") == "bubble.transcript" and m["data"].get("final")
+        ]
+        assert transcripts == ["Use the E drive for the export", "Save it in the Projects folder on E"]
+        assert "New user command: Use the E drive for the export" in provider_prompts[1]
+        assert "New user command: Save it in the Projects folder on E" in provider_prompts[2]
+        assert not any("Stale plan" in str(m["data"].get("text")) for m in ws.sent)
+        assert drivers[0].calls == []
+        assert any(m["type"] == "cursor.state" and m["data"].get("state") == "paused" for m in ws.sent)
         assert any(
             m.get("type") == "bubble.stream" and "Steered!" in str(m["data"].get("text"))
             for m in ws.sent
@@ -1970,6 +1994,19 @@ def test_listen_for_steers_off_by_default_and_manual_shortcut_triggers_steer(mon
             if m.get("type") == "voice.listening" and m["data"].get("active") is True
         ]
         assert quiet_voice == [], f"Auto-steer mic should stay OFF by default, got: {quiet_voice}"
+
+        # Incoming PCM is transcribed off the control socket, so Stop can abort it immediately.
+        payload = server_mod.MEDIA_HEADER.pack(b"SF", 2, 0, 0, 0, 1, 0) + b"\x01\x02" * 2000
+        ws_abort = _FakeWS([
+            (0.0, payload),
+            (0.0, {"type": "input.voice.final", "data": {}}),
+            (lambda messages: processing(messages) == 1,
+             {"type": "input.cancel", "data": {"reason": "global_double_escape"}}),
+            (0.27, {"type": "session.sync", "data": {}}),
+        ])
+        await server_mod.handle_session(ws_abort, Config(mode=ExecutionMode.DRIVE), _FakeUpdater())  # type: ignore[arg-type]
+        assert not any(m["type"] == "bubble.transcript" for m in ws_abort.sent)
+        assert any(m["type"] == "cursor.state" and m["data"].get("state") == "idle" for m in ws_abort.sent)
 
     asyncio.run(_run_session())
 

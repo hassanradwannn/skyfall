@@ -148,6 +148,8 @@ body,
 .sf-transcript-bubble {
   position: fixed;
   max-width: 340px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
   padding: 6px 12px;
   border-radius: 12px;
   background: rgba(20, 21, 24, 0.86);

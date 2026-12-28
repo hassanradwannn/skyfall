@@ -250,8 +250,12 @@ async def handle_session(
     mic_task: asyncio.Task[None] | None = None
     approval_mic = MicRecorder(preferred_device=config.mic_device)
     approval_mic_task: asyncio.Task[None] | None = None
+    incoming_voice_task: asyncio.Task[None] | None = None
     voice_session_active = False
+    voice_finish_requested = False
     manual_steer_requested = False
+    external_voice_listening = False
+    steer_capture: asyncio.Future[None] | None = None
     steer_wake_event = asyncio.Event()
     installing_vendors: set[str] = set()
     pcm_buffer = bytearray()
@@ -283,19 +287,31 @@ async def handle_session(
         await hub.sync_mcp_http()
 
     def stop_voice_capture() -> None:
-        nonlocal voice_session_active, manual_steer_requested
+        nonlocal voice_session_active, voice_finish_requested, manual_steer_requested, external_voice_listening
         voice_session_active = False
+        voice_finish_requested = False
         manual_steer_requested = False
+        external_voice_listening = False
         steer_wake_event.set()
         mic.request_stop()
         approval_mic.request_stop()
         pcm_buffer.clear()
         current = asyncio.current_task()
-        for pending in (mic_task, approval_mic_task):
+        for pending in (mic_task, approval_mic_task, incoming_voice_task):
             if pending is not None and pending is not current and not pending.done():
                 pending.cancel()
 
     loop.on_cancel = stop_voice_capture
+
+    async def pause_for_steer() -> None:
+        nonlocal steer_capture
+        if steer_capture is None or steer_capture.done():
+            steer_capture = await loop.pause_for_voice_steer()
+
+    async def finish_steer_capture() -> None:
+        nonlocal steer_capture
+        capture, steer_capture = steer_capture, None
+        await loop.finish_voice_steer(capture)
 
     async def _on_global_double_esc() -> None:
         await loop.cancel(reason="global_double_escape")
@@ -446,21 +462,27 @@ async def handle_session(
         vm = voice_models_status()
         return bool(vm.get("stt_ready"))
 
-    def _start_native_mic_session(*, start_turn: int = 0, manual_steer: bool = False) -> None:
-        nonlocal voice_session_active, manual_steer_requested, mic_task
+    async def _start_native_mic_session(*, start_turn: int = 0, manual_steer: bool = False) -> None:
+        nonlocal voice_session_active, voice_finish_requested, manual_steer_requested, mic_task
+        if mic_task and not mic_task.done() and not voice_session_active:
+            await emit("voice.listening", {"active": False, "status": ""})
+            return
+        if voice_finish_requested:
+            return
         if manual_steer:
             manual_steer_requested = True
             steer_wake_event.set()
+            await pause_for_steer()
         if mic_task and not mic_task.done():
             return
         voice_session_active = True
 
         async def _run_native_mic() -> None:
-            nonlocal voice_session_active, manual_steer_requested
+            nonlocal voice_session_active, voice_finish_requested, manual_steer_requested
             turn = start_turn
             empty_initial_retries = 0
             try:
-                while voice_session_active:
+                while voice_session_active and not voice_finish_requested:
                     active_task = loop.active_task
                     if active_task is not None and not active_task.done():
                         # Only keep the mic open while working if auto-steer is enabled in Settings
@@ -489,34 +511,37 @@ async def handle_session(
                         # CONCURRENT STEERING MODE (auto-steer ON or user pressed shortcut while working!)
                         is_manual = manual_steer_requested
                         await loop.tts.wait_until_done()
-                        if not voice_session_active:
+                        if not voice_session_active or voice_finish_requested:
                             break
-                        if active_task.done():
-                            manual_steer_requested = False
-                            continue
                         await emit(
                             "voice.listening",
                             {"active": True, "status": "Listening to steer…", "steering": True},
                         )
+                        if voice_finish_requested:
+                            break
 
                         def _wake_on_task_done(_t: asyncio.Task[None]) -> None:
-                            mic.request_stop()
+                            if steer_capture is None and not manual_steer_requested:
+                                mic.request_stop()
 
-                        active_task.add_done_callback(_wake_on_task_done)
+                        if not is_manual:
+                            active_task.add_done_callback(_wake_on_task_done)
                         try:
                             async def _on_lvl_steer(lvl: float) -> None:
                                 await emit("voice.level", {"level": lvl})
 
                             pcm = await mic.record(
                                 on_level=_on_lvl_steer,
+                                on_speech=pause_for_steer,
                                 max_seconds=15.0 if is_manual else 45.0,
                                 silence_seconds=0.80 if is_manual else 0.75,
                                 no_speech_timeout=8.0 if is_manual else 0.0,
-                                speech_threshold=0.008 if is_manual else 0.018,
+                                speech_threshold=0.0055 if is_manual else 0.018,
                                 min_speech_ms=100.0 if is_manual else 180.0,
                                 require_speech=True,
                             )
-                        except Exception:
+                        except Exception as exc:
+                            await emit("bubble.transcript", {"text": f"Microphone error: {exc}", "final": True})
                             pcm = b""
                         finally:
                             active_task.remove_done_callback(_wake_on_task_done)
@@ -525,33 +550,25 @@ async def handle_session(
 
                         if not voice_session_active:
                             break
-                        if is_manual and not config.listen_for_steers:
-                            # Close manual steer mic indicator immediately (before transcription/continue)
-                            # so Rust voice_listening always resets cleanly even if active_task finishes mid-STT.
-                            await emit(
-                                "voice.listening",
-                                {
-                                    "active": False,
-                                    "status": "Transcribing…" if (pcm and len(pcm) >= 3200) else "",
-                                },
-                            )
-                        if pcm and len(pcm) >= 3200:
+                        has_audio = len(pcm) >= 3200
+                        await emit("voice.listening", {"active": False, "steering": True, "processing": has_audio,
+                                                       "status": "Transcribing…" if has_audio else ""})
+                        if has_audio:
+                            await pause_for_steer()
                             try:
-                                heard = await stt.transcribe(pcm)
-                            except Exception:
+                                async with asyncio.timeout(18.0):
+                                    heard = (await stt.transcribe(pcm)).strip()
+                            except Exception as exc:
                                 heard = ""
-                            if is_manual and not config.listen_for_steers:
-                                await emit("voice.listening", {"active": False, "status": ""})
-                            if voice_session_active and heard and (is_manual or _is_meaningful_steer(heard)):
-                                await emit("bubble.transcript", {"text": heard, "final": True})
-                                if loop.is_busy or loop.has_pending_prompt:
-                                    await loop.handle_utterance(heard)
-                                    await asyncio.sleep(0.25)
+                                await emit("bubble.transcript",
+                                           {"text": f"Speech error: {exc or 'Transcription timed out'}", "final": True})
+                            if voice_session_active and heard:
+                                if is_manual or _is_meaningful_steer(heard):
+                                    await loop.accept_voice_transcript(heard)
                                 else:
-                                    loop.start_utterance_background(heard)
-                                    await asyncio.sleep(0.25)
-                                    turn += 1
-                                    continue
+                                    await emit("bubble.transcript", {"text": heard, "final": True})
+                        await finish_steer_capture()
+                        await emit("voice.listening", {"active": False, "status": ""})
                         if active_task.done():
                             # Task finished -> wait for TTS, then open 3s follow-up listening!
                             await loop.tts.wait_until_done()
@@ -559,6 +576,8 @@ async def handle_session(
                                 break
                             await asyncio.sleep(0.25)
                             turn += 1
+                        elif has_audio:
+                            await asyncio.sleep(0.25)
                         continue
 
                     # IDLE / FOLLOW-UP MODE (8s initial wait, 3.0s follow-up silence timeout)
@@ -569,7 +588,15 @@ async def handle_session(
                         {"active": True, "status": status_label, "followup": is_followup},
                     )
                     await loop.emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
+                    if voice_finish_requested:
+                        break
                     preview: asyncio.Task[str] | None = None
+
+                    async def preview_transcript(audio: bytes, sample_rate: int) -> str:
+                        text = (await stt.transcribe(audio, sample_rate)).strip()
+                        if voice_session_active and text and preview is asyncio.current_task():
+                            await emit("bubble.transcript", {"text": text, "final": False})
+                        return text
 
                     def on_pause(audio: bytes, sample_rate: int) -> None:
                         nonlocal preview
@@ -578,7 +605,7 @@ async def handle_session(
                                 preview.cancel()
                             elif not preview.cancelled():
                                 preview.exception()  # Discard the result from an interrupted pause.
-                        preview = asyncio.create_task(stt.transcribe(audio, sample_rate)) if audio else None
+                        preview = asyncio.create_task(preview_transcript(audio, sample_rate)) if audio else None
 
                     async def read_voice() -> str | None:
                         async def on_level(lvl: float) -> None:
@@ -597,14 +624,15 @@ async def handle_session(
                             )
                             if not voice_session_active or len(pcm) < 3200:
                                 return None
-                            await emit("voice.listening", {"active": False, "status": "Transcribing…"})
-                            if preview is not None:
-                                try:
-                                    if text := await preview:
-                                        return text
-                                except Exception:
-                                    pass  # Fall back to the final clip if the local preview was unavailable.
-                            return await stt.transcribe(pcm)
+                            await emit("voice.listening", {"active": False, "processing": True, "status": "Transcribing…"})
+                            async with asyncio.timeout(18.0):
+                                if preview is not None:
+                                    try:
+                                        if text := await preview:
+                                            return text
+                                    except Exception:
+                                        pass  # Fall back to the final clip if the local preview was unavailable.
+                                return (await stt.transcribe(pcm)).strip()
                         finally:
                             if preview is not None:
                                 if not preview.done():
@@ -638,14 +666,17 @@ async def handle_session(
                     empty_initial_retries = 0
 
                     await emit("voice.listening", {"active": False, "status": ""})
-                    await emit("bubble.transcript", {"text": heard, "final": True})
                     # Start utterance non-blocking and debounce 250ms before opening steering mic
                     # so trailing breath/room reverb from this utterance never triggers a phantom steer!
-                    loop.start_utterance_background(heard)
+                    await loop.accept_voice_transcript(heard)
+                    await finish_steer_capture()
                     await asyncio.sleep(0.25)
                     turn += 1
             finally:
                 voice_session_active = False
+                voice_finish_requested = False
+                manual_steer_requested = False
+                await finish_steer_capture()
                 await emit("voice.listening", {"active": False, "status": ""})
                 if not loop.is_busy:
                     await loop.emit("cursor.state", {"state": CursorState.IDLE.value, "label": ""})
@@ -657,7 +688,23 @@ async def handle_session(
             return
         await asyncio.sleep(0.18)
         if not task.done() and not (mic_task and not mic_task.done()):
-            _start_native_mic_session(start_turn=1)
+            await _start_native_mic_session(start_turn=1)
+
+    async def accept_external_voice(text: str, clip: bytes, pointer_x: int | None, pointer_y: int | None) -> None:
+        try:
+            if clip:
+                await emit("voice.listening", {"active": False, "processing": True, "status": "Transcribing…"})
+                async with asyncio.timeout(18.0):
+                    text = await stt.transcribe(clip)
+            if text.strip():
+                await loop.accept_voice_transcript(text, pointer_x=pointer_x, pointer_y=pointer_y)
+            elif clip:
+                await emit("bubble.transcript", {"text": "No speech recognized.", "final": True})
+        except Exception as exc:
+            await emit("bubble.transcript", {"text": f"Speech error: {exc or 'Transcription timed out'}", "final": True})
+        finally:
+            await finish_steer_capture()
+            await emit("voice.listening", {"active": False, "status": ""})
 
     try:
         async for raw in ws:
@@ -694,6 +741,9 @@ async def handle_session(
                         pointer_y=data.get("pointer_y"),
                         provider_override=prov_ov,
                     )
+                    if steer_capture is not None or external_voice_listening:
+                        stop_voice_capture()
+                        await finish_steer_capture()
                     if not prov_ov:
                         asyncio.create_task(_maybe_auto_listen_for_steer(task))
             elif mtype == "demo.run":
@@ -706,7 +756,12 @@ async def handle_session(
                 )
             elif mtype == "input.voice.start":
                 listen_reason = str(data.get("reason") or "").strip().lower()
-                if listen_reason in ("confirm", "foreground") and mic_task and not mic_task.done():
+                if data.get("external"):
+                    external_voice_listening = True
+                    await pause_for_steer()
+                    await emit("voice.listening", {"active": True, "steering": loop.is_busy,
+                                                   "status": "Listening to steer…" if loop.is_busy else "Listening…"})
+                elif listen_reason in ("confirm", "foreground") and mic_task and not mic_task.done():
                     # Concurrent steering mic is already listening (or will pick up the reply) when active!
                     if not mic.active:
                         if approval_mic_task and not approval_mic_task.done():
@@ -729,66 +784,53 @@ async def handle_session(
                                 if pcm and len(pcm) >= 3200:
                                     heard = await stt.transcribe(pcm)
                                     if heard:
-                                        await emit("bubble.transcript", {"text": heard, "final": True})
-                                        await loop.handle_utterance(heard)
+                                        if loop.has_pending_prompt:
+                                            await loop.accept_voice_transcript(heard)
+                                        else:
+                                            await emit("bubble.transcript", {"text": heard, "final": True})
                             except Exception:
                                 pass
                             finally:
                                 await emit("voice.listening", {"active": False, "status": ""})
 
                         approval_mic_task = asyncio.create_task(_run_approval_mic())
-                elif mic_task and not mic_task.done():
-                    if loop.is_busy and not mic.active:
-                        # Pressing the listen shortcut while working (with auto-steer off) immediately
-                        # engages voice steering for this task!
-                        manual_steer_requested = True
-                        steer_wake_event.set()
-                    else:
-                        # Strictly idempotent: duplicate start events (OS hotkey repeat, UI race)
-                        # must never toggle listening OFF — only `input.voice.stop` stops listening.
-                        await emit(
-                            "voice.listening",
-                            {
-                                "active": True,
-                                "status": "Listening to steer…" if loop.is_busy else "Listening…",
-                                "steering": loop.is_busy,
-                            },
-                        )
-                else:
-                    _start_native_mic_session(
+                elif incoming_voice_task is None or incoming_voice_task.done():
+                    external_voice_listening = False
+                    await _start_native_mic_session(
                         start_turn=1 if loop.is_busy else 0,
                         manual_steer=loop.is_busy,
                     )
             elif mtype == "input.voice.stop":
-                voice_session_active = False
-                manual_steer_requested = False
-                steer_wake_event.set()
-                mic.request_stop()
-                approval_mic.request_stop()
+                if data.get("discard"):
+                    stop_voice_capture()
+                    await finish_steer_capture()
+                    await emit("voice.listening", {"active": False, "status": ""})
+                elif voice_session_active:
+                    # Finish the current utterance even if capture or transcription is still in progress.
+                    voice_finish_requested = True
+                    steer_wake_event.set()
+                    mic.request_stop()
+                    approval_mic.request_stop()
+                elif approval_mic_task is not None and not approval_mic_task.done():
+                    approval_mic.request_stop()
+                elif incoming_voice_task is None or incoming_voice_task.done():
+                    external_voice_listening = False
+                    await finish_steer_capture()
+                    await emit("voice.listening", {"active": False, "status": ""})
             elif mtype == "input.voice.partial":
                 if not loop.is_busy:
                     await loop.emit("cursor.state", {"state": CursorState.LISTENING.value, "label": "Listening"})
                 if txt := data.get("text"):
                     await emit("bubble.transcript", {"text": str(txt), "final": False})
             elif mtype == "input.voice.final":
-                text = str(data.get("text") or "").strip()
-                if not text and pcm_buffer:
-                    clip = bytes(pcm_buffer)
+                if incoming_voice_task is None or incoming_voice_task.done():
+                    external_voice_listening = False
+                    text = str(data.get("text") or "").strip()
+                    clip = bytes(pcm_buffer) if not text else b""
                     pcm_buffer.clear()
-                    try:
-                        text = await stt.transcribe(clip)
-                    except Exception as exc:
-                        await emit("bubble.stream", {"text": f"Speech error: {exc}", "streaming": False})
-                        continue
-                pcm_buffer.clear()
-                if text:
-                    await emit("bubble.transcript", {"text": text, "final": True})
-                    asyncio.create_task(
-                        loop.handle_utterance(
-                            text,
-                            pointer_x=data.get("pointer_x"),
-                            pointer_y=data.get("pointer_y"),
-                        )
+                    await pause_for_steer()
+                    incoming_voice_task = asyncio.create_task(
+                        accept_external_voice(text, clip, data.get("pointer_x"), data.get("pointer_y"))
                     )
             elif mtype == "input.cancel":
                 await loop.cancel(reason=str(data.get("reason") or "escape"))

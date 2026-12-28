@@ -26,6 +26,28 @@ LEFT = MonitorInfo(1, 0, 0, 1000, 700, True, "primary")
 RIGHT = MonitorInfo(2, 1000, 0, 1000, 700, False, "right")
 
 
+@pytest.mark.parametrize(("platform", "app_name"), [("win32", "Fixture.exe"), ("linux", "Fixture"), ("darwin", "Fixture")])
+async def test_open_reuses_the_verified_foreground_window(monkeypatch, platform, app_name):
+    driver = CuaDriverBridge(dry_fallback=True)
+    window = {"pid": 42, "window_id": 12, "app_name": app_name}
+
+    async def windows():
+        return [window]
+
+    async def focus(records):
+        assert records == [window]
+        return FocusedWindow(WindowIdentity(12, 42), center=(500, 350))
+
+    monkeypatch.setattr(cua_bridge, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(driver, "refresh_windows", windows)
+    monkeypatch.setattr(driver, "focused_window", focus)
+
+    result = await driver._activate_existing_window("Fixture")
+    assert result is not None and result.ok and result.route == "already_focused"
+    assert (result.target_x, result.target_y) == (500, 350)
+    assert (driver.active_pid, driver.active_window_id) == (42, 12)
+
+
 class RecordedDriver(CuaDriverBridge):
     def __init__(self):
         super().__init__(dry_fallback=True)

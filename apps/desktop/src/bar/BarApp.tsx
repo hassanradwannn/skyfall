@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { micMeterLevel } from "../shared/micLevel";
+import { transcriptHoldMs } from "../shared/transcript";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Loader2, Mic, Settings, Square } from "lucide-react";
@@ -204,11 +205,8 @@ export const BarApp: React.FC = () => {
         applyActivity(d);
       } else if (msg.type === "voice.listening") {
         const active = Boolean(d.active);
-        setListening(active);
+        setListening(active || Boolean(d.processing));
         setVoiceStatus(String(d.status || ""));
-        if (active && !d.followup && !d.steering) {
-          setHeardText("");
-        }
         if (!active) {
           setMicLevel(0);
         }
@@ -221,13 +219,14 @@ export const BarApp: React.FC = () => {
           window.clearTimeout(heardClearTimer.current);
           heardClearTimer.current = null;
         }
-        if (d.final && txt) {
+        if (txt) {
           heardClearTimer.current = window.setTimeout(() => {
+            heardClearTimer.current = null;
             setHeardText("");
-          }, 4200);
+          }, transcriptHoldMs(txt));
         }
       } else if (msg.type === "bubble.clear") {
-        setHeardText("");
+        if (d.transcript) setHeardText("");
       } else if (msg.type === "voice.listen_request") {
         // Hands-free voice approval: auto-open mic so the user just says "Allow" or "Cancel"!
         startVoice(String(d.reason || "confirm"));
@@ -306,7 +305,6 @@ export const BarApp: React.FC = () => {
         const busy = BUSY_STATES.has(activityRef.current.state);
         setView("bar");
         setListening(true);
-        setHeardText("");
         setVoiceStatus(busy ? "Listening to steer…" : "Listening…");
       } else {
         setListening(false);
@@ -361,7 +359,7 @@ export const BarApp: React.FC = () => {
     // If idle and listening, close idle mic before sending typed command;
     // while working, keep concurrent voice-steering mic open so user can steer by voice OR typing!
     const currentlyWorking = BUSY_STATES.has(activityRef.current.state);
-    if (listeningRef.current && !currentlyWorking) stopVoice();
+    if (listeningRef.current && !currentlyWorking) stopVoice(true);
     setHeardText("");
     if (!textOverride) setInput("");
     await invoke("send_brain_event", {
@@ -375,7 +373,7 @@ export const BarApp: React.FC = () => {
   };
 
   const stopAll = async (reason = "bar_stop") => {
-    stopVoice();
+    stopVoice(true);
     setHeardText("");
     setVoiceStatus("");
     applyActivity(IDLE_ACTIVITY);
@@ -394,7 +392,6 @@ export const BarApp: React.FC = () => {
     }
     const busy = BUSY_STATES.has(activityRef.current.state);
     setListening(true);
-    setHeardText("");
     setVoiceStatus(reason ? "Say Allow or Cancel…" : busy ? "Listening to steer…" : "Listening…");
     // Always prefer native Brain MicRecorder + bundled offline Parakeet v3 STT (works on
     // Windows WebView2 where webkitSpeechRecognition immediately errors with `network`,
@@ -413,12 +410,18 @@ export const BarApp: React.FC = () => {
     }
     const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (SpeechRec) {
-      invoke("send_brain_event", { eventType: "input.voice.partial", data: { text: "" } }).catch(() => {});
       try {
         const rec = new SpeechRec();
+        let ended = false;
         rec.continuous = false;
         rec.interimResults = true;
+        rec.onstart = () => {
+          invoke("send_brain_event", {
+            eventType: "input.voice.start", data: { external: true, reason },
+          }).catch(() => {});
+        };
         rec.onresult = (e: any) => {
+          if (ended || recognitionRef.current !== rec) return;
           let interim = "";
           let finalTxt = "";
           for (let i = e.resultIndex; i < e.results.length; i++) {
@@ -430,8 +433,9 @@ export const BarApp: React.FC = () => {
             setHeardText(interim);
             invoke("send_brain_event", { eventType: "input.voice.partial", data: { text: interim } }).catch(() => {});
           }
-          if (finalTxt) {
-            const cleaned = finalTxt.trim();
+          const cleaned = finalTxt.trim();
+          if (cleaned && !ended) {
+            ended = true;
             setListening(false);
             setVoiceStatus("");
             setHeardText(cleaned);
@@ -442,6 +446,8 @@ export const BarApp: React.FC = () => {
           }
         };
         rec.onerror = () => {
+          if (ended || recognitionRef.current !== rec) return;
+          ended = true;
           // Fall back to Brain native mic capture if Web Speech API fails
           invoke("send_brain_event", { eventType: "input.voice.start", data: {} }).catch(() => {
             setListening(false);
@@ -449,6 +455,9 @@ export const BarApp: React.FC = () => {
           });
         };
         rec.onend = () => {
+          if (ended || recognitionRef.current !== rec) return;
+          ended = true;
+          invoke("send_brain_event", { eventType: "input.voice.stop", data: {} }).catch(() => {});
           setListening(false);
           setVoiceStatus("");
         };
@@ -465,15 +474,23 @@ export const BarApp: React.FC = () => {
     });
   };
 
-  const stopVoice = () => {
+  const stopVoice = (discard = false) => {
     setListening(false);
     setVoiceStatus("");
-    try {
-      recognitionRef.current?.stop();
-    } catch {
-      // ignore
+    const recognition = recognitionRef.current;
+    if (recognition) {
+      try {
+        if (!discard) {
+          recognition.stop();
+          return;
+        }
+        recognitionRef.current = null;
+        recognition.abort();
+      } catch {
+        recognitionRef.current = null;
+      }
     }
-    invoke("send_brain_event", { eventType: "input.voice.stop", data: {} }).catch(() => {});
+    invoke("send_brain_event", { eventType: "input.voice.stop", data: { discard } }).catch(() => {});
   };
 
   const fetchModels = (vendor: string) => {
@@ -597,6 +614,7 @@ export const BarApp: React.FC = () => {
         <input
           ref={inputRef}
           className="sf-bar-input"
+          title={heardText || undefined}
           value={input}
           onChange={(e) => {
             setInput(e.target.value);
@@ -620,12 +638,14 @@ export const BarApp: React.FC = () => {
       {isWorking ? (
         <span className="sf-bar-pill sf-bar-pill-working" role="status" data-tauri-drag-region>
           <Loader2 size={11} className="sf-spin" />
-          <span>{activity.label || (activity.state === "thinking" ? "Thinking" : "Working")}</span>
+          <span>{(activity.state === "paused" && voiceStatus) || activity.label ||
+            (activity.state === "thinking" ? "Thinking" : "Working")}</span>
         </span>
       ) : listening ? (
         <span className="sf-bar-pill sf-bar-pill-listening" data-tauri-drag-region>
           <span className="sf-pulse-dot" />
-          <span>{voiceStatus.toLowerCase().includes("follow") ? "Follow-up" : "Listening"}</span>
+          <span>{voiceStatus.startsWith("Transcribing") ? voiceStatus :
+            voiceStatus.toLowerCase().includes("follow") ? "Follow-up" : "Listening"}</span>
         </span>
       ) : lesson ? (
         <span className="sf-bar-pill sf-bar-pill-listening" role="status"
