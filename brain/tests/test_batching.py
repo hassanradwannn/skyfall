@@ -823,3 +823,123 @@ async def test_voice_pause_preview_preserves_following_speech(monkeypatch):
     )
     assert seen == [(True, 16000), (False, 16000), (True, 16000)]
     assert pcm.count(speech) == 12
+
+
+def test_modifier_click_parsing_supports_range_and_multi_select():
+    from skyfall_brain.commands import parse_line
+
+    c1 = parse_line("click 320 410 left shift")
+    assert c1 is not None and c1.op == "click"
+    assert c1.args == {"x": 320, "y": 410, "button": "left", "count": 1, "modifiers": ["shift"]}
+
+    c2 = parse_line("shift+click 320 410")
+    assert c2 is not None and c2.args["modifiers"] == ["shift"] and c2.args["button"] == "left"
+
+    c3 = parse_line("click 400 220 ctrl+shift")
+    assert c3 is not None and c3.args["modifiers"] == ["ctrl", "shift"] and c3.args["button"] == "left"
+
+    c4 = parse_line("click 250 300 middle")
+    assert c4 is not None and c4.args == {"x": 250, "y": 300, "button": "middle", "count": 1}
+
+
+@pytest.mark.asyncio
+async def test_cua_bridge_forwards_click_modifiers_and_recovers_desktop_not_active():
+    from skyfall_brain.commands import parse_line
+    from skyfall_brain.driver.cua_bridge import CuaDriverBridge
+
+    bridge = CuaDriverBridge(dry_fallback=True)
+    bridge.connected = True
+    bridge._tools = {"click", "bring_to_front", "press_key", "get_window_state"}
+    bridge._tool_props = {
+        "click": {"button", "modifier", "target", "x", "y", "delivery_mode", "coordinate_space"},
+        "press_key": {"key", "modifiers", "target", "delivery_mode"},
+    }
+    bridge.screen_width = 1920
+    bridge.screen_height = 1080
+    bridge.windows = [
+        {"pid": 4242, "window_id": 9001, "is_on_screen": True, "bounds": {"x": 100, "y": 80, "width": 1200, "height": 800}},
+    ]
+    bridge._primed_windows.add((4242, 9001))
+    bridge._desktop_primed = True
+
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_call_tool(name: str, args: dict, timeout: float = 20.0):
+        calls.append((name, dict(args)))
+        if name == "click" and args.get("target", {}).get("kind") == "desktop":
+            return {
+                "isError": True,
+                "structuredContent": {"code": "foreground_unavailable", "message": "desktop target not active"},
+            }
+        return {"isError": False, "structuredContent": {"route": "foreground", "effect": "confirmed"}}
+
+    bridge.call_tool = fake_call_tool  # type: ignore[method-assign]
+
+    cmd = parse_line("click 300 280 left shift")
+    assert cmd is not None
+    res = await bridge.execute(cmd, delivery_mode="foreground")
+    assert res.ok is True
+    # First attempted desktop click with modifier=["shift"], then recovered by bringing window 9001 forward & window-clicking!
+    assert calls[0][0] == "click" and calls[0][1]["modifier"] == ["shift"]
+    assert any(name == "bring_to_front" and a.get("window_id") == 9001 for name, a in calls)
+    final_click = [a for name, a in calls if name == "click"][-1]
+    assert final_click["target"] == {"kind": "window", "pid": 4242, "window_id": 9001}
+    assert final_click["modifier"] == ["shift"]
+    assert final_click["x"] == 200 and final_click["y"] == 200
+
+    # Verify hotkey alias normalization (`control` -> `ctrl`, `esc` -> `escape`)
+    t_name, t_args = bridge._hotkey_call(["control", "shift", "esc"], {"delivery_mode": "foreground"})
+    assert t_name == "press_key"
+    assert t_args["key"] == "escape"
+    assert t_args["modifiers"] == ["ctrl", "shift"]
+
+
+@pytest.mark.asyncio
+async def test_multi_target_middle_click_and_shift_select_batch_in_one_turn(monkeypatch):
+    sky, driver, _provider = setup(
+        monkeypatch,
+        [
+            "click 200 300 left\n"
+            "click 200 500 left shift\n"
+            "press Return\n"
+            "done\n",
+        ],
+    )
+    recorded = []
+
+    async def execute(cmd, *, delivery_mode):
+        recorded.append((cmd.op, cmd.args.get("button"), cmd.args.get("modifiers"), cmd.args.get("keys")))
+        return ActionResult(ok=True)
+
+    monkeypatch.setattr(driver, "execute", execute)
+    await sky.handle_utterance("Select these files and open them")
+    assert recorded == [
+        ("click", "left", None, None),
+        ("click", "left", ["shift"], None),
+        ("press", None, None, "Return"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_long_foreground_type_chunks_below_chromium_stall_threshold():
+    from skyfall_brain.commands import Command
+    from skyfall_brain.driver.cua_bridge import CuaDriverBridge
+
+    bridge = CuaDriverBridge(dry_fallback=True)
+    bridge.connected = True
+    bridge._tools = {"type_text"}
+    sent: list[str] = []
+
+    async def fake_call_tool(name: str, args: dict, timeout: float = 20.0):
+        assert name == "type_text"
+        sent.append(args["text"])
+        return {"isError": False, "structuredContent": {"route": "foreground", "effect": "confirmed"}}
+
+    bridge.call_tool = fake_call_tool  # type: ignore[method-assign]
+    long_url = "file:///E:/UNI/Fall%2026/Selected/" + ("Lecture_Notes_Long_Name_" * 6) + ".pdf"
+    assert len(long_url) > 150
+    res = await bridge.execute(Command("type", {"text": long_url}), delivery_mode="foreground")
+    assert res.ok is True
+    assert len(sent) >= 3
+    assert all(len(chunk) <= 64 for chunk in sent)
+    assert "".join(sent) == long_url

@@ -44,9 +44,80 @@ class Command:
 
 
 _ELEMENT_RE = re.compile(r"^#(\d+)$")
+_MODIFIER_ALIASES: dict[str, str] = {
+    "shift": "shift",
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "alt": "alt",
+    "option": "alt",
+    "cmd": "cmd",
+    "command": "cmd",
+    "meta": "cmd",
+    "super": "cmd",
+    "win": "win",
+}
+
+
+def _parse_click_modifiers(token: str) -> list[str]:
+    """Parse one modifier token like `shift`, `ctrl`, or `ctrl+shift` into normalized modifier names."""
+    parts = [p.strip().lower() for p in token.split("+") if p.strip()]
+    if not parts:
+        return []
+    mapped: list[str] = []
+    for p in parts:
+        norm = _MODIFIER_ALIASES.get(p)
+        if not norm:
+            return []
+        if norm not in mapped:
+            mapped.append(norm)
+    return mapped
 _TEXT_COMMAND = re.compile(r"^(type|draft|type_draft)(?=\s|$)\s*(.*)$", re.IGNORECASE)
+_SAY_COMMAND = re.compile(r"^say(?=\s|$)\s*(.*)$", re.IGNORECASE)
 _DRAFT_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _LEGACY_DRIVE_PATH = re.compile(r'^"[a-z]:\\(?!\\)', re.IGNORECASE)
+_LATEX_N_CMD = re.compile(
+    r"^(?:neq|ne|neg|nabla|nu|notin|ni|nless|ngtr|nleq|ngeq|nmid|nparallel|natural|normalsize|notag|nonumber|newline|nobreak|nvdash|nvDash)(?![A-Za-z])"
+)
+
+
+def decode_say_text(raw_tail: str) -> str:
+    """Decode a `say` payload while preserving LaTeX commands (`\\bar`, `\\frac`, `\\neq`, `\\nabla`)
+    and turning `\\n` escapes into real line breaks for rich bubble formatting."""
+    s = raw_tail.strip()
+    if not s:
+        return ""
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"' and not s.endswith('\\"'):
+        s = s[1:-1]
+    elif s.startswith('"'):
+        s = s[1:]
+        if s.endswith('"') and not s.endswith('\\"'):
+            s = s[:-1]
+
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt == '"':
+                out.append('"')
+                i += 2
+                continue
+            if nxt == "\\":
+                out.append("\\")
+                i += 2
+                continue
+            if nxt == "n" and not _LATEX_N_CMD.match(s[i + 1 :]):
+                out.append("\n")
+                i += 2
+                continue
+            # Keep all other backslash escapes verbatim (`\bar`, `\frac`, `\times`, `\neq`, `\(`, etc.)
+            out.append(s[i : i + 2])
+            i += 2
+            continue
+        out.append(s[i])
+        i += 1
+    return "".join(out).strip()
 
 
 def _text_command(op: str, tail: str, raw: str) -> Command:
@@ -109,11 +180,15 @@ def parse_line(raw_line: str) -> Command | None:
     if text_match := _TEXT_COMMAND.fullmatch(line):
         return _text_command(text_match[1].lower(), text_match[2], line)
 
+    if say_match := _SAY_COMMAND.fullmatch(line):
+        decoded = decode_say_text(say_match[1])
+        return Command("say", {"text": decoded}, raw=line) if decoded else None
+
     try:
         parts = shlex.split(line)
     except ValueError:
-        # Handle unclosed quote gracefully for `say` or `done`
-        if line.lower().startswith(("say ", "done ")):
+        # Handle unclosed quote gracefully for `done`
+        if line.lower().startswith("done "):
             op, _, rest = line.partition(" ")
             return Command(op.lower(), {"text": rest.strip().strip('"')}, raw=line)
         return None
@@ -124,6 +199,13 @@ def parse_line(raw_line: str) -> Command | None:
     op = parts[0].lower()
     rest = parts[1:]
 
+    # Ergonomic modifier-prefix click aliases: `shift+click X Y`, `ctrl+click X Y`, `cmd+click X Y`
+    prefix_mods: list[str] = []
+    if op.endswith("+click"):
+        prefix_mods = _parse_click_modifiers(op[: -len("+click")])
+        if prefix_mods:
+            op = "click"
+
     if op == "move" and len(rest) >= 2:
         x, y = _parse_int(rest[0]), _parse_int(rest[1])
         if x is not None and y is not None:
@@ -132,12 +214,24 @@ def parse_line(raw_line: str) -> Command | None:
     elif op == "click" and len(rest) >= 2:
         x, y = _parse_int(rest[0]), _parse_int(rest[1])
         if x is not None and y is not None:
-            button = rest[2].lower() if len(rest) >= 3 and rest[2].lower() in ("left", "right", "middle") else "left"
+            button = "left"
             count = 1
+            modifiers: list[str] = list(prefix_mods)
             for r in rest[2:]:
-                if r.lower().startswith("x") and r[1:].isdigit():
-                    count = max(1, min(3, int(r[1:])))
-            return Command("click", {"x": x, "y": y, "button": button, "count": count}, raw=line)
+                rl = r.lower()
+                if rl in ("left", "right", "middle"):
+                    button = rl
+                elif rl.startswith("x") and rl[1:].isdigit():
+                    count = max(1, min(3, int(rl[1:])))
+                else:
+                    mods = _parse_click_modifiers(rl)
+                    for m in mods:
+                        if m not in modifiers:
+                            modifiers.append(m)
+            cargs: dict[str, Any] = {"x": x, "y": y, "button": button, "count": count}
+            if modifiers:
+                cargs["modifiers"] = modifiers
+            return Command("click", cargs, raw=line)
 
     elif op == "click_label" and len(rest) == 1 and rest[0].strip():
         return Command("click_label", {"label": rest[0].strip()}, raw=line)

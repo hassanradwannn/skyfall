@@ -114,24 +114,138 @@ body,
   box-shadow: 0 0 8px rgba(45, 127, 249, 0.85);
 }
 
-/* Jet-Black Montserrat Speech Bubble (replies + hands-free voice asks!) */
+/* Jet-Black Montserrat Speech Bubble (replies + rich explanations + hands-free voice asks!) */
 .sf-response-bubble {
   position: fixed;
-  max-width: 370px;
+  max-width: 380px;
   min-width: 130px;
-  padding: 13px 17px;
+  max-height: calc(100vh - 36px);
+  overflow: hidden;
+  padding: 12px 16px;
   border-radius: 16px;
   background: #08090b;
   color: #f4f5f7;
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 1.42;
-  letter-spacing: -0.01em;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.56);
+  font-size: 14.5px;
+  font-weight: 550;
+  line-height: 1.46;
+  letter-spacing: -0.008em;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.58);
   z-index: 45;
   pointer-events: none;
   animation: sf-bubble-in 160ms ease-out;
+  overflow-wrap: break-word;
+}
+
+.sf-response-bubble.is-explanation {
+  max-width: 480px;
+  padding: 15px 19px;
+  font-size: 14px;
+  font-weight: 450;
+  line-height: 1.56;
+  color: #e6e8ee;
+  border-color: rgba(168, 212, 255, 0.18);
+}
+
+.sf-bubble-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sf-bubble-p {
+  margin: 0;
+}
+
+.sf-bubble-bold {
+  color: #ffffff;
+  font-weight: 680;
+}
+
+.sf-bubble-italic {
+  font-style: italic;
+  color: #edf1f8;
+}
+
+.sf-bubble-code {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: #161922;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: #a8d4ff;
+  font-family: ui-monospace, "Cascadia Code", "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 0.88em;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.sf-bubble-list,
+.sf-bubble-olist {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sf-bubble-list li::marker,
+.sf-bubble-olist li::marker {
+  color: #6bb0ff;
+}
+
+.sf-bubble-math-block {
+  margin: 2px 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(45, 127, 249, 0.09);
+  border: 1px solid rgba(168, 212, 255, 0.18);
+  text-align: center;
+  overflow-x: hidden;
+}
+
+.sf-math-inline {
+  color: #ffffff;
+  font-weight: 500;
+  padding: 0 2px;
+}
+
+.sf-math-display {
+  display: block;
+  color: #ffffff;
+  font-size: 1.06em;
+}
+
+.sf-math-fallback {
+  font-family: "Cambria Math", "STIX Two Math", Georgia, serif;
+  font-style: italic;
+  letter-spacing: 0.01em;
+}
+
+.sf-math-fallback sub,
+.sf-math-fallback sup {
+  font-size: 0.72em;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+}
+
+.sf-math-fallback sub {
+  bottom: -0.25em;
+}
+
+.sf-math-fallback sup {
+  top: -0.45em;
+}
+
+/* Keep KaTeX crisp & tight inside the compact dark bubble */
+.sf-response-bubble .katex {
+  font-size: 1.04em;
+  color: #ffffff;
+}
+
+.sf-response-bubble .katex-display {
+  margin: 0;
 }
 
 .sf-stream-dot {

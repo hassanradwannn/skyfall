@@ -1,0 +1,571 @@
+export type MathFallbackNode =
+  | { kind: "text"; value: string }
+  | { kind: "sub"; children: MathFallbackNode[] }
+  | { kind: "sup"; children: MathFallbackNode[] };
+
+export type InlineToken =
+  | { kind: "text"; value: string }
+  | { kind: "bold"; value: string }
+  | { kind: "italic"; value: string }
+  | { kind: "code"; value: string }
+  | { kind: "math"; value: string; display: boolean };
+
+export type BubbleBlock =
+  | { kind: "paragraph"; lines: InlineToken[][] }
+  | { kind: "display-math"; value: string }
+  | { kind: "bullet-list"; items: InlineToken[][] }
+  | { kind: "ordered-list"; items: { num: string; tokens: InlineToken[] }[] };
+
+const MATH_DETECT_RE = /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)(?:[^$\\]|\\.)+?(?<!\s)\$/;
+
+const CURRENCY_SPAN_RE = /^\d[\d,.]*(?:\s*(?:to|and|or|-|–|—|\/)\s*\$?\d[\d,.]*)?$/i;
+
+function isLikelyInlineMath(inner: string): boolean {
+  const trimmed = inner.trim();
+  if (!trimmed) return false;
+  if (CURRENCY_SPAN_RE.test(trimmed)) return false;
+  // Avoid matching prose between two prices like "$10 and $20"
+  if (/^\d[\d,.]*\s+[a-zA-Z]/.test(trimmed) && !/[\\_^=<>+\-*/]/.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
+export function hasMathSyntax(text: string): boolean {
+  if (!text) return false;
+  if (text.includes("\\(") || text.includes("\\[") || text.includes("$$")) {
+    return MATH_DETECT_RE.test(text);
+  }
+  if (!text.includes("$")) return false;
+  const re = /\$(?!\s)((?:[^$\\]|\\.)+?)(?<!\s)\$/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (isLikelyInlineMath(m[1])) return true;
+  }
+  return false;
+}
+
+export function isRichExplanation(text: string): boolean {
+  if (!text) return false;
+  if (text.length >= 90) return true;
+  if (text.includes("\n")) return true;
+  if (text.includes("**") || text.includes("`")) return true;
+  return hasMathSyntax(text);
+}
+
+/**
+ * Comfortable reading duration AFTER text finishes appearing.
+ * Explanations, formulas, multi-line notes, and Guide Mode replies stay long enough to read
+ * without rushing (still dismissed immediately on Esc x 2 or the next command).
+ */
+export function bubbleHoldMs(text: string, opts?: { guide?: boolean }): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  const words = trimmed.split(/\s+/).filter(Boolean).length;
+  const lineCount = trimmed.split("\n").length;
+  const mathCount = (trimmed.match(/\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)[^$]+?(?<!\s)\$/g) || []).length;
+  const isExplanation = Boolean(opts?.guide) || words >= 18 || lineCount >= 2 || mathCount > 0;
+
+  const base = isExplanation ? 7500 : 4800;
+  const ms = base + words * 310 + mathCount * 1600 + Math.max(0, lineCount - 1) * 900;
+  const floor = isExplanation ? 14000 : 5500;
+  const ceiling = isExplanation ? 32000 : 12000;
+  return Math.max(floor, Math.min(ceiling, ms));
+}
+
+export function parseInlineTokens(line: string): InlineToken[] {
+  const tokens: InlineToken[] = [];
+  let buf = "";
+  const flush = () => {
+    if (buf) {
+      tokens.push({ kind: "text", value: buf });
+      buf = "";
+    }
+  };
+
+  let i = 0;
+  const n = line.length;
+  while (i < n) {
+    // Escaped literal dollar `\$`
+    if (line[i] === "\\" && line[i + 1] === "$") {
+      buf += "$";
+      i += 2;
+      continue;
+    }
+
+    // Inline math `\( ... \)`
+    if (line[i] === "\\" && line[i + 1] === "(") {
+      const end = line.indexOf("\\)", i + 2);
+      if (end !== -1) {
+        const inner = line.slice(i + 2, end).trim();
+        if (inner) {
+          flush();
+          tokens.push({ kind: "math", value: inner, display: false });
+          i = end + 2;
+          continue;
+        }
+      }
+    }
+
+    // Display math `\[ ... \]` or `$$ ... $$` inline
+    if (line[i] === "\\" && line[i + 1] === "[") {
+      const end = line.indexOf("\\]", i + 2);
+      if (end !== -1) {
+        const inner = line.slice(i + 2, end).trim();
+        if (inner) {
+          flush();
+          tokens.push({ kind: "math", value: inner, display: true });
+          i = end + 2;
+          continue;
+        }
+      }
+    }
+
+    if (line[i] === "$" && line[i + 1] === "$") {
+      const end = line.indexOf("$$", i + 2);
+      if (end !== -1) {
+        const inner = line.slice(i + 2, end).trim();
+        if (inner) {
+          flush();
+          tokens.push({ kind: "math", value: inner, display: true });
+          i = end + 2;
+          continue;
+        }
+      }
+    }
+
+    // Inline math `$ ... $`
+    if (line[i] === "$" && i + 1 < n && line[i + 1] !== " " && line[i + 1] !== "$") {
+      let end = -1;
+      for (let j = i + 1; j < n; j++) {
+        if (line[j] === "\\" && j + 1 < n) {
+          j += 1;
+          continue;
+        }
+        if (line[j] === "$") {
+          if (line[j - 1] !== " ") {
+            end = j;
+          }
+          break;
+        }
+      }
+      if (end !== -1) {
+        const inner = line.slice(i + 1, end);
+        if (isLikelyInlineMath(inner)) {
+          flush();
+          tokens.push({ kind: "math", value: inner.trim(), display: false });
+          i = end + 1;
+          continue;
+        }
+      }
+    }
+
+    // Inline code `` `...` ``
+    if (line[i] === "`") {
+      const end = line.indexOf("`", i + 1);
+      if (end !== -1 && end > i + 1) {
+        flush();
+        tokens.push({ kind: "code", value: line.slice(i + 1, end) });
+        i = end + 1;
+        continue;
+      }
+    }
+
+    // Bold `**...**`
+    if (line[i] === "*" && line[i + 1] === "*" && i + 2 < n && line[i + 2] !== " ") {
+      const end = line.indexOf("**", i + 2);
+      if (end !== -1 && end > i + 2 && line[end - 1] !== " ") {
+        flush();
+        tokens.push({ kind: "bold", value: line.slice(i + 2, end) });
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // Italic `*...*` (skip multiplication like `2 * 3`)
+    if (
+      line[i] === "*" &&
+      line[i + 1] !== "*" &&
+      i + 1 < n &&
+      line[i + 1] !== " " &&
+      (i === 0 || !/[A-Za-z0-9]/.test(line[i - 1]))
+    ) {
+      const end = line.indexOf("*", i + 1);
+      if (end !== -1 && end > i + 1 && line[end - 1] !== " ") {
+        flush();
+        tokens.push({ kind: "italic", value: line.slice(i + 1, end) });
+        i = end + 1;
+        continue;
+      }
+    }
+
+    buf += line[i];
+    i += 1;
+  }
+
+  flush();
+  return tokens;
+}
+
+export function parseBubbleBlocks(rawText: string): BubbleBlock[] {
+  const normalized = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+  if (!normalized) return [];
+
+  const blocks: BubbleBlock[] = [];
+  const rawLines = normalized.split("\n");
+  let idx = 0;
+
+  while (idx < rawLines.length) {
+    const line = rawLines[idx].trim();
+    if (!line) {
+      idx += 1;
+      continue;
+    }
+
+    // Standalone display math block: `$$...$$` or `\[...\]` (single-line or multi-line)
+    if (line.startsWith("$$")) {
+      if (line.length > 4 && line.endsWith("$$")) {
+        blocks.push({ kind: "display-math", value: line.slice(2, -2).trim() });
+        idx += 1;
+        continue;
+      }
+      const mathLines = [line.slice(2)];
+      let j = idx + 1;
+      let closed = false;
+      while (j < rawLines.length) {
+        const cur = rawLines[j].trim();
+        if (cur.endsWith("$$")) {
+          mathLines.push(cur.slice(0, -2));
+          closed = true;
+          j += 1;
+          break;
+        }
+        mathLines.push(cur);
+        j += 1;
+      }
+      if (closed) {
+        blocks.push({ kind: "display-math", value: mathLines.join("\n").trim() });
+        idx = j;
+        continue;
+      }
+    }
+
+    if (line.startsWith("\\[")) {
+      if (line.length > 4 && line.endsWith("\\]")) {
+        blocks.push({ kind: "display-math", value: line.slice(2, -2).trim() });
+        idx += 1;
+        continue;
+      }
+      const mathLines = [line.slice(2)];
+      let j = idx + 1;
+      let closed = false;
+      while (j < rawLines.length) {
+        const cur = rawLines[j].trim();
+        if (cur.endsWith("\\]")) {
+          mathLines.push(cur.slice(0, -2));
+          closed = true;
+          j += 1;
+          break;
+        }
+        mathLines.push(cur);
+        j += 1;
+      }
+      if (closed) {
+        blocks.push({ kind: "display-math", value: mathLines.join("\n").trim() });
+        idx = j;
+        continue;
+      }
+    }
+
+    // Bullet list
+    if (/^(?:[-*•])\s+/.test(line)) {
+      const items: InlineToken[][] = [];
+      while (idx < rawLines.length) {
+        const cur = rawLines[idx].trim();
+        const m = /^(?:[-*•])\s+(.*)$/.exec(cur);
+        if (!m) break;
+        items.push(parseInlineTokens(m[1]));
+        idx += 1;
+      }
+      blocks.push({ kind: "bullet-list", items });
+      continue;
+    }
+
+    // Ordered list
+    if (/^\d+[.)]\s+/.test(line)) {
+      const items: { num: string; tokens: InlineToken[] }[] = [];
+      while (idx < rawLines.length) {
+        const cur = rawLines[idx].trim();
+        const m = /^(\d+)[.)]\s+(.*)$/.exec(cur);
+        if (!m) break;
+        items.push({ num: m[1], tokens: parseInlineTokens(m[2]) });
+        idx += 1;
+      }
+      blocks.push({ kind: "ordered-list", items });
+      continue;
+    }
+
+    // Regular paragraph (group consecutive non-empty plain lines)
+    const paraLines: InlineToken[][] = [];
+    while (idx < rawLines.length) {
+      const cur = rawLines[idx].trim();
+      if (!cur) break;
+      if (
+        cur.startsWith("$$") ||
+        cur.startsWith("\\[") ||
+        /^(?:[-*•])\s+/.test(cur) ||
+        /^\d+[.)]\s+/.test(cur)
+      ) {
+        break;
+      }
+      paraLines.push(parseInlineTokens(cur));
+      idx += 1;
+    }
+    if (paraLines.length > 0) {
+      blocks.push({ kind: "paragraph", lines: paraLines });
+    }
+  }
+
+  return blocks;
+}
+
+const LATEX_SYMBOLS: Record<string, string> = {
+  alpha: "α",
+  beta: "β",
+  gamma: "γ",
+  delta: "δ",
+  epsilon: "ε",
+  varepsilon: "ε",
+  zeta: "ζ",
+  eta: "η",
+  theta: "θ",
+  iota: "ι",
+  kappa: "κ",
+  lambda: "λ",
+  mu: "μ",
+  nu: "ν",
+  xi: "ξ",
+  pi: "π",
+  rho: "ρ",
+  sigma: "σ",
+  tau: "τ",
+  upsilon: "υ",
+  phi: "φ",
+  varphi: "φ",
+  chi: "χ",
+  psi: "ψ",
+  omega: "ω",
+  Gamma: "Γ",
+  Delta: "Δ",
+  Theta: "Θ",
+  Lambda: "Λ",
+  Xi: "Ξ",
+  Pi: "Π",
+  Sigma: "Σ",
+  Phi: "Φ",
+  Psi: "Ψ",
+  Omega: "Ω",
+  sum: "∑",
+  prod: "∏",
+  int: "∫",
+  partial: "∂",
+  nabla: "∇",
+  infty: "∞",
+  times: "×",
+  cdot: "·",
+  div: "÷",
+  pm: "±",
+  mp: "∓",
+  neq: "≠",
+  ne: "≠",
+  leq: "≤",
+  le: "≤",
+  geq: "≥",
+  ge: "≥",
+  approx: "≈",
+  equiv: "≡",
+  sim: "∼",
+  propto: "∝",
+  to: "→",
+  rightarrow: "→",
+  leftarrow: "←",
+  Rightarrow: "⇒",
+  Leftarrow: "⇐",
+  leftrightarrow: "↔",
+  in: "∈",
+  notin: "∉",
+  subset: "⊂",
+  subseteq: "⊆",
+  cup: "∪",
+  cap: "∩",
+  forall: "∀",
+  exists: "∃",
+  neg: "¬",
+  ldots: "…",
+  cdots: "⋯",
+  quad: " ",
+  qquad: "  ",
+  ",": " ",
+  ";": " ",
+  "!": "",
+};
+
+function readBraced(src: string, pos: number): { content: string; next: number } {
+  while (pos < src.length && src[pos] === " ") pos += 1;
+  if (pos >= src.length) return { content: "", next: pos };
+  if (src[pos] !== "{") {
+    if (src[pos] === "\\") {
+      let j = pos + 1;
+      while (j < src.length && /[a-zA-Z]/.test(src[j])) j += 1;
+      return { content: src.slice(pos, Math.max(j, pos + 2)), next: Math.max(j, pos + 2) };
+    }
+    return { content: src[pos], next: pos + 1 };
+  }
+  let depth = 0;
+  let j = pos;
+  while (j < src.length) {
+    if (src[j] === "{") depth += 1;
+    else if (src[j] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return { content: src.slice(pos + 1, j), next: j + 1 };
+      }
+    }
+    j += 1;
+  }
+  return { content: src.slice(pos + 1), next: src.length };
+}
+
+function addCombiningMark(text: string, mark: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  return [...trimmed].map((ch) => (ch === " " ? ch : ch + mark)).join("");
+}
+
+/**
+ * Zero-dependency LaTeX -> structured Unicode + sub/sup fallback.
+ * Used immediately on frame 1 (zero raw `$V_{X_i}$` flash) while lazy KaTeX loads or streams.
+ */
+export function parseMathFallback(src: string): MathFallbackNode[] {
+  const nodes: MathFallbackNode[] = [];
+  let textBuf = "";
+  const flushText = () => {
+    if (textBuf) {
+      nodes.push({ kind: "text", value: textBuf });
+      textBuf = "";
+    }
+  };
+
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+
+    if (ch === "_" || ch === "^") {
+      const { content, next } = readBraced(src, i + 1);
+      if (content) {
+        flushText();
+        nodes.push({
+          kind: ch === "_" ? "sub" : "sup",
+          children: parseMathFallback(content),
+        });
+      }
+      i = next;
+      continue;
+    }
+
+    if (ch === "\\") {
+      let j = i + 1;
+      if (j < src.length && !/[a-zA-Z]/.test(src[j])) {
+        const sym = src[j];
+        textBuf += LATEX_SYMBOLS[sym] ?? sym;
+        i = j + 1;
+        continue;
+      }
+      while (j < src.length && /[a-zA-Z]/.test(src[j])) j += 1;
+      const cmd = src.slice(i + 1, j);
+      if (cmd === "bar" || cmd === "overline") {
+        const { content, next } = readBraced(src, j);
+        textBuf += addCombiningMark(content, "\u0304");
+        i = next;
+        continue;
+      }
+      if (cmd === "hat" || cmd === "widehat") {
+        const { content, next } = readBraced(src, j);
+        textBuf += addCombiningMark(content, "\u0302");
+        i = next;
+        continue;
+      }
+      if (cmd === "tilde" || cmd === "widetilde") {
+        const { content, next } = readBraced(src, j);
+        textBuf += addCombiningMark(content, "\u0303");
+        i = next;
+        continue;
+      }
+      if (cmd === "vec") {
+        const { content, next } = readBraced(src, j);
+        textBuf += addCombiningMark(content, "\u20d7");
+        i = next;
+        continue;
+      }
+      if (cmd === "frac" || cmd === "dfrac" || cmd === "tfrac") {
+        const num = readBraced(src, j);
+        const den = readBraced(src, num.next);
+        flushText();
+        const wrapN = num.content.length > 2;
+        const wrapD = den.content.length > 2;
+        if (wrapN) nodes.push({ kind: "text", value: "(" });
+        nodes.push(...parseMathFallback(num.content));
+        nodes.push({ kind: "text", value: wrapN ? ") / " : " / " });
+        if (wrapD) nodes.push({ kind: "text", value: "(" });
+        nodes.push(...parseMathFallback(den.content));
+        if (wrapD) nodes.push({ kind: "text", value: ")" });
+        i = den.next;
+        continue;
+      }
+      if (cmd === "sqrt") {
+        const { content, next } = readBraced(src, j);
+        flushText();
+        nodes.push({ kind: "text", value: "√(" });
+        nodes.push(...parseMathFallback(content));
+        nodes.push({ kind: "text", value: ")" });
+        i = next;
+        continue;
+      }
+      if (cmd === "text" || cmd === "mathrm" || cmd === "mathbf" || cmd === "mathit" || cmd === "operatorname") {
+        const { content, next } = readBraced(src, j);
+        textBuf += content;
+        i = next;
+        continue;
+      }
+      if (cmd === "left" || cmd === "right") {
+        i = j;
+        continue;
+      }
+      if (cmd in LATEX_SYMBOLS) {
+        textBuf += LATEX_SYMBOLS[cmd];
+        i = j;
+        continue;
+      }
+      textBuf += cmd;
+      i = j;
+      continue;
+    }
+
+    if (ch === "{" || ch === "}") {
+      i += 1;
+      continue;
+    }
+
+    if (ch === "-") {
+      textBuf += "−";
+      i += 1;
+      continue;
+    }
+
+    textBuf += ch;
+    i += 1;
+  }
+
+  flushText();
+  return nodes;
+}

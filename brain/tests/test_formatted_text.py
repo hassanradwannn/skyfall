@@ -79,3 +79,49 @@ async def test_provider_prepares_text_while_navigation_is_waiting(monkeypatch):
     await sky.handle_utterance("Navigate to the editor and draft this post")
     assert written == ["A prepared post."]
     assert provider.displays == ["1", "1"]
+
+
+def test_say_decodes_newlines_and_preserves_latex_commands():
+    cmd = parse_line(r'say "Residuals:\n- $V_{X_i} = X_i - \bar{X}$\n- Check $a \neq b$ and $\nabla f = 0$"')
+    assert cmd is not None and cmd.op == "say"
+    assert cmd.args["text"] == "Residuals:\n- $V_{X_i} = X_i - \\bar{X}$\n- Check $a \\neq b$ and $\\nabla f = 0$"
+
+    escaped = parse_line(r'say "Quote \"ok\" and \\bar{Y} with \frac{1}{n}"')
+    assert escaped is not None and escaped.args["text"] == 'Quote "ok" and \\bar{Y} with \\frac{1}{n}'
+
+
+@pytest.mark.asyncio
+async def test_guide_explanation_preserves_multiple_says_and_ignores_trailing_clear(monkeypatch):
+    from skyfall_brain.types import ExecutionMode
+
+    sky, _driver, _provider = setup(
+        monkeypatch,
+        [
+            'point 500 320 "Residuals"\n'
+            r'say "The **residuals** measure distance from the mean:\n- $V_{X_i} = X_i - \bar{X}$"' + "\n"
+            r'say "And $V_{Y_i} = Y_i - \bar{Y}$ for the second dataset."' + "\n"
+            "clear\n"
+            "done\n",
+        ],
+    )
+    sky.set_mode(ExecutionMode.GUIDE)
+    events: list[tuple[str, dict]] = []
+    orig_emit = sky._send_event
+
+    async def record(ev: str, data: dict) -> None:
+        events.append((ev, dict(data)))
+        await orig_emit(ev, data)
+
+    sky._send_event = record
+    await sky.handle_utterance("Explain the residuals on this slide")
+
+    final_bubbles = [d for ev, d in events if ev == "bubble.stream" and not d.get("streaming")]
+    assert final_bubbles
+    last_bubble = final_bubbles[-1]
+    assert last_bubble.get("guide") is True
+    assert "V_{X_i} = X_i - \\bar{X}" in last_bubble["text"]
+    assert "V_{Y_i} = Y_i - \\bar{Y}" in last_bubble["text"]
+    assert "\n" in last_bubble["text"]
+    assert not any(ev == "bubble.clear" for ev, _ in events)
+    demos = [d for ev, d in events if ev == "guide.demo"]
+    assert demos and demos[-1]["duration_ms"] >= 14000

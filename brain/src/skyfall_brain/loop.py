@@ -37,7 +37,7 @@ from .capture import (
 )
 from .capture_gate import FrameRingBuffer
 from .clock import ActionClock
-from .commands import DEFAULT_SCREEN_WATCH_MS, Command, StreamLineParser
+from .commands import DEFAULT_SCREEN_WATCH_MS, Command, StreamLineParser, decode_say_text
 from .config import Config
 from .driver import desktop_focus
 from .driver.cua_bridge import CuaDriverBridge
@@ -167,7 +167,7 @@ Emit ONE command per line using ONLY this grammar (no markdown fences or extra p
 
   say "natural conversational answer when speaking to the user"
   move X Y
-  click X Y [left|right|middle]
+  click X Y [left|right|middle] [shift|ctrl|alt|cmd]
   click_label "exact visible control label"
   double X Y
   drag X1 Y1 X2 Y2
@@ -196,10 +196,23 @@ Rules:
 - TEXT: Quote type and draft payloads as JSON strings. Use \\n for a line break and \\n\\n for a blank line. The executor uses Shift+Enter for those breaks. Preserve wording supplied by the user. For a new post, use short paragraphs, blank lines between sections, and native editor formatting when requested. Check the inserted draft before any requested submission.
 - PREPARE IN ADVANCE: When the request already contains enough information to write a post, email, or other text, emit the first grounded navigation action and then draft NAME "text" in the same response. Skyfall can prepare it while navigation settles. Use a short lowercase NAME and reuse it with type_draft when the editor is ready. Observe any missing facts before drafting.
 - CONVERSATION & TEXT BUBBLES: Whenever the user asks a normal/conversational question (e.g. "what are you?", "summarize this", "what's on my screen?", "what move should I play?") OR whenever you need to tell the user something important (like explaining a blocker or answering a mid-task question), reply naturally and helpfully in a `say "..."` text bubble — do NOT click anything for pure questions, and end with bare `done`.
+  - Format explanations cleanly inside a single `say "..."` line: use `\\n` for line breaks, `- ` for short bullet points, `**bold**` for key terms, and `$...$` (or `$$...$$` on its own `\\n` line) for real math equations. Keep explanations concise and scannable.
 - When the user asks for direct UI actions, emit the exact action lines directly — do NOT emit `say "..."` on every routine step unless something fails, needs explanation, or the user asked to be told.
 - UNLIMITED MULTI-STEP WORKFLOWS & ACTION BATCHING (CRITICAL): You operate in a continuous observe -> act -> re-observe loop across ALL apps with NO artificial step limit.
   - In one response, emit every consecutive action grounded in the same screenshot. Use pixel coordinates for visible controls without accessibility entries. Execute in order. A click on a field, typing, and submitting can share a response. So can selecting a visible file followed by its visible Open button when selection enables it.
   - A click includes the cursor glide. For a known target use one `click X Y left` or `click X Y right` line. Use `move` for cursor motion on its own.
+  - SIMPLEST DIRECT PATH & SHORTCUTS (CRITICAL): Always choose the fewest, most direct UI actions or native keyboard shortcuts rather than detours.
+    - Prefer direct visible controls (e.g. clicking a button, tab, or `×`) or keyboard shortcuts over opening right-click context menus.
+    - Never open a terminal, PowerShell, or command shell to open or browse files/apps when the visible UI, file manager, or `open` handles it directly.
+    - Never close a visible link list/directory index to memorize and re-type URLs or file paths one by one, and prefer `open "https://..."` or clicking through a visible folder/index over typing long paths into a browser address bar.
+  - MULTI-TARGET BATCHING (ACCOMPLISH MULTIPLE GOALS IN ONE STEP):
+    - Opening multiple visible links/items in new tabs: batch `click X Y middle` (or `click X Y left {primary}`) across every visible target right from the current page/index without leaving it.
+    - Selecting and acting on multiple visible files/rows/items at once (file managers, open/save dialogs, lists, tables, mail): click the first item (`click X1 Y1 left`), then `click X2 Y2 left shift` for a range (or `click X Y left {primary}` for separate items, or `press {primary}+a` for all), then press `Return` / `click_label "Open"` / `{primary}+c` / `Delete` in the SAME batch instead of going one by one.
+  - UNIVERSAL KEYBOARD SHORTCUTS (prefer `press` whenever faster and cleaner than mouse hunting; `{primary}` is primary modifier on {platform}):
+    - Tabs & windows: `{primary}+t` new tab, `{primary}+w` close tab/window, `{primary}+shift+t` reopen closed tab, `{primary}+tab` / `{primary}+shift+tab` switch tabs, `{primary}+1`..`9` jump to tab, `{close_app}` close app, `{back_nav}` / `{fwd_nav}` back/forward, `Escape` close menu/dialog.
+    - Address, search & command palettes: `{primary}+l` focus address/location bar, `{primary}+f` find, `{primary}+k` or `{primary}+shift+p` quick switcher / command palette (IDEs, chat, notes, browsers), `{primary}+r` or `f5` refresh.
+    - Selection, editing & forms: `{primary}+a` select all, `{primary}+c`/`x`/`v`/`z`/`s`, `shift+arrow`/`shift+home`/`shift+end` extend selection, `Tab`/`shift+tab` move fields, `Return` confirm default button.
+    - Files & lists: `{rename_key}` rename, `{open_key}` open selected, `{delete_key}` delete, `{primary}+o` open dialog, `{primary}+shift+n` new folder (file manager) or private window (browser).
   - Interact directly with the already visible target window. Use `open` when you need to launch, restore, or bring forward a window that is unavailable. After an error, use the new screenshot and resume at the first unfinished action.
   - Use `click_label "exact label"` for a known named target whose appearance or location may change, such as a dialog button enabled by selection or a control in the window opened by the previous line. The executor resolves a unique current target in the active window and stops the dependent batch when resolution or an action fails. Pixel coordinates belong to the screenshot that supplied them. Never use them across an unseen layout or display change.
    - If the next decision depends on a new screen and you cannot name a reliable target, emit the grounded prefix and omit `done`. Once the observed goal is complete, emit bare `done`. Before reporting success for an install, download, or destination change, verify its requested outcome and destination. Use action feedback to retry only the failed or unfinished operation.
@@ -1361,10 +1374,17 @@ class SkyfallLoop:
         )
         clock.observe_ms = round((time.monotonic() - t_obs) * 1000.0, 2)
 
-        primary = "cmd" if self.config.platform == "macos" else "ctrl"
+        is_mac = self.config.platform == "macos"
+        primary = "cmd" if is_mac else "ctrl"
         sys_prompt = SYSTEM_PROMPT_TEMPLATE.format(
             platform=self.config.platform,
             primary=primary,
+            close_app="cmd+q" if is_mac else "alt+f4",
+            back_nav="cmd+[" if is_mac else "alt+left",
+            fwd_nav="cmd+]" if is_mac else "alt+right",
+            rename_key="Return (Finder)" if is_mac else "f2",
+            open_key="cmd+o" if is_mac else "Return",
+            delete_key="cmd+Backspace" if is_mac else "Delete",
         )
         if self.mode == ExecutionMode.GUIDE:
             sys_prompt += (
@@ -1378,7 +1398,7 @@ class SkyfallLoop:
                 "Guide Mode rules:\n"
                 "- Choose `point` for a single clickable control, `box` for selecting a region/group, `drag_demo` for dragging an item, and `seq` for ordered multi-step targets already visible on screen.\n"
                 "- WALKTHROUGHS: For multi-step procedures where later controls only appear after a menu or dialog opens, show ONLY the ONE next visible step now, explain briefly in `say \"...\"`, and end with bare `done`. Wait for the user's progress signal before inspecting again. Confirm completion when the visible screen shows the goal is done.\n"
-                "- Keep labels short and avoid covering controls.\n"
+                "- Keep labels short and avoid covering controls. Never emit `clear` after `say` or a demonstration in the same response.\n"
             )
             walk = self._guide_walk
             if walk and (time.time() - float(walk.get("at") or 0)) <= 180.0:
@@ -1475,6 +1495,7 @@ class SkyfallLoop:
                 last_op = ""
                 step_log: list[str] = []
                 step_raw_cmds: list[str] = []
+                step_says: list[str] = []
                 pre_action_thumb: Any = None
                 wait_prefetched_frame: Frame | None = None
                 wait_woke_on_change = False
@@ -1519,8 +1540,24 @@ class SkyfallLoop:
                         say_txt = str(cmd.args.get("text") or "").strip()
                         if say_txt:
                             all_turn_says.append(say_txt)
+                            step_says.append(say_txt)
+                            combined_say = "\n\n".join(step_says)
+                            await self.emit(
+                                "bubble.stream",
+                                {
+                                    "text": combined_say,
+                                    "streaming": False,
+                                    "guide": self.mode == ExecutionMode.GUIDE,
+                                },
+                            )
+                            await self.tts.speak(say_txt)
+                        return
                     elif cmd.op != "wait_change" and self._cursor_activity["state"] != CursorState.WORKING:
                         await self.emit("cursor.state", {"state": CursorState.WORKING.value, "label": "Working"})
+                    if cmd.op == "clear" and step_says:
+                        # Ignore trailing `clear` emitted after an explanation in the same turn so
+                        # the user's slide/Guide explanation never flashes and vanishes immediately.
+                        return
                     # Inside a multi-action batch, give clicked web/Electron/WebView inputs ~90ms
                     # to finish acquiring focus before sending keystrokes!
                     if prev_op in ("click", "click_label", "double", "press_el") and cmd.op in ("type", "type_el", "press"):
@@ -1647,7 +1684,17 @@ class SkyfallLoop:
                         raw_accum += delta
                         live_say = _extract_live_say_preview(raw_accum)
                         if live_say is not None:
-                            await self.emit("bubble.stream", {"text": live_say, "streaming": True})
+                            preview_text = (
+                                "\n\n".join([*step_says, live_say]) if step_says else live_say
+                            )
+                            await self.emit(
+                                "bubble.stream",
+                                {
+                                    "text": preview_text,
+                                    "streaming": True,
+                                    "guide": self.mode == ExecutionMode.GUIDE,
+                                },
+                            )
 
                         for cmd in parser.feed(delta):
                             if self._cancel_event.is_set() or self._step_interrupt.is_set() or user_denied:
@@ -1689,7 +1736,14 @@ class SkyfallLoop:
                     clean = raw_accum.strip()
                     if clean.lower() not in ("done", "clear", "numbers"):
                         all_turn_says.append(clean)
-                        await self.emit("bubble.stream", {"text": clean, "streaming": False})
+                        await self.emit(
+                            "bubble.stream",
+                            {
+                                "text": clean,
+                                "streaming": False,
+                                "guide": self.mode == ExecutionMode.GUIDE,
+                            },
+                        )
                         await self.tts.speak(clean)
 
                 # Check if the user steered mid-step! Highest priority: instant Tier-0 reflex
@@ -2095,7 +2149,10 @@ class SkyfallLoop:
 
         if cmd.op == "say":
             msg = str(cmd.args.get("text") or "")
-            await self.emit("bubble.stream", {"text": msg, "streaming": False})
+            await self.emit(
+                "bubble.stream",
+                {"text": msg, "streaming": False, "guide": self.mode == ExecutionMode.GUIDE},
+            )
             await self.tts.speak(msg)
             return _DispatchOutcome(ok=True, acted=False)
 
@@ -2844,7 +2901,7 @@ class SkyfallLoop:
         shape: str,
         payload: dict[str, Any],
         mon: MonitorInfo,
-        duration_ms: int = 8500,
+        duration_ms: int = 14000,
         clear_first: bool = True,
         await_receipt: bool = True,
     ) -> dict[str, Any]:
@@ -3132,7 +3189,10 @@ class SkyfallLoop:
         msg = text.strip()
         if not msg:
             return {"ok": False, "error": "Empty text."}
-        await self.emit("bubble.stream", {"text": msg, "streaming": False})
+        await self.emit(
+            "bubble.stream",
+            {"text": msg, "streaming": False, "guide": self.mode == ExecutionMode.GUIDE},
+        )
         if speak:
             await self.tts.speak(msg)
         return {"ok": True, "text": msg, "spoken": bool(speak)}
@@ -3252,10 +3312,6 @@ def _extract_live_say_preview(raw_accum: str) -> str | None:
     """Only preview explicit `say "..."` lines in real time — never leak DSL verbs like `done`."""
     last_line = raw_accum.rsplit("\n", 1)[-1].lstrip()
     if last_line.lower().startswith("say "):
-        content = last_line[4:].lstrip()
-        if content.startswith('"'):
-            content = content[1:]
-        if content.endswith('"'):
-            content = content[:-1]
-        return content if content else None
+        decoded = decode_say_text(last_line[4:])
+        return decoded if decoded else None
     return None

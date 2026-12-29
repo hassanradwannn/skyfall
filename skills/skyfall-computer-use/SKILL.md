@@ -34,7 +34,8 @@ Skyfall stays strictly loopback-only (`127.0.0.1`). Normal voice/typed Skyfall c
 
 - **Cyan `0..1000` grid:** By default `skyfall_observe(include_grid=true)` overlays a labeled cyan `0..1000` coordinate grid along all four edges of the active monitor (`(0, 0)` = top-left, `(1000, 1000)` = bottom-right). Read coordinates straight off the grid — Skyfall maps them cleanly to exact OS pixels across DPI/Retina displays.
 - **High-res escalation:** Pass `high_res: true` to `skyfall_observe` (2560 px) if icons or dense IDE/spreadsheet text are tiny.
-- **Glide and click in one action.** Use `click X Y left` or `click X Y right` for a known target. Skyfall glides at the configured pace and clicks on arrival. Use `move X Y` for cursor motion on its own.
+- **Glide and click in one action.** Use `click X Y left`, `click X Y middle`, or `click X Y left shift` / `ctrl` / `cmd` for a known target. Skyfall glides at the configured pace and clicks on arrival (holding any specified modifier). Use `move X Y` for cursor motion on its own.
+- **Simplest direct path & multi-target batching.** Prefer direct buttons (`×`, tabs, controls) and native keyboard shortcuts (`ctrl+l`, `ctrl+w`, `ctrl+k`, `ctrl+f`, `ctrl+a`, `f2`, `Return`, `Escape`, etc.) over context menus or spawning a shell. When opening multiple visible links, batch `click X Y middle` (or `click X Y left ctrl`/`cmd`) directly on the source view instead of closing it and retyping paths. When acting on multiple visible files/rows, batch `click X1 Y1 left` → `click X2 Y2 left shift` (or `ctrl`/`cmd` clicks) → `press Return` / `click_label "Open"` in one call.
 - **Multi-monitor switching.** `monitors` and the window list tell you where a window lives. Get a current screenshot for the target display with `skyfall_observe(monitor=N)`. Treat every pixel coordinate as belonging to that screenshot. An `open` can move the active display to the launched window. Use `observe_after: true` when a transition needs a new visual decision.
 - **Batch the full grounded sequence.** Include each consecutive action whose target is visible in the same screenshot. Coordinates work for visible controls without accessibility entries. A field click, text entry, and Return belong in one batch. Preserve the action order and let Skyfall animate the cursor at the configured pace.
 - **Keep the current window.** Act directly when the target app and control are visible. Reopen an app only when you need to launch, restore, or bring forward its window. When searching a list, finish any grounded selections, scroll the pane by roughly one visible page with overlap, then observe the new rows.
@@ -57,7 +58,7 @@ Skyfall stays strictly loopback-only (`127.0.0.1`). Normal voice/typed Skyfall c
 - **Recover from the first failed action.** `skyfall_act` stops the dependent sequence and returns each attempted result. Inspect `results` and the returned observation, verify what happened, and retry the remaining steps only. If a submit or upload may already have succeeded, verify the resulting state before submitting again. `skyfall_status` and `skyfall_stop` remain available while a task is running.
 
 ### Supported `skyfall_act` DSL Lines
-- `click X Y [left|right|middle]` · `click_label "exact label"` · `double X Y` · `move X Y` · `drag X1 Y1 X2 Y2`
+- `click X Y [left|right|middle] [shift|ctrl|alt|cmd]` · `click_label "exact label"` · `double X Y` · `move X Y` · `drag X1 Y1 X2 Y2`
 - `scroll X Y DX DY` (negative `DY` scrolls down, e.g. `scroll 500 500 0 -480`; positive `DY` scrolls up)
 - `zoom in [STEPS] [X Y]` · `zoom out [STEPS] [X Y]` · `zoom reset [X Y]`
 - `type "text"` · `press KEY[+KEY]` (e.g. `press Return`, `press ctrl+l`, `press cmd+t`)

@@ -375,7 +375,16 @@ class CuaDriverBridge:
 
     def _hotkey_call(self, keys: list[str], base_args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """Map a key or modifier chord onto `hotkey` (0.73.x) or `press_key` + `modifiers` (0.86.0+)."""
-        clean = [k.strip() for k in keys if k and k.strip()]
+        primary = "cmd" if sys.platform == "darwin" else "ctrl"
+        aliases = {
+            "primary": primary,
+            "control": "ctrl",
+            "command": "cmd",
+            "option": "alt",
+            "esc": "escape",
+            "del": "delete",
+        }
+        clean = [aliases.get(k.strip().lower(), k.strip()) for k in keys if k and k.strip()]
         if not clean:
             return "press_key", {**base_args, "key": "return"}
         if len(clean) == 1:
@@ -1154,10 +1163,14 @@ class CuaDriverBridge:
             tool_name = "click"
             btn = str(cmd.args.get("button", "left") or "left").lower()
             cnt = 2 if cmd.op == "double" else int(cmd.args.get("count", 1) or 1)
+            raw_mods = cmd.args.get("modifiers") or []
+            mods = [str(m).strip().lower() for m in raw_mods if str(m).strip()]
             args["button"] = btn
             # cua-driver 0.86.0+ rejects `count` on non-left clicks (and redundant count=1).
             if btn == "left" and cnt > 1:
                 args["count"] = cnt
+            if mods and ("modifier" in self._tool_props.get("click", set()) or not self._tool_props):
+                args["modifier"] = mods
             sx = int(cmd.args["x"])
             sy = int(cmd.args["y"])
             on_primary = self._is_on_primary(sx, sy)
@@ -1391,7 +1404,8 @@ class CuaDriverBridge:
             )
         elif cmd.op == "type":
             tool_name = "type_text"
-            args.update({"text": cmd.args["text"]})
+            text_val = str(cmd.args["text"])
+            args.update({"text": text_val})
             if window := cmd.args.get("window_target"):
                 args.update(pid=window.pid, window_id=window.window_id, delivery_mode=delivery_mode)
             elif delivery_mode == "background" and self.active_pid and self.active_window_id:
@@ -1404,6 +1418,39 @@ class CuaDriverBridge:
             else:
                 args["target"] = {"kind": "desktop", "display_id": "primary"}
                 args["delivery_mode"] = "foreground"
+            # Chromium/Electron omniboxes & editors on Windows stall `SendInput` around ~112 chars
+            # when a long single-line string is injected in one burst (`text_delivery_stalled`).
+            # Splitting long foreground strings into 64-char chunks with a brief queue-drain pause
+            # avoids the stall completely without touching the user's clipboard.
+            if args.get("delivery_mode") == "foreground" and len(text_val) > 72:
+                chunks = [text_val[i : i + 64] for i in range(0, len(text_val), 64)]
+                last_sc: dict[str, Any] = {}
+                for idx_c, chunk in enumerate(chunks):
+                    chunk_args = {**args, "text": chunk}
+                    try:
+                        raw_c = await self.call_tool("type_text", chunk_args)
+                    except Exception as exc:
+                        return ActionResult(ok=False, route="error", effect="error", message=str(exc))
+                    last_sc = raw_c.get("structuredContent") or {}
+                    if raw_c.get("isError"):
+                        code, err_msg = _extract_error_info(raw_c)
+                        if _is_permissions_error(code, err_msg, raw_c):
+                            self.permissions_pending = True
+                        return ActionResult(
+                            ok=False,
+                            route=str(last_sc.get("route") or "error"),
+                            effect="error",
+                            message=err_msg or str(raw_c),
+                            detail=last_sc,
+                        )
+                    if idx_c + 1 < len(chunks):
+                        await asyncio.sleep(0.06)
+                return ActionResult(
+                    ok=True,
+                    route=str(last_sc.get("route") or "foreground"),
+                    effect=str(last_sc.get("effect") or "confirmed"),
+                    detail=last_sc,
+                )
         elif cmd.op == "press":
             keys = [k.strip() for k in str(cmd.args["keys"]).split("+") if k.strip()]
             if window := cmd.args.get("window_target"):
@@ -1514,6 +1561,45 @@ class CuaDriverBridge:
                     args.pop("coordinate_space", None)
             elif "user_busy" in err_blob:
                 await asyncio.sleep(0.6)
+            elif (
+                "desktop target not active" in err_blob
+                and delivery_mode == "foreground"
+                and cmd.op in ("click", "double", "scroll", "drag")
+            ):
+                px = cmd.args.get("x") if "x" in cmd.args else cmd.args.get("x1")
+                py = cmd.args.get("y") if "y" in cmd.args else cmd.args.get("y1")
+                win_under = self._window_at(px, py) if isinstance(px, int) and isinstance(py, int) else None
+                if win_under is not None and win_under.get("pid") and win_under.get("window_id"):
+                    cb = win_under.get("bounds") or win_under
+                    cpid = int(win_under["pid"])
+                    cwid = int(win_under["window_id"])
+                    cbw = int(cb.get("width") or 0)
+                    cbh = int(cb.get("height") or 0)
+                    self.active_pid = cpid
+                    self.active_window_id = cwid
+                    try:
+                        await self.call_tool(
+                            "bring_to_front",
+                            {"pid": cpid, "window_id": cwid, "session": self.session_label},
+                            timeout=3.0,
+                        )
+                        await asyncio.sleep(0.06)
+                    except Exception:
+                        pass
+                    args["target"] = {"kind": "window", "pid": cpid, "window_id": cwid}
+                    if "x" in args and "y" in args and isinstance(px, int) and isinstance(py, int):
+                        args["x"] = max(0, px - int(cb.get("x") or 0))
+                        args["y"] = max(0, py - int(cb.get("y") or 0))
+                    if cbw > 0 and cbh > 0 and "coordinate_space" in self._tool_props.get(tool_name, set()):
+                        if (cpid, cwid) not in self._primed_windows:
+                            await self._prime_window_context(cpid, cwid)
+                        if (cpid, cwid) in self._primed_windows:
+                            args["coordinate_space"] = {"width": cbw, "height": cbh}
+                else:
+                    os_res = await asyncio.to_thread(_native_foreground_fallback, cmd)
+                    if os_res is not None and os_res.ok:
+                        return os_res
+                    break
             elif (
                 ("focus moved away" in err_blob or "guarded window" in err_blob or "input interrupted" in err_blob)
                 and delivery_mode == "foreground"
@@ -1664,10 +1750,23 @@ def _native_foreground_fallback(cmd: Command) -> ActionResult | None:
                     str(cmd.args.get("button", "left")).lower(), "1"
                 )
                 cnt = 2 if cmd.op == "double" else max(1, int(cmd.args.get("count", 1) or 1))
-                argv = ["xdotool", "mousemove", "--sync", str(sx), str(sy), "click"]
+                xdo_mods = {
+                    "shift": "Shift_L",
+                    "ctrl": "Control_L",
+                    "alt": "Alt_L",
+                    "cmd": "Super_L",
+                    "win": "Super_L",
+                }
+                held = [xdo_mods[m] for m in (cmd.args.get("modifiers") or []) if m in xdo_mods]
+                argv = ["xdotool", "mousemove", "--sync", str(sx), str(sy)]
+                for k in held:
+                    argv.extend(["keydown", k])
+                argv.append("click")
                 if cnt > 1:
                     argv.extend(["--repeat", str(cnt), "--delay", "50"])
                 argv.append(btn)
+                for k in reversed(held):
+                    argv.extend(["keyup", k])
                 r = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
                 if r.returncode == 0:
                     return ActionResult(ok=True, route="xdotool_fallback", effect="confirmed", target_x=sx, target_y=sy)
@@ -1702,17 +1801,27 @@ def _win32_fallback_execute(cmd: Command) -> ActionResult:
             sx, sy = int(cmd.args["x"]), int(cmd.args["y"])
             btn = str(cmd.args.get("button", "left")).lower()
             count = 2 if cmd.op == "double" else int(cmd.args.get("count", 1))
+            mod_vks = {"shift": 0x10, "ctrl": 0x11, "alt": 0x12, "win": 0x5B, "cmd": 0x5B}
+            held_vks = [mod_vks[m] for m in (cmd.args.get("modifiers") or []) if m in mod_vks]
             down, up = {
                 "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
                 "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
             }.get(btn, (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP))
             user32.SetCursorPos(sx, sy)
             time.sleep(0.02)
-            for _ in range(max(1, count)):
-                user32.mouse_event(down, 0, 0, 0, 0)
+            for vk in held_vks:
+                user32.keybd_event(vk, 0, 0, 0)
+            if held_vks:
                 time.sleep(0.015)
-                user32.mouse_event(up, 0, 0, 0, 0)
-                time.sleep(0.04)
+            try:
+                for _ in range(max(1, count)):
+                    user32.mouse_event(down, 0, 0, 0, 0)
+                    time.sleep(0.015)
+                    user32.mouse_event(up, 0, 0, 0, 0)
+                    time.sleep(0.04)
+            finally:
+                for vk in reversed(held_vks):
+                    user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
             return ActionResult(ok=True, route="win32_fallback", effect="confirmed", target_x=sx, target_y=sy)
         if cmd.op == "scroll":
             raw_x, raw_y = cmd.args.get("x"), cmd.args.get("y")

@@ -3,6 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CloudCursor } from "./CloudCursor";
+import { BubbleContent } from "./BubbleContent";
+import { bubbleHoldMs, isRichExplanation } from "../shared/bubbleFormat";
 import { micMeterLevel } from "../shared/micLevel";
 import { transcriptHoldMs } from "../shared/transcript";
 import { createFlight, sampleFlight, type CursorPace, type FlightPath, type Point } from "../shared/motion";
@@ -106,6 +108,8 @@ export const OverlayApp: React.FC = () => {
   const [bubbleTargetText, setBubbleTargetText] = useState("");
   const [bubbleVisibleLen, setBubbleVisibleLen] = useState(0);
   const [bubbleStreaming, setBubbleStreaming] = useState(false);
+  const [bubbleIsGuide, setBubbleIsGuide] = useState(false);
+  const [bubbleSize, setBubbleSize] = useState<{ w: number; h: number }>({ w: 360, h: 110 });
   const [transcriptText, setTranscriptText] = useState("");
 
   // Guide ink, rich Guide demonstrations, & Set-of-Mark numbers
@@ -123,7 +127,10 @@ export const OverlayApp: React.FC = () => {
   const guideRafRef = useRef<number>(0);
   const guideEpochRef = useRef<number>(0);
   const guideClearTimerRef = useRef<number | null>(null);
+  const guideDemoRef = useRef<GuideDemo | null>(null);
+  const bubbleTargetRef = useRef<string>("");
   const cursorStateRef = useRef<CursorState>(cursorState);
+  const bubbleRef = useRef<HTMLDivElement | null>(null);
   const bubbleFadeTimer = useRef<number | null>(null);
   const transcriptFadeTimer = useRef<number | null>(null);
   const offsetRef = useRef<[number, number] | null>(offset);
@@ -133,8 +140,35 @@ export const OverlayApp: React.FC = () => {
   }, [cursorState]);
 
   useEffect(() => {
+    guideDemoRef.current = guideDemo;
+  }, [guideDemo]);
+
+  useEffect(() => {
+    bubbleTargetRef.current = bubbleTargetText;
+  }, [bubbleTargetText]);
+
+  useEffect(() => {
     offsetRef.current = offset;
   }, [offset]);
+
+  const cancelBubbleFade = () => {
+    if (bubbleFadeTimer.current !== null) {
+      window.clearTimeout(bubbleFadeTimer.current);
+      bubbleFadeTimer.current = null;
+    }
+  };
+
+  const extendGuideAutoClear = (afterMs: number) => {
+    if (!guideDemoRef.current) return;
+    const epoch = guideEpochRef.current;
+    if (guideClearTimerRef.current !== null) {
+      window.clearTimeout(guideClearTimerRef.current);
+    }
+    guideClearTimerRef.current = window.setTimeout(() => {
+      if (guideEpochRef.current !== epoch) return;
+      stopGuideDemoLoop(true);
+    }, Math.max(1500, afterMs));
+  };
 
   const stopFlightLoop = () => {
     if (rafIdRef.current) {
@@ -228,7 +262,10 @@ export const OverlayApp: React.FC = () => {
     // Unconditional wall-clock safety auto-clear: even if Linux WebKit2GTK pauses
     // requestAnimationFrame on an unfocused override-redirect window, the Guide demo
     // ALWAYS clears cleanly and never stays stuck on screen!
-    const holdMs = demo.duration_ms || 8500;
+    const activeBubbleHold = bubbleTargetRef.current
+      ? bubbleHoldMs(bubbleTargetRef.current, { guide: true })
+      : 0;
+    const holdMs = Math.max(demo.duration_ms || 14000, activeBubbleHold);
     scheduleAutoClear(holdMs + 3000);
 
     if (demo.shape === "point" && demo.target) {
@@ -593,20 +630,62 @@ export const OverlayApp: React.FC = () => {
     return () => cancelAnimationFrame(frame);
   }, [arrived, offset]);
 
-  // Type-on character reveal for crisp live Montserrat response bubble
+  // Non-thrashing reveal: plain short replies type-on smoothly; rich/math explanations snap
+  // cleanly on completion (avoiding 55 Hz re-parsing and raw `$...` mid-token flickers).
   useEffect(() => {
     if (!bubbleTargetText) {
       setBubbleVisibleLen(0);
       return;
     }
-    if (bubbleVisibleLen >= bubbleTargetText.length) {
+    if (!bubbleStreaming && isRichExplanation(bubbleTargetText)) {
+      setBubbleVisibleLen(bubbleTargetText.length);
       return;
     }
+    const targetLen = bubbleTargetText.length;
+    const step = isRichExplanation(bubbleTargetText) ? 10 : 4;
     const id = window.setInterval(() => {
-      setBubbleVisibleLen((n) => Math.min(bubbleTargetText.length, n + 2));
+      setBubbleVisibleLen((n) => {
+        if (n >= targetLen) {
+          window.clearInterval(id);
+          return targetLen;
+        }
+        return Math.min(targetLen, n + step);
+      });
     }, 18);
     return () => window.clearInterval(id);
-  }, [bubbleTargetText, bubbleVisibleLen]);
+  }, [bubbleTargetText, bubbleStreaming]);
+
+  // Start the reading hold timer ONLY after streaming AND reveal have finished!
+  useEffect(() => {
+    cancelBubbleFade();
+    if (!bubbleTargetText || bubbleStreaming || bubbleVisibleLen < bubbleTargetText.length) {
+      return;
+    }
+    const holdMs = bubbleHoldMs(bubbleTargetText, {
+      guide: bubbleIsGuide || guideDemoRef.current !== null,
+    });
+    if (guideDemoRef.current !== null) {
+      extendGuideAutoClear(holdMs);
+    }
+    bubbleFadeTimer.current = window.setTimeout(() => {
+      bubbleFadeTimer.current = null;
+      setBubbleTargetText("");
+      setBubbleVisibleLen(0);
+      setBubbleIsGuide(false);
+    }, holdMs);
+    return cancelBubbleFade;
+  }, [bubbleTargetText, bubbleStreaming, bubbleVisibleLen, bubbleIsGuide]);
+
+  // Measure real rendered bubble size once on content change (never per cursor frame!)
+  useLayoutEffect(() => {
+    const el = bubbleRef.current;
+    if (!el || !bubbleTargetText) return;
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    if (w > 0 && h > 0) {
+      setBubbleSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    }
+  }, [bubbleTargetText, bubbleVisibleLen, bubbleStreaming]);
 
   // Overlay is ALWAYS 100% click-through (hands-free!) and hidden when idle
   useEffect(() => {
@@ -666,10 +745,16 @@ export const OverlayApp: React.FC = () => {
           if (st === "idle") {
             flightRef.current = null;
             stopFlightLoop();
-            stopGuideDemoLoop(false);
             setArrived(null);
             setAngleDeg(0);
-            setParked(false);
+            // Keep an active Guide demonstration alive even if voice follow-up ends silently;
+            // explicit `guide.clear`, `skyfall://force-idle` (Esc x 2), or its own timer clears it.
+            if (!guideDemoRef.current) {
+              setParked(false);
+              setCursorState("idle");
+              setStatusLabel("");
+            }
+            break;
           }
           setCursorState(st);
           setStatusLabel(String(d.label || ""));
@@ -733,20 +818,16 @@ export const OverlayApp: React.FC = () => {
         case "bubble.stream": {
           const text = String(d.text || "");
           const streaming = Boolean(d.streaming);
+          if (streaming && !text) break;
+          cancelBubbleFade();
+          setBubbleIsGuide(Boolean(d.guide) || guideDemoRef.current !== null);
+          const prev = bubbleTargetRef.current;
+          if (prev && text && !text.startsWith(prev)) {
+            setBubbleVisibleLen(0);
+          }
+          bubbleTargetRef.current = text;
           setBubbleTargetText(text);
           setBubbleStreaming(streaming);
-          if (bubbleFadeTimer.current) {
-            window.clearTimeout(bubbleFadeTimer.current);
-            bubbleFadeTimer.current = null;
-          }
-          if (!streaming && text) {
-            const words = text.split(/\s+/).length;
-            const holdMs = Math.max(4500, Math.min(12000, 3500 + words * 180));
-            bubbleFadeTimer.current = window.setTimeout(() => {
-              setBubbleTargetText("");
-              setBubbleVisibleLen(0);
-            }, holdMs);
-          }
           break;
         }
         case "bubble.transcript": {
@@ -762,8 +843,10 @@ export const OverlayApp: React.FC = () => {
           break;
         }
         case "bubble.clear": {
+          cancelBubbleFade();
           setBubbleTargetText("");
           setBubbleVisibleLen(0);
+          setBubbleIsGuide(false);
           if (d.transcript) {
             cancelTranscriptFade();
             setTranscriptText("");
@@ -788,7 +871,7 @@ export const OverlayApp: React.FC = () => {
           setInks((prev) => [...prev, ink]);
           window.setTimeout(() => {
             setInks((prev) => prev.filter((item) => item.id !== ink.id));
-          }, 6500);
+          }, 14000);
           break;
         }
         case "guide.demo": {
@@ -853,6 +936,7 @@ export const OverlayApp: React.FC = () => {
     // Immediate hard reset on double-Esc or bar hide (clears stuck cursor/demos/bubbles in <16ms!)
     const unlistenForceIdle = listen("skyfall://force-idle", () => {
       cancelTranscriptFade();
+      cancelBubbleFade();
       flightRef.current = null;
       stopFlightLoop();
       stopGuideDemoLoop(false);
@@ -865,6 +949,7 @@ export const OverlayApp: React.FC = () => {
       setVoiceActive(false);
       setBubbleTargetText("");
       setBubbleVisibleLen(0);
+      setBubbleIsGuide(false);
       setTranscriptText("");
       setInks([]);
       setSomPoints([]);
@@ -873,6 +958,7 @@ export const OverlayApp: React.FC = () => {
     return () => {
       disposed = true;
       cancelTranscriptFade();
+      cancelBubbleFade();
       stopFlightLoop();
       stopGuideDemoLoop(false);
       unlistenBrain.then((fn) => fn());
@@ -896,11 +982,22 @@ export const OverlayApp: React.FC = () => {
   const cursorY = localY(pos.y);
   const pillAbove = cursorY > vh - 72;
   const pillLeft = cursorX > vw - 88;
-  const bubbleLeft = Math.max(16, Math.min(vw - 380, cursorX - 160));
-  const bubbleTop = cursorY + 72 > vh - 140 ? Math.max(16, cursorY - 125) : cursorY + 66;
+  const isExplanation = isRichExplanation(bubbleTargetText);
+  const estBubbleW = Math.min(vw - 32, Math.max(bubbleSize.w, isExplanation ? 420 : 320));
+  const estBubbleH = Math.min(vh - 32, Math.max(bubbleSize.h, 64));
+  const bubbleLeft = Math.max(16, Math.min(vw - estBubbleW - 16, cursorX - estBubbleW * 0.42));
+  const belowTop = cursorY + 62;
+  const aboveTop = cursorY - estBubbleH - 22;
+  const bubbleTop =
+    belowTop + estBubbleH <= vh - 16
+      ? belowTop
+      : aboveTop >= 16
+        ? aboveTop
+        : Math.max(16, vh - estBubbleH - 16);
   const transcriptBottom = Math.max(12, Math.min(vh - 150, vh - bubbleTop + 8));
-  const shownBubbleText = bubbleTargetText.slice(0, bubbleVisibleLen);
-  const showDot = bubbleStreaming || bubbleVisibleLen < bubbleTargetText.length;
+  const shownBubbleText =
+    !bubbleStreaming && isExplanation ? bubbleTargetText : bubbleTargetText.slice(0, bubbleVisibleLen);
+  const showDot = bubbleStreaming || shownBubbleText.length < bubbleTargetText.length;
 
   // Smart edge-clamped placement for Guide Mode label chip (never clips off viewport, never covers target!)
   let guideChipPos: { left: number; top: number } | null = null;
@@ -1186,11 +1283,15 @@ export const OverlayApp: React.FC = () => {
         </div>
       )}
 
-      {/* Jet-Black Montserrat Floating Speech Bubble (replies + hands-free voice asks!) */}
+      {/* Jet-Black Montserrat Floating Speech Bubble (replies + formatted explanations + math!) */}
       {bubbleTargetText && (
-        <div className="sf-response-bubble" style={{ left: bubbleLeft, top: bubbleTop }} role="status">
-          <span>{shownBubbleText}</span>
-          {showDot && <span className="sf-stream-dot" aria-hidden="true" />}
+        <div
+          ref={bubbleRef}
+          className={`sf-response-bubble ${isExplanation ? "is-explanation" : ""}`}
+          style={{ left: bubbleLeft, top: bubbleTop }}
+          role="status"
+        >
+          <BubbleContent text={shownBubbleText} streaming={bubbleStreaming} showDot={showDot} />
         </div>
       )}
     </div>
