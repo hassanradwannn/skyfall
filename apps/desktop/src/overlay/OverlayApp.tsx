@@ -131,6 +131,8 @@ export const OverlayApp: React.FC = () => {
   const guideDemoRef = useRef<GuideDemo | null>(null);
   const bubbleTargetRef = useRef<string>("");
   const bubbleDurationRef = useRef<BubbleDuration>("balanced");
+  const suppressUntilRef = useRef<number>(0);
+  const streamStallTimerRef = useRef<number | null>(null);
   const cursorStateRef = useRef<CursorState>(cursorState);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const bubbleFadeTimer = useRef<number | null>(null);
@@ -161,6 +163,13 @@ export const OverlayApp: React.FC = () => {
     if (bubbleFadeTimer.current !== null) {
       window.clearTimeout(bubbleFadeTimer.current);
       bubbleFadeTimer.current = null;
+    }
+  };
+
+  const cancelStreamStallTimer = () => {
+    if (streamStallTimerRef.current !== null) {
+      window.clearTimeout(streamStallTimerRef.current);
+      streamStallTimerRef.current = null;
     }
   };
 
@@ -665,6 +674,18 @@ export const OverlayApp: React.FC = () => {
     return () => window.clearInterval(id);
   }, [bubbleTargetText, bubbleStreaming]);
 
+  // Streaming-stall watchdog: if no new token arrives for 8s while `bubbleStreaming` is true,
+  // auto-finalize so the white streaming dot clears and the normal fade timer dismisses the bubble.
+  useEffect(() => {
+    cancelStreamStallTimer();
+    if (!bubbleStreaming || !bubbleTargetText) return;
+    streamStallTimerRef.current = window.setTimeout(() => {
+      streamStallTimerRef.current = null;
+      setBubbleStreaming(false);
+    }, 8000);
+    return cancelStreamStallTimer;
+  }, [bubbleStreaming, bubbleTargetText]);
+
   // Start the reading hold timer ONLY after streaming AND reveal have finished!
   useEffect(() => {
     cancelBubbleFade();
@@ -747,6 +768,20 @@ export const OverlayApp: React.FC = () => {
       if (disposed) return;
       const msg = event.payload;
       const d = msg.data || {};
+      // Drop stale in-flight WS frames that were queued before Esc x 2 / emergency stop took effect
+      if (performance.now() < suppressUntilRef.current) {
+        if (
+          msg.type === "bubble.stream" ||
+          msg.type === "cursor.move" ||
+          msg.type === "cursor.click_fx" ||
+          msg.type === "guide.draw" ||
+          msg.type === "guide.demo" ||
+          msg.type === "som.numbers" ||
+          (msg.type === "cursor.state" && String(d.state || "idle") !== "idle")
+        ) {
+          return;
+        }
+      }
       switch (msg.type) {
         case "session.created":
           void attachCursor();
@@ -867,8 +902,11 @@ export const OverlayApp: React.FC = () => {
         }
         case "bubble.clear": {
           cancelBubbleFade();
+          cancelStreamStallTimer();
+          bubbleTargetRef.current = "";
           setBubbleTargetText("");
           setBubbleVisibleLen(0);
+          setBubbleStreaming(false);
           setBubbleIsGuide(false);
           if (d.transcript) {
             cancelTranscriptFade();
@@ -942,6 +980,9 @@ export const OverlayApp: React.FC = () => {
 
     const unlistenVoiceIntent = listen<boolean>("skyfall://voice-intent", (ev) => {
       const wantListen = Boolean(ev.payload);
+      if (wantListen) {
+        suppressUntilRef.current = 0;
+      }
       setVoiceActive(wantListen);
       if (wantListen) {
         if (cursorStateRef.current === "idle" || cursorStateRef.current === "done" || cursorStateRef.current === "error") {
@@ -958,8 +999,10 @@ export const OverlayApp: React.FC = () => {
 
     // Immediate hard reset on double-Esc or bar hide (clears stuck cursor/demos/bubbles in <16ms!)
     const unlistenForceIdle = listen("skyfall://force-idle", () => {
+      suppressUntilRef.current = performance.now() + 650;
       cancelTranscriptFade();
       cancelBubbleFade();
+      cancelStreamStallTimer();
       flightRef.current = null;
       stopFlightLoop();
       stopGuideDemoLoop(false);
@@ -970,8 +1013,10 @@ export const OverlayApp: React.FC = () => {
       setStatusLabel("");
       setMicLevel(0);
       setVoiceActive(false);
+      bubbleTargetRef.current = "";
       setBubbleTargetText("");
       setBubbleVisibleLen(0);
+      setBubbleStreaming(false);
       setBubbleIsGuide(false);
       setTranscriptText("");
       setInks([]);
@@ -982,6 +1027,7 @@ export const OverlayApp: React.FC = () => {
       disposed = true;
       cancelTranscriptFade();
       cancelBubbleFade();
+      cancelStreamStallTimer();
       stopFlightLoop();
       stopGuideDemoLoop(false);
       unlistenBrain.then((fn) => fn());

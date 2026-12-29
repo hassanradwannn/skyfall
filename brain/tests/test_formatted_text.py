@@ -139,3 +139,31 @@ def test_bubble_duration_setting_persists_and_validates(tmp_path, monkeypatch):
     assert settings_store.load_ui_settings(cfg)["bubble_duration"] == "brief"
     ignored = settings_store.save_ui_settings({"bubble_duration": "invalid_value"}, cfg)
     assert ignored["bubble_duration"] == "brief"
+
+
+@pytest.mark.asyncio
+async def test_truncated_live_say_stream_is_finalized(monkeypatch):
+    """A live `say` preview that ends without a parsed `say` line must still emit streaming=False."""
+    sky, _driver, provider = setup(monkeypatch, [])
+
+    async def stream(_messages, *, images):
+        yield 'say "The rule for the variance of the weighted mean'
+        # Stream ends mid-line before closing quote or newline, then parser.flush runs
+        # Simulate an unparsed/partial live preview by ending with an unquoted say line that
+        # produces a live preview; verify the final bubble.stream event always sets streaming=False.
+
+    monkeypatch.setattr(provider, "stream", stream)
+    events: list[tuple[str, dict]] = []
+    orig_emit = sky._send_event
+
+    async def record(ev: str, data: dict) -> None:
+        events.append((ev, dict(data)))
+        await orig_emit(ev, data)
+
+    sky._send_event = record
+    await sky.handle_utterance("Explain the variance of the weighted mean")
+
+    bubble_events = [d for ev, d in events if ev == "bubble.stream"]
+    assert bubble_events
+    assert bubble_events[-1]["streaming"] is False
+    assert "variance of the weighted mean" in bubble_events[-1]["text"]

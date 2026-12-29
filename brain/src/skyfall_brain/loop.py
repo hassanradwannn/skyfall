@@ -1496,6 +1496,7 @@ class SkyfallLoop:
                 step_log: list[str] = []
                 step_raw_cmds: list[str] = []
                 step_says: list[str] = []
+                streamed_say_text: str = ""
                 pre_action_thumb: Any = None
                 wait_prefetched_frame: Frame | None = None
                 wait_woke_on_change = False
@@ -1509,7 +1510,7 @@ class SkyfallLoop:
                     nonlocal executed_any_command, acted_in_step, saw_done, user_denied
                     nonlocal first_line_dispatched, last_op, step_had_error, pre_action_thumb
                     nonlocal wait_prefetched_frame, wait_woke_on_change, active_mon
-                    nonlocal origin, focus_changed, formatted_text_inserted
+                    nonlocal origin, focus_changed, formatted_text_inserted, streamed_say_text
                     if not first_line_dispatched:
                         first_line_dispatched = True
                         clock.transport_ms = provider.timing.transport_ms
@@ -1541,6 +1542,7 @@ class SkyfallLoop:
                         if say_txt:
                             all_turn_says.append(say_txt)
                             step_says.append(say_txt)
+                            streamed_say_text = ""
                             combined_say = "\n\n".join(step_says)
                             await self.emit(
                                 "bubble.stream",
@@ -1687,6 +1689,7 @@ class SkyfallLoop:
                             preview_text = (
                                 "\n\n".join([*step_says, live_say]) if step_says else live_say
                             )
+                            streamed_say_text = preview_text
                             await self.emit(
                                 "bubble.stream",
                                 {
@@ -1731,6 +1734,19 @@ class SkyfallLoop:
 
                 if self._cancel_event.is_set():
                     return
+
+                # If a live `say` preview was emitted with streaming=True but never finalized by a
+                # parsed `say` command (e.g. cut off mid-stream or unparsed), finalize it cleanly!
+                if streamed_say_text and not self._step_interrupt.is_set():
+                    await self.emit(
+                        "bubble.stream",
+                        {
+                            "text": streamed_say_text,
+                            "streaming": False,
+                            "guide": self.mode == ExecutionMode.GUIDE,
+                        },
+                    )
+                    streamed_say_text = ""
 
                 if not executed_any_command and raw_accum.strip() and not self._step_interrupt.is_set():
                     clean = raw_accum.strip()

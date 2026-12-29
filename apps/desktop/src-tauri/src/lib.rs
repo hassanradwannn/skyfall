@@ -394,11 +394,7 @@ fn register_shortcuts_from_config(app: &AppHandle, cfg: &ShortcutConfig) -> Shor
     }
 
     if let Err(e) = apply_shortcut(app, &cfg.emergency_stop, |h| {
-        let _ = dispatch_brain_json(
-            h,
-            "input.cancel",
-            json!({ "reason": "global_emergency_stop" }),
-        );
+        trigger_force_idle(h, "global_emergency_stop", false);
     }) {
         errors.insert("emergency_stop".into(), e);
     }
@@ -626,7 +622,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 let _ = dispatch_brain_json(app, "mode.set", json!({ "mode": "guide" }));
             }
             "stop" => {
-                let _ = dispatch_brain_json(app, "input.cancel", json!({ "reason": "tray_stop" }));
+                trigger_force_idle(app, "tray_stop", false);
             }
             "quit" => {
                 if let Ok(mut sidecar) = app.state::<BrainState>()._sidecar.lock() {
@@ -763,53 +759,97 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
     });
 }
 
-#[cfg(target_os = "windows")]
-fn spawn_windows_double_esc_watcher(app: AppHandle) {
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetAsyncKeyState(v_key: i32) -> i16;
+fn trigger_force_idle(app: &AppHandle, reason: &str, hide_bar: bool) {
+    update_work_bar(app, None, Some(false));
+    if let Ok(mut guard) = app.state::<BrainState>().voice_listening.lock() {
+        *guard = false;
     }
-    std::thread::spawn(move || {
-        const VK_ESCAPE: i32 = 0x1B;
-        // Flush any stale historical press bit on startup
-        unsafe {
-            let _ = GetAsyncKeyState(VK_ESCAPE);
+    let _ = app.emit("skyfall://force-idle", ());
+    if hide_bar {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
         }
-        let mut was_down = false;
-        let mut last_press: Option<std::time::Instant> = None;
-        loop {
-            std::thread::sleep(Duration::from_millis(20));
-            let state = unsafe { GetAsyncKeyState(VK_ESCAPE) } as u16;
-            let down = (state & 0x8000) != 0;
-            let tapped_since = (state & 0x0001) != 0;
-            let edge = (down && !was_down) || (!was_down && !down && tapped_since);
-            if edge {
-                let now = std::time::Instant::now();
-                if let Some(prev) = last_press {
-                    if now.duration_since(prev) <= Duration::from_millis(700) {
-                        last_press = None;
-                        if let Ok(mut guard) = app.state::<BrainState>().voice_listening.lock() {
-                            *guard = false;
+    }
+    let _ = dispatch_brain_json(app, "input.cancel", json!({ "reason": reason }));
+}
+
+#[cfg(target_os = "windows")]
+mod win_esc_hook {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::OnceLock;
+    use tokio::sync::mpsc;
+    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetMessageW, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
+        WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+
+    const VK_ESCAPE: u32 = 0x1B;
+    static ESC_TX: OnceLock<mpsc::UnboundedSender<()>> = OnceLock::new();
+    static ESC_DOWN: AtomicBool = AtomicBool::new(false);
+    static LAST_ESC_TIME_MS: AtomicU32 = AtomicU32::new(0);
+    static LAST_KEYDOWN_MS: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && lparam != 0 {
+            let kbd = &*(lparam as *const KBDLLHOOKSTRUCT);
+            if kbd.vkCode == VK_ESCAPE {
+                let msg = wparam as u32;
+                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    let now_ms = kbd.time;
+                    let prev_down_ms = LAST_KEYDOWN_MS.swap(now_ms, Ordering::SeqCst);
+                    // Self-heal if a WM_KEYUP was missed across a UAC/elevated window boundary
+                    let stale_down = prev_down_ms != 0 && now_ms.wrapping_sub(prev_down_ms) > 1500;
+                    let was_down = ESC_DOWN.swap(true, Ordering::SeqCst);
+                    if !was_down || stale_down {
+                        let prev_ms = LAST_ESC_TIME_MS.load(Ordering::SeqCst);
+                        let delta = now_ms.wrapping_sub(prev_ms);
+                        if prev_ms != 0 && delta <= 700 {
+                            LAST_ESC_TIME_MS.store(0, Ordering::SeqCst);
+                            if let Some(tx) = ESC_TX.get() {
+                                let _ = tx.send(());
+                            }
+                        } else {
+                            // Store non-zero timestamp (avoid 0 sentinel)
+                            LAST_ESC_TIME_MS.store(if now_ms == 0 { 1 } else { now_ms }, Ordering::SeqCst);
                         }
-                        let _ = app.emit("skyfall://force-idle", ());
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.hide();
-                        }
-                        let _ = dispatch_brain_json(
-                            &app,
-                            "input.cancel",
-                            json!({ "reason": "rust_double_escape" }),
-                        );
-                    } else {
-                        last_press = Some(now);
                     }
-                } else {
-                    last_press = Some(now);
+                } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                    ESC_DOWN.store(false, Ordering::SeqCst);
                 }
             }
-            was_down = down;
         }
-    });
+        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    }
+
+    pub fn spawn(app: tauri::AppHandle) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+        let _ = ESC_TX.set(tx);
+
+        let app_for_rx = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while rx.recv().await.is_some() {
+                super::trigger_force_idle(&app_for_rx, "rust_double_escape", true);
+            }
+        });
+
+        // Dedicated message-loop thread for the passive WH_KEYBOARD_LL hook.
+        // Never blocks or swallows Escape, and never races with GetAsyncKeyState LSB resets.
+        std::thread::spawn(move || unsafe {
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), std::ptr::null_mut(), 0);
+            if hook.is_null() {
+                return;
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+            let _ = UnhookWindowsHookEx(hook);
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_double_esc_watcher(app: AppHandle) {
+    win_esc_hook::spawn(app);
 }
 
 fn spawn_single_instance_listener(app: AppHandle, listener: TcpListener) {

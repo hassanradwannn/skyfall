@@ -318,7 +318,11 @@ async def handle_session(
         await emit("ui.hide_bar", {"reason": "global_double_escape"})
 
     esc_watcher = DoubleEscapeWatcher(_on_global_double_esc)
-    esc_watcher.start()
+    # On Windows, the Tauri desktop host owns a passive WH_KEYBOARD_LL double-Escape hook.
+    # Avoid running a second GetAsyncKeyState poller in Python when hosted by Tauri so
+    # the two processes never race on Win32's globally-cleared GetAsyncKeyState LSB!
+    if not (sys.platform == "win32" and os.environ.get("SKYFALL_DESKTOP_VERSION")):
+        esc_watcher.start()
 
     async def prewarm_provider(spec: str) -> None:
         try:
