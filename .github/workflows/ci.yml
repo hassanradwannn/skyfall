@@ -41,6 +41,7 @@ jobs:
         working-directory: apps/desktop
         run: |
           npm install
+          npm test
           npm run build
       - name: Check Rust Tauri Host
         working-directory: apps/desktop/src-tauri

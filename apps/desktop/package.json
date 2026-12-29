@@ -1,10 +1,11 @@
 {
   "name": "skyfall-desktop",
-  "version": "0.2.48",
+  "version": "0.2.49",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node scripts/test-bubble-format.mjs",
     "build": "tsc && vite build",
     "tauri": "tauri"
   },

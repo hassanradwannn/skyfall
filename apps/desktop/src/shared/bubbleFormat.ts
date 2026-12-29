@@ -236,65 +236,76 @@ export function parseBubbleBlocks(rawText: string): BubbleBlock[] {
   let idx = 0;
 
   while (idx < rawLines.length) {
+    const loopStart = idx;
     const line = rawLines[idx].trim();
     if (!line) {
       idx += 1;
       continue;
     }
 
-    // Standalone display math block: `$$...$$` or `\[...\]` (single-line or multi-line)
+    // Standalone display math block: `$$...$$` or `\[...\]` (single-line, multi-line, or mid-stream unclosed)
     if (line.startsWith("$$")) {
-      if (line.length > 4 && line.endsWith("$$")) {
-        blocks.push({ kind: "display-math", value: line.slice(2, -2).trim() });
+      const sameLineClose = line.indexOf("$$", 2);
+      if (sameLineClose !== -1) {
+        if (sameLineClose + 2 === line.length) {
+          const val = line.slice(2, -2).trim();
+          if (val) blocks.push({ kind: "display-math", value: val });
+        } else {
+          blocks.push({ kind: "paragraph", lines: [parseInlineTokens(line)] });
+        }
         idx += 1;
         continue;
       }
       const mathLines = [line.slice(2)];
       let j = idx + 1;
-      let closed = false;
       while (j < rawLines.length) {
         const cur = rawLines[j].trim();
         if (cur.endsWith("$$")) {
           mathLines.push(cur.slice(0, -2));
-          closed = true;
           j += 1;
           break;
         }
         mathLines.push(cur);
         j += 1;
       }
-      if (closed) {
-        blocks.push({ kind: "display-math", value: mathLines.join("\n").trim() });
-        idx = j;
-        continue;
+      const val = mathLines.join("\n").trim();
+      if (val) {
+        blocks.push({ kind: "display-math", value: val });
       }
+      idx = j;
+      continue;
     }
 
     if (line.startsWith("\\[")) {
-      if (line.length > 4 && line.endsWith("\\]")) {
-        blocks.push({ kind: "display-math", value: line.slice(2, -2).trim() });
+      const sameLineClose = line.indexOf("\\]", 2);
+      if (sameLineClose !== -1) {
+        if (sameLineClose + 2 === line.length) {
+          const val = line.slice(2, -2).trim();
+          if (val) blocks.push({ kind: "display-math", value: val });
+        } else {
+          blocks.push({ kind: "paragraph", lines: [parseInlineTokens(line)] });
+        }
         idx += 1;
         continue;
       }
       const mathLines = [line.slice(2)];
       let j = idx + 1;
-      let closed = false;
       while (j < rawLines.length) {
         const cur = rawLines[j].trim();
         if (cur.endsWith("\\]")) {
           mathLines.push(cur.slice(0, -2));
-          closed = true;
           j += 1;
           break;
         }
         mathLines.push(cur);
         j += 1;
       }
-      if (closed) {
-        blocks.push({ kind: "display-math", value: mathLines.join("\n").trim() });
-        idx = j;
-        continue;
+      const val = mathLines.join("\n").trim();
+      if (val) {
+        blocks.push({ kind: "display-math", value: val });
       }
+      idx = j;
+      continue;
     }
 
     // Bullet list
@@ -307,8 +318,10 @@ export function parseBubbleBlocks(rawText: string): BubbleBlock[] {
         items.push(parseInlineTokens(m[1]));
         idx += 1;
       }
-      blocks.push({ kind: "bullet-list", items });
-      continue;
+      if (items.length > 0) {
+        blocks.push({ kind: "bullet-list", items });
+        continue;
+      }
     }
 
     // Ordered list
@@ -321,20 +334,23 @@ export function parseBubbleBlocks(rawText: string): BubbleBlock[] {
         items.push({ num: m[1], tokens: parseInlineTokens(m[2]) });
         idx += 1;
       }
-      blocks.push({ kind: "ordered-list", items });
-      continue;
+      if (items.length > 0) {
+        blocks.push({ kind: "ordered-list", items });
+        continue;
+      }
     }
 
-    // Regular paragraph (group consecutive non-empty plain lines)
+    // Regular paragraph (group consecutive non-empty plain lines; always consumes at least 1 line)
     const paraLines: InlineToken[][] = [];
     while (idx < rawLines.length) {
       const cur = rawLines[idx].trim();
       if (!cur) break;
       if (
-        cur.startsWith("$$") ||
-        cur.startsWith("\\[") ||
-        /^(?:[-*•])\s+/.test(cur) ||
-        /^\d+[.)]\s+/.test(cur)
+        paraLines.length > 0 &&
+        (cur.startsWith("$$") ||
+          cur.startsWith("\\[") ||
+          /^(?:[-*•])\s+/.test(cur) ||
+          /^\d+[.)]\s+/.test(cur))
       ) {
         break;
       }
@@ -343,6 +359,9 @@ export function parseBubbleBlocks(rawText: string): BubbleBlock[] {
     }
     if (paraLines.length > 0) {
       blocks.push({ kind: "paragraph", lines: paraLines });
+    }
+    if (idx <= loopStart) {
+      idx = loopStart + 1;
     }
   }
 
@@ -466,7 +485,9 @@ function addCombiningMark(text: string, mark: string): string {
  * Zero-dependency LaTeX -> structured Unicode + sub/sup fallback.
  * Used immediately on frame 1 (zero raw `$V_{X_i}$` flash) while lazy KaTeX loads or streams.
  */
-export function parseMathFallback(src: string): MathFallbackNode[] {
+export function parseMathFallback(src: string, depth = 0): MathFallbackNode[] {
+  if (!src) return [];
+  if (depth > 8) return [{ kind: "text", value: src }];
   const nodes: MathFallbackNode[] = [];
   let textBuf = "";
   const flushText = () => {
@@ -478,6 +499,7 @@ export function parseMathFallback(src: string): MathFallbackNode[] {
 
   let i = 0;
   while (i < src.length) {
+    const startI = i;
     const ch = src[i];
 
     if (ch === "_" || ch === "^") {
@@ -486,10 +508,10 @@ export function parseMathFallback(src: string): MathFallbackNode[] {
         flushText();
         nodes.push({
           kind: ch === "_" ? "sub" : "sup",
-          children: parseMathFallback(content),
+          children: parseMathFallback(content, depth + 1),
         });
       }
-      i = next;
+      i = Math.max(next, startI + 1);
       continue;
     }
 
@@ -506,25 +528,25 @@ export function parseMathFallback(src: string): MathFallbackNode[] {
       if (cmd === "bar" || cmd === "overline") {
         const { content, next } = readBraced(src, j);
         textBuf += addCombiningMark(content, "\u0304");
-        i = next;
+        i = Math.max(next, j);
         continue;
       }
       if (cmd === "hat" || cmd === "widehat") {
         const { content, next } = readBraced(src, j);
         textBuf += addCombiningMark(content, "\u0302");
-        i = next;
+        i = Math.max(next, j);
         continue;
       }
       if (cmd === "tilde" || cmd === "widetilde") {
         const { content, next } = readBraced(src, j);
         textBuf += addCombiningMark(content, "\u0303");
-        i = next;
+        i = Math.max(next, j);
         continue;
       }
       if (cmd === "vec") {
         const { content, next } = readBraced(src, j);
         textBuf += addCombiningMark(content, "\u20d7");
-        i = next;
+        i = Math.max(next, j);
         continue;
       }
       if (cmd === "frac" || cmd === "dfrac" || cmd === "tfrac") {
@@ -534,40 +556,40 @@ export function parseMathFallback(src: string): MathFallbackNode[] {
         const wrapN = num.content.length > 2;
         const wrapD = den.content.length > 2;
         if (wrapN) nodes.push({ kind: "text", value: "(" });
-        nodes.push(...parseMathFallback(num.content));
+        nodes.push(...parseMathFallback(num.content, depth + 1));
         nodes.push({ kind: "text", value: wrapN ? ") / " : " / " });
         if (wrapD) nodes.push({ kind: "text", value: "(" });
-        nodes.push(...parseMathFallback(den.content));
+        nodes.push(...parseMathFallback(den.content, depth + 1));
         if (wrapD) nodes.push({ kind: "text", value: ")" });
-        i = den.next;
+        i = Math.max(den.next, j);
         continue;
       }
       if (cmd === "sqrt") {
         const { content, next } = readBraced(src, j);
         flushText();
         nodes.push({ kind: "text", value: "√(" });
-        nodes.push(...parseMathFallback(content));
+        nodes.push(...parseMathFallback(content, depth + 1));
         nodes.push({ kind: "text", value: ")" });
-        i = next;
+        i = Math.max(next, j);
         continue;
       }
       if (cmd === "text" || cmd === "mathrm" || cmd === "mathbf" || cmd === "mathit" || cmd === "operatorname") {
         const { content, next } = readBraced(src, j);
         textBuf += content;
-        i = next;
+        i = Math.max(next, j);
         continue;
       }
       if (cmd === "left" || cmd === "right") {
-        i = j;
+        i = Math.max(j, startI + 1);
         continue;
       }
       if (cmd in LATEX_SYMBOLS) {
         textBuf += LATEX_SYMBOLS[cmd];
-        i = j;
+        i = Math.max(j, startI + 1);
         continue;
       }
       textBuf += cmd;
-      i = j;
+      i = Math.max(j, startI + 1);
       continue;
     }
 
