@@ -19,6 +19,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub struct BrainSidecar {
     child: Option<Child>,
+    #[cfg(target_os = "windows")]
+    install_dir: Option<PathBuf>,
 }
 
 impl BrainSidecar {
@@ -27,6 +29,11 @@ impl BrainSidecar {
         desktop_version: &str,
         resource_dir: Option<PathBuf>,
     ) -> Self {
+        #[cfg(target_os = "windows")]
+        let install_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+
         // If user already started `skyfall-brain serve`, attach to it directly
         if TcpStream::connect_timeout(
             &format!("127.0.0.1:{}", port).parse().unwrap(),
@@ -34,7 +41,11 @@ impl BrainSidecar {
         )
         .is_ok()
         {
-            return Self { child: None };
+            return Self {
+                child: None,
+                #[cfg(target_os = "windows")]
+                install_dir,
+            };
         }
 
         let res_ref = resource_dir.as_deref();
@@ -45,7 +56,11 @@ impl BrainSidecar {
                     .and_then(|dir| spawn_brain_from_dir(&dir, port, desktop_version, res_ref))
             })
             .or_else(|| spawn_brain_from_path(port, desktop_version, res_ref));
-        Self { child }
+        Self {
+            child,
+            #[cfg(target_os = "windows")]
+            install_dir,
+        }
     }
 }
 
@@ -54,20 +69,197 @@ impl Drop for BrainSidecar {
         if let Some(ref mut c) = self.child {
             #[cfg(target_os = "windows")]
             {
-                // Terminate the entire brain process tree (including warm `agy acp` / `cua-driver mcp`
-                // children) so no orphaned child holds file or directory locks during exit/updates.
-                let pid = c.id().to_string();
-                let mut tk = Command::new("taskkill.exe");
-                tk.args(["/F", "/T", "/PID", &pid])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW);
-                let _ = tk.status();
+                // Terminate ONLY skyfall-brain.exe and its direct Skyfall-owned helper processes
+                // (never `taskkill /T`, which would kill user apps like Brave launched via cua-driver).
+                let helper_pids =
+                    collect_owned_helper_pids_windows(c.id(), self.install_dir.as_deref());
+                for helper_pid in helper_pids {
+                    terminate_pid_windows(helper_pid);
+                }
             }
             if c.kill().is_ok() {
                 let _ = c.wait();
             }
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn path_is_inside_dir(path: &Path, dir: &Path) -> bool {
+    let p_norm = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let d_trimmed = dir
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    if d_trimmed.is_empty() {
+        return false;
+    }
+    let prefix = format!("{}\\", d_trimmed);
+    p_norm.starts_with(&prefix)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_owned_direct_helper(
+    exe_name: &str,
+    exe_path: Option<&Path>,
+    install_dir: Option<&Path>,
+) -> bool {
+    let name = exe_name.trim().to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "cua-driver.exe"
+            | "cua-driver-uia.exe"
+            | "agy.exe"
+            | "codex.exe"
+            | "skyfall-brain.exe"
+    ) {
+        return true;
+    }
+    match (exe_path, install_dir) {
+        (Some(p), Some(dir)) => path_is_inside_dir(p, dir),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_owned_driver_subhelper(
+    exe_name: &str,
+    exe_path: Option<&Path>,
+    install_dir: Option<&Path>,
+) -> bool {
+    if exe_name.trim().eq_ignore_ascii_case("cua-driver-uia.exe") {
+        return true;
+    }
+    match (exe_path, install_dir) {
+        (Some(p), Some(dir)) => path_is_inside_dir(p, dir),
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn select_owned_helper_pids(
+    brain_pid: u32,
+    procs: &[(u32, u32, String, Option<PathBuf>)],
+    install_dir: Option<&Path>,
+) -> Vec<u32> {
+    let mut direct_helpers: Vec<(u32, String)> = Vec::new();
+    let mut out: Vec<u32> = Vec::new();
+
+    for (pid, parent_pid, name, path) in procs {
+        if *pid == brain_pid || *parent_pid != brain_pid {
+            continue;
+        }
+        if is_owned_direct_helper(name, path.as_deref(), install_dir) {
+            direct_helpers.push((*pid, name.clone()));
+            out.push(*pid);
+        }
+    }
+
+    // Only allow Skyfall/cua-driver's own UIA sub-helper (or binaries inside install_dir)
+    // as grandchildren — NEVER user apps like Brave/Chrome/VS Code spawned by cua-driver.
+    for (pid, parent_pid, name, path) in procs {
+        if *pid == brain_pid || out.contains(pid) {
+            continue;
+        }
+        let parent_is_driver = direct_helpers
+            .iter()
+            .any(|(hp, hname)| *hp == *parent_pid && hname.eq_ignore_ascii_case("cua-driver.exe"));
+        if parent_is_driver && is_owned_driver_subhelper(name, path.as_deref(), install_dir) {
+            out.push(*pid);
+        }
+    }
+
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn query_process_image_path_windows(pid: u32) -> Option<PathBuf> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok != 0 && len > 0 {
+            Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn collect_owned_helper_pids_windows(brain_pid: u32, install_dir: Option<&Path>) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return Vec::new();
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut raw_procs: Vec<(u32, u32, String)> = Vec::new();
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                raw_procs.push((entry.th32ProcessID, entry.th32ParentProcessID, exe_name));
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+
+        // Only query full paths for direct children of brain_pid (and children of cua-driver)
+        // so shutdown stays sub-millisecond with zero extra OS handles on unrelated processes.
+        let mut candidate_parents = vec![brain_pid];
+        for (pid, ppid, name) in &raw_procs {
+            if *ppid == brain_pid && name.eq_ignore_ascii_case("cua-driver.exe") {
+                candidate_parents.push(*pid);
+            }
+        }
+        let procs: Vec<(u32, u32, String, Option<PathBuf>)> = raw_procs
+            .into_iter()
+            .filter(|(_, ppid, _)| candidate_parents.contains(ppid))
+            .map(|(pid, ppid, name)| {
+                let path = query_process_image_path_windows(pid);
+                (pid, ppid, name, path)
+            })
+            .collect();
+
+        select_owned_helper_pids(brain_pid, &procs, install_dir)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn terminate_pid_windows(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            let _ = TerminateProcess(handle, 1);
+            CloseHandle(handle);
         }
     }
 }
@@ -400,4 +592,72 @@ fn spawn_brain_from_path(
     ]);
     configure_cmd(&mut cmd, desktop_version, resource_dir);
     cmd.spawn().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_cleanup_preserves_user_apps_launched_by_cua_driver() {
+        let install_dir = PathBuf::from(r"C:\Users\hassa\AppData\Local\Skyfall");
+        let procs = vec![
+            (
+                200,
+                100,
+                "cua-driver.exe".to_string(),
+                Some(PathBuf::from(
+                    r"C:\Users\hassa\AppData\Local\Skyfall\bin\cua-driver.exe",
+                )),
+            ),
+            (
+                201,
+                200,
+                "cua-driver-uia.exe".to_string(),
+                Some(PathBuf::from(
+                    r"C:\Users\hassa\AppData\Local\Skyfall\bin\cua-driver-uia.exe",
+                )),
+            ),
+            (
+                202,
+                100,
+                "agy.exe".to_string(),
+                Some(PathBuf::from(r"C:\Users\hassa\.local\bin\agy.exe")),
+            ),
+            // User apps launched by cua-driver or directly by brain MUST survive!
+            (
+                300,
+                200,
+                "brave.exe".to_string(),
+                Some(PathBuf::from(
+                    r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+                )),
+            ),
+            (
+                301,
+                100,
+                "Code.exe".to_string(),
+                Some(PathBuf::from(
+                    r"C:\Users\hassa\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+                )),
+            ),
+            // Sibling directory sharing prefix must NOT match install_dir!
+            (
+                302,
+                100,
+                "notes.exe".to_string(),
+                Some(PathBuf::from(
+                    r"C:\Users\hassa\AppData\Local\SkyfallNotes\notes.exe",
+                )),
+            ),
+        ];
+
+        let killed = select_owned_helper_pids(100, &procs, Some(&install_dir));
+        assert!(killed.contains(&200), "cua-driver should be stopped");
+        assert!(killed.contains(&201), "cua-driver-uia should be stopped");
+        assert!(killed.contains(&202), "warm agy ACP helper should be stopped");
+        assert!(!killed.contains(&300), "Brave launched by cua-driver must survive");
+        assert!(!killed.contains(&301), "VS Code must survive");
+        assert!(!killed.contains(&302), "Sibling prefix directory must survive");
+    }
 }

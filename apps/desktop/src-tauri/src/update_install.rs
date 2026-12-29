@@ -34,14 +34,17 @@ const WIN_CAPSULE_SCRIPT: &str = r#"param(
 )
     $ErrorActionPreference = "Stop"
     $LogFile = Join-Path $UpdateDir "capsule-apply.log"
+    $InstallPrefix = $InstallDir.TrimEnd('\', '/') + '\'
     function Log($msg) { Add-Content -Path $LogFile -Value ("[" + (Get-Date -Format "HH:mm:ss") + "] " + $msg) }
     function Stop-InstallDirProcesses {
         Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
             try {
-                if ($_.Path -and $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    Log "Stopping process tree PID $($_.Id) ($($_.Path))"
-                    & taskkill.exe /F /T /PID $($_.Id) 2>$null | Out-Null
+                if ($_.Path -and $_.Path.StartsWith($InstallPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    # Never pass /T to taskkill: user apps launched via cua-driver (e.g. browsers)
+                    # can sit under skyfall-brain.exe's process tree and must stay untouched.
+                    Log "Stopping install-dir process PID $($_.Id) ($($_.Path))"
                     Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+                    & taskkill.exe /F /PID $($_.Id) 2>$null | Out-Null
                 }
             } catch {}
         }
@@ -74,7 +77,7 @@ const WIN_CAPSULE_SCRIPT: &str = r#"param(
         $waitDeadline = (Get-Date).AddSeconds(5)
         while ((Get-Date) -lt $waitDeadline) {
             $remaining = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
-                try { $_.Path -and $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
+                try { $_.Path -and $_.Path.StartsWith($InstallPrefix, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
             })
             if ($remaining.Count -eq 0) { break }
             Start-Sleep -Milliseconds 200
@@ -307,5 +310,19 @@ pub fn start() -> Result<bool, String> {
             return Ok(true);
         }
         _ => Err("The staged update has an unknown installer type.".into()),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::WIN_CAPSULE_SCRIPT;
+
+    #[test]
+    fn windows_capsule_script_never_kills_process_trees() {
+        assert!(!WIN_CAPSULE_SCRIPT.contains(" /T "));
+        assert!(!WIN_CAPSULE_SCRIPT.contains(" /T\r"));
+        assert!(!WIN_CAPSULE_SCRIPT.contains(" /T\n"));
+        assert!(WIN_CAPSULE_SCRIPT.contains("taskkill.exe /F /PID"));
+        assert!(WIN_CAPSULE_SCRIPT.contains("InstallPrefix"));
     }
 }
