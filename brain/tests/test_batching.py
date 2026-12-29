@@ -879,10 +879,13 @@ async def test_cua_bridge_forwards_click_modifiers_and_recovers_desktop_not_acti
     assert cmd is not None
     res = await bridge.execute(cmd, delivery_mode="foreground")
     assert res.ok is True
-    # First attempted desktop click with modifier=["shift"], then recovered by bringing window 9001 forward & window-clicking!
-    assert calls[0][0] == "click" and calls[0][1]["modifier"] == ["shift"]
+    # First click attempted desktop click with modifier=["shift"], then recovered by bringing window 9001 forward & window-clicking!
+    click_calls = [a for name, a in calls if name == "click"]
+    assert len(click_calls) >= 2
+    assert click_calls[0]["target"] == {"kind": "desktop", "display_id": "primary"}
+    assert click_calls[0]["modifier"] == ["shift"]
     assert any(name == "bring_to_front" and a.get("window_id") == 9001 for name, a in calls)
-    final_click = [a for name, a in calls if name == "click"][-1]
+    final_click = click_calls[-1]
     assert final_click["target"] == {"kind": "window", "pid": 4242, "window_id": 9001}
     assert final_click["modifier"] == ["shift"]
     assert final_click["x"] == 200 and final_click["y"] == 200
