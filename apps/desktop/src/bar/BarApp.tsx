@@ -35,6 +35,7 @@ const INITIAL_SETTINGS: SkyfallSettings = {
   effort: "low",
   mode: "drive",
   cursor_pace: "balanced",
+  bubble_duration: "balanced",
   speak_replies: false,
   listen_for_steers: false,
   mcp_http_enabled: false,

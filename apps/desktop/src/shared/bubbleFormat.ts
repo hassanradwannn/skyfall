@@ -1,3 +1,5 @@
+import type { BubbleDuration } from "./protocol";
+
 export type MathFallbackNode =
   | { kind: "text"; value: string }
   | { kind: "sub"; children: MathFallbackNode[] }
@@ -53,24 +55,42 @@ export function isRichExplanation(text: string): boolean {
   return hasMathSyntax(text);
 }
 
+function durationMultiplier(duration?: BubbleDuration): number {
+  if (duration === "brief") return 0.62;
+  if (duration === "extended") return 1.6;
+  return 1.0;
+}
+
+export function guideDefaultHoldMs(duration?: BubbleDuration): number {
+  if (duration === "brief") return 5500;
+  if (duration === "extended") return 13000;
+  return 8500;
+}
+
 /**
- * Comfortable reading duration AFTER text finishes appearing.
- * Explanations, formulas, multi-line notes, and Guide Mode replies stay long enough to read
- * without rushing (still dismissed immediately on Esc x 2 or the next command).
+ * Balanced reading duration AFTER text finishes appearing:
+ * - Brief:    ~2.0–4.5s short, ~3.5–9.5s explanations
+ * - Balanced: ~3.2–7.0s short, ~5.5–15.0s explanations (default)
+ * - Extended: ~5.0–11.0s short, ~8.8–24.0s explanations
  */
-export function bubbleHoldMs(text: string, opts?: { guide?: boolean }): number {
+export function bubbleHoldMs(
+  text: string,
+  opts?: { guide?: boolean; duration?: BubbleDuration },
+): number {
   const trimmed = text.trim();
   if (!trimmed) return 0;
   const words = trimmed.split(/\s+/).filter(Boolean).length;
   const lineCount = trimmed.split("\n").length;
   const mathCount = (trimmed.match(/\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?!\s)[^$]+?(?<!\s)\$/g) || []).length;
-  const isExplanation = Boolean(opts?.guide) || words >= 18 || lineCount >= 2 || mathCount > 0;
+  const isExplanation = words >= 15 || lineCount >= 2 || mathCount > 0;
 
-  const base = isExplanation ? 7500 : 4800;
-  const ms = base + words * 310 + mathCount * 1600 + Math.max(0, lineCount - 1) * 900;
-  const floor = isExplanation ? 14000 : 5500;
-  const ceiling = isExplanation ? 32000 : 12000;
-  return Math.max(floor, Math.min(ceiling, ms));
+  const mult = durationMultiplier(opts?.duration);
+  const base = isExplanation ? 3200 : 2400;
+  const guideBonus = opts?.guide ? 1000 : 0;
+  const raw = (base + guideBonus + words * 175 + mathCount * 500 + Math.max(0, lineCount - 1) * 350) * mult;
+  const floor = Math.round((isExplanation ? 5500 : 3200) * mult);
+  const ceiling = Math.round((isExplanation ? 15000 : 7000) * mult);
+  return Math.max(floor, Math.min(ceiling, Math.round(raw)));
 }
 
 export function parseInlineTokens(line: string): InlineToken[] {

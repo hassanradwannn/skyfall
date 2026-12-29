@@ -124,4 +124,18 @@ async def test_guide_explanation_preserves_multiple_says_and_ignores_trailing_cl
     assert "\n" in last_bubble["text"]
     assert not any(ev == "bubble.clear" for ev, _ in events)
     demos = [d for ev, d in events if ev == "guide.demo"]
-    assert demos and demos[-1]["duration_ms"] >= 14000
+    assert demos and demos[-1]["duration_ms"] >= 8500
+
+
+def test_bubble_duration_setting_persists_and_validates(tmp_path, monkeypatch):
+    from skyfall_brain import settings_store
+    from skyfall_brain.config import Config
+
+    monkeypatch.setattr(settings_store, "settings_json_path", lambda: tmp_path / "settings.json")
+    cfg = Config()
+    assert settings_store.load_ui_settings(cfg)["bubble_duration"] == "balanced"
+    saved = settings_store.save_ui_settings({"bubble_duration": "brief"}, cfg)
+    assert saved["bubble_duration"] == "brief"
+    assert settings_store.load_ui_settings(cfg)["bubble_duration"] == "brief"
+    ignored = settings_store.save_ui_settings({"bubble_duration": "invalid_value"}, cfg)
+    assert ignored["bubble_duration"] == "brief"

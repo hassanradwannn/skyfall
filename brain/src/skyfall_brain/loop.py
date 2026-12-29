@@ -2901,7 +2901,7 @@ class SkyfallLoop:
         shape: str,
         payload: dict[str, Any],
         mon: MonitorInfo,
-        duration_ms: int = 14000,
+        duration_ms: int = 8500,
         clear_first: bool = True,
         await_receipt: bool = True,
     ) -> dict[str, Any]:

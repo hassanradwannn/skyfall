@@ -14,6 +14,8 @@ export type CursorState =
 
 export type CursorPace = "deliberate" | "balanced" | "fastest";
 
+export type BubbleDuration = "brief" | "balanced" | "extended";
+
 export interface ShortcutMap {
   toggle_bar: string;
   toggle_listen: string;
@@ -29,6 +31,7 @@ export interface SkyfallSettings {
   effort: EffortLevel;
   mode: ExecutionMode;
   cursor_pace: CursorPace;
+  bubble_duration?: BubbleDuration;
   speak_replies: boolean;
   listen_for_steers?: boolean;
   mcp_http_enabled?: boolean;

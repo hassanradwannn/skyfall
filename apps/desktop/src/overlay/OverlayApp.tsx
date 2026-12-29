@@ -4,11 +4,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CloudCursor } from "./CloudCursor";
 import { BubbleContent } from "./BubbleContent";
-import { bubbleHoldMs, isRichExplanation } from "../shared/bubbleFormat";
+import { bubbleHoldMs, guideDefaultHoldMs, isRichExplanation } from "../shared/bubbleFormat";
 import { micMeterLevel } from "../shared/micLevel";
 import { transcriptHoldMs } from "../shared/transcript";
 import { createFlight, sampleFlight, type CursorPace, type FlightPath, type Point } from "../shared/motion";
-import type { BrainEnvelope, CursorState, GuideDemo, GuideInk, GuideRect, SomPoint } from "../shared/protocol";
+import type { BrainEnvelope, BubbleDuration, CursorState, GuideDemo, GuideInk, GuideRect, SomPoint } from "../shared/protocol";
 
 interface ClickRipple {
   id: number;
@@ -109,6 +109,7 @@ export const OverlayApp: React.FC = () => {
   const [bubbleVisibleLen, setBubbleVisibleLen] = useState(0);
   const [bubbleStreaming, setBubbleStreaming] = useState(false);
   const [bubbleIsGuide, setBubbleIsGuide] = useState(false);
+  const [bubbleDuration, setBubbleDuration] = useState<BubbleDuration>("balanced");
   const [bubbleSize, setBubbleSize] = useState<{ w: number; h: number }>({ w: 360, h: 110 });
   const [transcriptText, setTranscriptText] = useState("");
 
@@ -129,6 +130,7 @@ export const OverlayApp: React.FC = () => {
   const guideClearTimerRef = useRef<number | null>(null);
   const guideDemoRef = useRef<GuideDemo | null>(null);
   const bubbleTargetRef = useRef<string>("");
+  const bubbleDurationRef = useRef<BubbleDuration>("balanced");
   const cursorStateRef = useRef<CursorState>(cursorState);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const bubbleFadeTimer = useRef<number | null>(null);
@@ -146,6 +148,10 @@ export const OverlayApp: React.FC = () => {
   useEffect(() => {
     bubbleTargetRef.current = bubbleTargetText;
   }, [bubbleTargetText]);
+
+  useEffect(() => {
+    bubbleDurationRef.current = bubbleDuration;
+  }, [bubbleDuration]);
 
   useEffect(() => {
     offsetRef.current = offset;
@@ -263,9 +269,13 @@ export const OverlayApp: React.FC = () => {
     // requestAnimationFrame on an unfocused override-redirect window, the Guide demo
     // ALWAYS clears cleanly and never stays stuck on screen!
     const activeBubbleHold = bubbleTargetRef.current
-      ? bubbleHoldMs(bubbleTargetRef.current, { guide: true })
+      ? bubbleHoldMs(bubbleTargetRef.current, { guide: true, duration: bubbleDurationRef.current })
       : 0;
-    const holdMs = Math.max(demo.duration_ms || 14000, activeBubbleHold);
+    const baseDemoHold =
+      demo.duration_ms && demo.duration_ms !== 8500
+        ? demo.duration_ms
+        : guideDefaultHoldMs(bubbleDurationRef.current);
+    const holdMs = Math.max(baseDemoHold, activeBubbleHold);
     scheduleAutoClear(holdMs + 3000);
 
     if (demo.shape === "point" && demo.target) {
@@ -663,6 +673,7 @@ export const OverlayApp: React.FC = () => {
     }
     const holdMs = bubbleHoldMs(bubbleTargetText, {
       guide: bubbleIsGuide || guideDemoRef.current !== null,
+      duration: bubbleDuration,
     });
     if (guideDemoRef.current !== null) {
       extendGuideAutoClear(holdMs);
@@ -674,7 +685,7 @@ export const OverlayApp: React.FC = () => {
       setBubbleIsGuide(false);
     }, holdMs);
     return cancelBubbleFade;
-  }, [bubbleTargetText, bubbleStreaming, bubbleVisibleLen, bubbleIsGuide]);
+  }, [bubbleTargetText, bubbleStreaming, bubbleVisibleLen, bubbleIsGuide, bubbleDuration]);
 
   // Measure real rendered bubble size once on content change (never per cursor frame!)
   useLayoutEffect(() => {
@@ -740,8 +751,20 @@ export const OverlayApp: React.FC = () => {
         case "session.created":
           void attachCursor();
           break;
+        case "settings.state": {
+          const dur = String(d.bubble_duration || "").toLowerCase();
+          if (dur === "brief" || dur === "balanced" || dur === "extended") {
+            bubbleDurationRef.current = dur;
+            setBubbleDuration(dur);
+          }
+          break;
+        }
         case "cursor.state": {
           const st = (d.state as CursorState) || "idle";
+          // Ensure a finished or idle turn can never leave a bubble stuck in `streaming: true` forever
+          if (st === "done" || st === "error" || st === "idle") {
+            setBubbleStreaming(false);
+          }
           if (st === "idle") {
             flightRef.current = null;
             stopFlightLoop();
@@ -871,7 +894,7 @@ export const OverlayApp: React.FC = () => {
           setInks((prev) => [...prev, ink]);
           window.setTimeout(() => {
             setInks((prev) => prev.filter((item) => item.id !== ink.id));
-          }, 14000);
+          }, guideDefaultHoldMs(bubbleDurationRef.current));
           break;
         }
         case "guide.demo": {

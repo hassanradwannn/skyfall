@@ -22,6 +22,7 @@ def load_ui_settings(cfg: Config) -> dict[str, Any]:
         "effort": cfg.effort,
         "mode": cfg.mode.value,
         "cursor_pace": cfg.cursor_pace,
+        "bubble_duration": "balanced",
         "speak_replies": cfg.speak_replies,
         "listen_for_steers": cfg.listen_for_steers,
         "mcp_http_enabled": cfg.mcp_http_enabled,
@@ -97,6 +98,9 @@ def save_ui_settings(patch: dict[str, Any], cfg: Config) -> dict[str, Any]:
         elif k == "regenerate_mcp_token":
             if bool(v):
                 current["mcp_token"] = secrets.token_urlsafe(24)
+        elif k == "bubble_duration":
+            if isinstance(v, str) and v.strip().lower() in ("brief", "balanced", "extended"):
+                current["bubble_duration"] = v.strip().lower()
         elif k == "mcp_http_port":
             try:
                 pnum = int(v)

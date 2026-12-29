@@ -14,6 +14,7 @@ import {
   TTS_OPTIONS,
   sortProvidersByReadiness,
   splitProviderSpec,
+  type BubbleDuration,
   type CursorPace,
   type DiagnosticsState,
   type EffortLevel,
@@ -649,6 +650,34 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                       {p[0].toUpperCase() + p.slice(1)}
                     </button>
                   ))}
+                </div>
+              </div>
+
+              <div className="sf-field">
+                <label>Reply bubble duration</label>
+                <div className="sf-seg">
+                  {(
+                    [
+                      ["brief", "Brief"],
+                      ["balanced", "Balanced"],
+                      ["extended", "Extended"],
+                    ] as [BubbleDuration, string][]
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`sf-seg-item ${(settings.bubble_duration || "balanced") === id ? "active" : ""}`}
+                      onClick={async () => {
+                        await onSavePatch({ bubble_duration: id });
+                        flash(`Bubble duration: ${label}`);
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="sf-hint">
+                  Brief (~2–9 s) · Balanced (~3–15 s) · Extended (~5–24 s). Scales with answer length; press Esc × 2 anytime to dismiss.
                 </div>
               </div>
 
