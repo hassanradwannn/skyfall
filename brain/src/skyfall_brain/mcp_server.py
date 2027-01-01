@@ -156,11 +156,12 @@ TOOLS: list[dict[str, Any]] = [
             "Run an ordered batch of Skyfall DSL actions through the animated cursor. The first failure stops the batch. "
             "Batch consecutive visible targets, binding pixel coordinates to the current observation. "
             "A single click line glides to the target and clicks with the chosen button (and optional modifier keys for Shift-range or Ctrl/Cmd multi-select). Use move for motion on its own. "
+            "If a target window is behind another window or unfocused, activate it first (`open \"App\"` or click once to focus then click the control) so activation does not eat the click. "
             "Prefer direct controls, middle-click/Ctrl-click batches for multiple links, Shift/Ctrl-click multi-select, and keyboard shortcuts over right-click menus or retyping paths. "
             "Supported lines: `click X Y [left|right|middle] [shift|ctrl|alt|cmd]`, `click_label \"exact label\"`, `double X Y`, `move X Y`, `drag X1 Y1 X2 Y2`, "
             "`scroll X Y DX DY`, `zoom in [STEPS] [X Y]`, `zoom out [STEPS] [X Y]`, `zoom reset [X Y]`, "
             "`type \"text\"`, `press KEY[+KEY]`, `press #N`, `type #N \"text\"`, `open \"App or URL\"`, "
-            "`monitor N`, `wait MS`, `wait_change [MS]`. End the batch with wait_change when the next target needs a fresh observation."
+            "`monitor N`, `wait MS`, `wait_change [MS]`. Use wait_change only when genuinely waiting for a slow async/external change; otherwise use observe_after=true."
         ),
         "inputSchema": {
             "type": "object",

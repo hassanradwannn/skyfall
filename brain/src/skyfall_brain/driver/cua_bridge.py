@@ -1240,25 +1240,34 @@ class CuaDriverBridge:
                 if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
                     self.active_pid = int(hit_win["pid"])
                     self.active_window_id = int(hit_win["window_id"])
-                # On macOS foreground/Drive clicks, activate an inactive target app first so
-                # macOS doesn't eat the first click just to focus the window (without disturbing
-                # already-active apps that may have open menus/popovers).
+                # On macOS & Windows foreground/Drive clicks, activate an inactive/background target
+                # window first so click #1 isn't eaten just to raise/focus the window (without
+                # disturbing already-focused windows that may have open menus/popovers).
                 if (
-                    sys.platform == "darwin"
+                    sys.platform in ("darwin", "win32")
                     and delivery_mode == "foreground"
                     and hit_win is not None
                     and hit_win.get("pid")
                     and hit_win.get("window_id")
                 ):
-                    front_pid = await asyncio.to_thread(_macos_frontmost_pid)
                     target_pid = int(hit_win["pid"])
-                    if front_pid is not None and front_pid != target_pid:
+                    target_wid = int(hit_win["window_id"])
+                    if sys.platform == "darwin":
+                        front_pid = await asyncio.to_thread(_macos_frontmost_pid)
+                        need_focus = front_pid is not None and front_pid != target_pid
+                    else:
+                        front_win = await asyncio.to_thread(windows_focus.foreground_window)
+                        need_focus = front_win is not None and (
+                            front_win.pid != target_pid
+                            or (front_win.window_id and front_win.window_id != target_wid)
+                        )
+                    if need_focus:
                         try:
                             await self.call_tool(
                                 "bring_to_front",
                                 {
                                     "pid": target_pid,
-                                    "window_id": int(hit_win["window_id"]),
+                                    "window_id": target_wid,
                                     "session": self.session_label,
                                 },
                                 timeout=3.0,

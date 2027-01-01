@@ -1023,6 +1023,14 @@ export const OverlayApp: React.FC = () => {
       setSomPoints([]);
     });
 
+    const unlistenBounds = listen<[number, number]>("skyfall://overlay-bounds", (ev) => {
+      if (disposed || !Array.isArray(ev.payload) || ev.payload.length < 2) return;
+      const [ox, oy] = ev.payload;
+      if (typeof ox === "number" && typeof oy === "number" && ox > -16000 && oy > -16000) {
+        setOffset([-ox, -oy]);
+      }
+    });
+
     return () => {
       disposed = true;
       cancelTranscriptFade();
@@ -1037,6 +1045,7 @@ export const OverlayApp: React.FC = () => {
       }
       unlistenVoiceIntent.then((fn) => fn());
       unlistenForceIdle.then((fn) => fn());
+      unlistenBounds.then((fn) => fn());
     };
   }, []);
 

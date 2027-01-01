@@ -467,6 +467,8 @@ def wait_for_monitors_change_sync(
         changed_mon_idx: int | None = None
         first_poll = True
         candidates: dict[int, tuple[Image.Image, float]] = {}
+        first_changed_at: dict[int, float] = {}
+        max_settle_s = max(1.0, stable_change_s * 6.0) if stable_change_s > 0 else 0.0
         monitor_order = [active_idx, *(idx for idx in baselines if idx != active_idx)]
 
         while True:
@@ -488,6 +490,7 @@ def wait_for_monitors_change_sync(
                 image, baseline = imgs.get(idx), baselines.get(idx)
                 if image is None or baseline is None or idx in side_ambient:
                     candidates.pop(idx, None)
+                    first_changed_at.pop(idx, None)
                     continue
                 thumb = thumb_for(image, idx)
                 if first_poll and idx in side_mid_changed and changed(side_mid_thumbs[idx], thumb):
@@ -495,10 +498,18 @@ def wait_for_monitors_change_sync(
                     continue
                 if not changed(baseline, thumb):
                     candidates.pop(idx, None)
+                    first_changed_at.pop(idx, None)
                     continue
                 if stable_change_s > 0:
                     now = time.monotonic()
+                    first_ts = first_changed_at.setdefault(idx, now)
                     candidate = candidates.get(idx)
+                    # Cap continuous-animation settling (e.g. live clock, video, playback bar, spinner)
+                    # so `wait_change` never resets forever until the 30s timeout!
+                    if now >= first_ts + max_settle_s:
+                        woke_on_change = True
+                        changed_mon_idx = idx
+                        break
                     if candidate is None or changed(candidate[0], thumb):
                         candidates[idx] = thumb, now
                         continue
@@ -528,8 +539,11 @@ def wait_for_monitors_change_sync(
                 break
             pause = min(poll_s, remaining)
             if candidates:
-                # Confirm at the settling deadline instead of adding another full polling interval.
-                confirm_at = min(since for _, since in candidates.values()) + stable_change_s
+                # Confirm at the settling deadline (or continuous-change cap) instead of adding another poll.
+                confirm_at = min(
+                    min(since + stable_change_s, first_changed_at.get(idx, since) + max_settle_s)
+                    for idx, (_, since) in candidates.items()
+                )
                 pause = min(pause, max(0.0, confirm_at - now))
             if _sleep_interruptible(pause):
                 return None, False, None

@@ -946,3 +946,83 @@ async def test_long_foreground_type_chunks_below_chromium_stall_threshold():
     assert len(sent) >= 3
     assert all(len(chunk) <= 64 for chunk in sent)
     assert "".join(sent) == long_url
+
+
+def test_wait_change_does_not_starve_on_continuous_animation(monkeypatch):
+    """A continuously animating screen (video, playback scrubber, spinner, live clock) must wake
+    once the continuous-change settle cap is reached rather than stalling for the full 30s timeout."""
+    monitor = MonitorInfo(1, 0, 0, 960, 540, True)
+    base = Image.new("RGB", (960, 540), "#202020")
+    current_time = 0.0
+    frame_idx = 0
+
+    def sleep(seconds):
+        nonlocal current_time
+        current_time += seconds
+
+    def grab(_mon):
+        nonlocal frame_idx
+        frame_idx += 1
+        img = base.copy()
+        # Move a bright animated region on every single poll so consecutive frames always differ!
+        x = (frame_idx * 40) % 700
+        ImageDraw.Draw(img).rectangle((x, 200, x + 180, 320), fill="#ffffff")
+        return img
+
+    monkeypatch.setattr(capture, "time", SimpleNamespace(monotonic=lambda: current_time, sleep=sleep))
+    monkeypatch.setattr(capture, "_grab_pil_sync", grab)
+
+    frame, woke, changed_mon = capture.wait_for_monitors_change_sync(
+        monitor,
+        [monitor],
+        observed_thumb=capture.frame_watch_thumb(base),
+        min_wait_s=0.0,
+        max_wait_s=30.0,
+        stable_change_s=0.18,
+    )
+    assert frame is not None and woke is True and changed_mon == 1
+    assert current_time < 3.0
+
+
+@pytest.mark.asyncio
+async def test_windows_primary_click_activates_unfocused_background_window(monkeypatch):
+    """Clicking an unfocused/background window on the Windows primary monitor brings it forward
+    before sending the click so activation does not eat the click."""
+    from skyfall_brain.commands import parse_line
+    from skyfall_brain.driver import cua_bridge as cb_mod
+    from skyfall_brain.driver.cua_bridge import CuaDriverBridge
+    from skyfall_brain.types import WindowIdentity
+
+    monkeypatch.setattr(cb_mod.sys, "platform", "win32")
+    monkeypatch.setattr(
+        cb_mod.windows_focus,
+        "foreground_window",
+        lambda: WindowIdentity(pid=1111, window_id=2222),
+    )
+
+    bridge = CuaDriverBridge(dry_fallback=True)
+    bridge.connected = True
+    bridge._tools = {"click", "bring_to_front"}
+    bridge._tool_props = {
+        "click": {"button", "target", "x", "y", "delivery_mode", "coordinate_space"},
+    }
+    bridge.screen_width = 1920
+    bridge.screen_height = 1080
+    bridge.windows = [
+        {"pid": 5555, "window_id": 6666, "is_on_screen": True, "bounds": {"x": 0, "y": 0, "width": 1920, "height": 1080}},
+    ]
+    bridge._desktop_primed = True
+
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_call_tool(name: str, args: dict, timeout: float = 20.0):
+        calls.append((name, dict(args)))
+        return {"isError": False, "structuredContent": {"route": "foreground", "effect": "confirmed"}}
+
+    bridge.call_tool = fake_call_tool  # type: ignore[method-assign]
+    cmd = parse_line("click 600 950 left")
+    assert cmd is not None
+    res = await bridge.execute(cmd, delivery_mode="foreground")
+    assert res.ok is True
+    assert [name for name, _ in calls] == ["bring_to_front", "click"]
+    assert calls[0][1]["pid"] == 5555 and calls[0][1]["window_id"] == 6666

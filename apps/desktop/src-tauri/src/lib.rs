@@ -136,12 +136,21 @@ fn ensure_overlay_visible_sized(app: &AppHandle, target_pt: Option<(i32, i32)>) 
 
 fn position_overlay(app: &AppHandle, target_pt: Option<(i32, i32)>, show: bool) {
     if let Some(win) = app.get_webview_window("overlay") {
+        #[cfg(not(target_os = "windows"))]
         let app_clone = app.clone();
         let w_main = win.clone();
         let _ = win.run_on_main_thread(move || {
             let already_visible = w_main.is_visible().unwrap_or(false);
+            let is_minimized = w_main.is_minimized().unwrap_or(false);
+            let bad_geom = match (w_main.outer_position(), w_main.outer_size()) {
+                (Ok(pos), Ok(sz)) => {
+                    pos.x <= -16000 || pos.y <= -16000 || sz.width < 200 || sz.height < 200
+                }
+                _ => true,
+            };
             let mon_opt = match target_pt {
                 Some(_) => find_monitor_for_point(&w_main, target_pt),
+                None if is_minimized || bad_geom => find_monitor_for_point(&w_main, None),
                 None => w_main
                     .current_monitor()
                     .ok()
@@ -152,7 +161,7 @@ fn position_overlay(app: &AppHandle, target_pt: Option<(i32, i32)>, show: bool) 
                 if let (Ok(cur_pos), Ok(cur_sz)) = (w_main.outer_position(), w_main.outer_size()) {
                     let mp = mon.position();
                     let ms = mon.size();
-                    // Reposition whenever switching to a different monitor
+                    // Reposition whenever switching to a different monitor or recovering collapsed bounds
                     (cur_pos.x - mp.x).abs() > 40
                         || (cur_pos.y - mp.y).abs() > 80
                         || (cur_sz.width as i32 - ms.width as i32).abs() > 40
@@ -163,31 +172,81 @@ fn position_overlay(app: &AppHandle, target_pt: Option<(i32, i32)>, show: bool) 
             } else {
                 false
             };
-            if !already_visible || (target_pt.is_some() && needs_move) {
-                if let Some(ref mon) = mon_opt {
-                    let _ = w_main.set_position(*mon.position());
-                    let _ = w_main.set_size(*mon.size());
+            if !already_visible || is_minimized || bad_geom || (target_pt.is_some() && needs_move) {
+                #[cfg(target_os = "windows")]
+                {
+                    if let Some(ref mon) = mon_opt {
+                        let mp = mon.position();
+                        let ms = mon.size();
+                        overlay_platform::ensure_windows_overlay_bounds(
+                            &w_main,
+                            mp.x,
+                            mp.y,
+                            ms.width as i32,
+                            ms.height as i32,
+                            show || already_visible,
+                        );
+                        overlay_platform::configure_overlay_window(&w_main);
+                        let _ = w_main.emit("skyfall://overlay-bounds", (mp.x, mp.y));
+                    }
+                    if !already_visible && show {
+                        OVERLAY_GEN.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
-                if !already_visible && show {
-                    let gen = OVERLAY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-                    let _ = w_main.show();
+                #[cfg(not(target_os = "windows"))]
+                {
+                    if is_minimized {
+                        let _ = w_main.unminimize();
+                    }
                     if let Some(ref mon) = mon_opt {
                         let _ = w_main.set_position(*mon.position());
                         let _ = w_main.set_size(*mon.size());
                     }
-                    let _ = w_main.set_always_on_top(true);
-                    // Re-apply click-through on the GTK main thread once mapped; skip if hidden since!
-                    let app_async = app_clone.clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        if OVERLAY_GEN.load(Ordering::SeqCst) != gen {
-                            return;
+                    if !already_visible && show {
+                        let gen = OVERLAY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = w_main.show();
+                        if let Some(ref mon) = mon_opt {
+                            let _ = w_main.set_position(*mon.position());
+                            let _ = w_main.set_size(*mon.size());
                         }
-                        if let Some(w) = app_async.get_webview_window("overlay") {
-                            overlay_platform::configure_overlay_window(&w);
-                        }
-                    });
-                } else if already_visible {
+                        let _ = w_main.set_always_on_top(true);
+                        // Re-apply click-through on the GTK main thread once mapped; skip if hidden since!
+                        let app_async = app_clone.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            if OVERLAY_GEN.load(Ordering::SeqCst) != gen {
+                                return;
+                            }
+                            if let Some(w) = app_async.get_webview_window("overlay") {
+                                overlay_platform::configure_overlay_window(&w);
+                            }
+                        });
+                    } else if already_visible {
+                        let _ = w_main.set_always_on_top(true);
+                    }
+                    if let Some(ref mon) = mon_opt {
+                        let mp = mon.position();
+                        let _ = w_main.emit("skyfall://overlay-bounds", (mp.x, mp.y));
+                    }
+                }
+            } else if already_visible {
+                #[cfg(target_os = "windows")]
+                {
+                    if let Some(ref mon) = mon_opt {
+                        let mp = mon.position();
+                        let ms = mon.size();
+                        overlay_platform::ensure_windows_overlay_bounds(
+                            &w_main,
+                            mp.x,
+                            mp.y,
+                            ms.width as i32,
+                            ms.height as i32,
+                            show,
+                        );
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
                     let _ = w_main.set_always_on_top(true);
                 }
             }
@@ -230,6 +289,14 @@ fn set_autostart(enabled: bool) -> Result<bool, String> {
 fn cursor_overlay_offset(app: AppHandle) -> Result<(i32, i32), String> {
     let win = app.get_webview_window("overlay").ok_or("Overlay is closed")?;
     let origin = win.inner_position().map_err(|e| e.to_string())?;
+    if win.is_minimized().unwrap_or(false) || origin.x <= -16000 || origin.y <= -16000 {
+        position_overlay(&app, None, true);
+        if let Some(mon) = find_monitor_for_point(&win, None) {
+            let mp = mon.position();
+            return Ok((-mp.x, -mp.y));
+        }
+        return Ok((0, 0));
+    }
     // Maps global physical desktop coordinates (including negative-X left monitors and
     // positive-X right monitors) into overlay-window-local physical pixels!
     Ok((-origin.x, -origin.y))
@@ -690,7 +757,10 @@ fn spawn_ws_bridge(app: AppHandle, port: u16) {
                                             ensure_overlay_visible_sized(&app, pt);
                                         }
                                         "cursor.anchor" => position_overlay(&app, pt, false),
-                                        "monitor.active" => update_work_bar(&app, pt, None),
+                                        "monitor.active" => {
+                                            update_work_bar(&app, pt, None);
+                                            position_overlay(&app, pt, false);
+                                        }
                                         "bubble.stream"
                                         | "bubble.transcript"
                                         | "som.numbers" => {
