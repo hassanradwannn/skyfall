@@ -910,6 +910,13 @@ class CuaDriverBridge:
                     timeout=3,
                 )
                 activated = True
+            if not activated and pid is not None:
+                res = await self.call_tool(
+                    "bring_to_front",
+                    {"pid": int(pid), "window_id": int(wid), "session": self.session_label},
+                    timeout=5.0,
+                )
+                activated = not res.get("isError")
             if activated:
                 b = matched.get("bounds") or matched
                 cx = int((b.get("x") or 0) + (b.get("width") or 400) / 2)
@@ -949,6 +956,48 @@ class CuaDriverBridge:
             )
             return ActionResult(ok=True, route="open_activate", effect="confirmed")
         return None
+
+    async def _bring_window_front(self, pid: int, window_id: int, settle_s: float = 0.08) -> bool:
+        """Bring a background/unfocused window forward on Windows, Ubuntu/Linux, or macOS."""
+        activated = False
+        try:
+            res = await self.call_tool(
+                "bring_to_front",
+                {
+                    "pid": pid,
+                    "window_id": window_id,
+                    "session": self.session_label,
+                },
+                timeout=3.0,
+            )
+            activated = not res.get("isError")
+        except Exception:
+            activated = False
+        if not activated and sys.platform.startswith("linux") and window_id > 0:
+            try:
+                if shutil.which("wmctrl"):
+                    r = await asyncio.to_thread(
+                        subprocess.run,
+                        ["wmctrl", "-i", "-a", hex(int(window_id))],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2,
+                    )
+                    activated = r.returncode == 0
+                if not activated and shutil.which("xdotool"):
+                    r = await asyncio.to_thread(
+                        subprocess.run,
+                        ["xdotool", "windowactivate", "--sync", str(int(window_id))],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2,
+                    )
+                    activated = r.returncode == 0
+            except Exception:
+                pass
+        if activated and settle_s > 0:
+            await asyncio.sleep(settle_s)
+        return activated
 
     def invalidate_elements(self) -> None:
         """Clear cached `#N` accessibility elements after an acting step so stale tokens/coords
@@ -1194,23 +1243,29 @@ class CuaDriverBridge:
                 self.active_pid = wpid
                 self.active_window_id = wwid
                 # In foreground/Drive mode, bring the target window forward BEFORE clicking when
-                # another app (e.g. Skyfall's bar or a Monitor 1 app) holds OS focus so cua-driver
-                # never restores focus back to that prior app right after clicking an input!
+                # another app (or another window of the same app on Windows/Ubuntu) holds OS focus
+                # so click #1 isn't eaten and cua-driver never restores focus back to that prior app!
                 if delivery_mode == "foreground":
                     front_pid = await asyncio.to_thread(_os_frontmost_pid)
-                    need_activate = (
-                        (front_pid != wpid) if front_pid is not None else ((wpid, wwid) != prev_active)
-                    )
-                    if need_activate:
-                        try:
-                            await self.call_tool(
-                                "bring_to_front",
-                                {"pid": wpid, "window_id": wwid, "session": self.session_label},
-                                timeout=3.0,
+                    if front_pid is not None:
+                        need_activate = front_pid != wpid
+                        if not need_activate and sys.platform == "win32":
+                            fw = await asyncio.to_thread(windows_focus.foreground_window)
+                            if fw is not None and fw.pid == wpid and fw.window_id and fw.window_id != wwid:
+                                need_activate = True
+                    elif sys.platform.startswith("linux"):
+                        front_focus = await self.focused_window() or desktop_focus.recorded_focus(self.windows)
+                        if front_focus is not None:
+                            need_activate = (
+                                front_focus.identity.pid != wpid
+                                or (bool(front_focus.identity.window_id) and front_focus.identity.window_id != wwid)
                             )
-                            await asyncio.sleep(0.06)
-                        except Exception:
-                            pass
+                        else:
+                            need_activate = (wpid, wwid) != prev_active
+                    else:
+                        need_activate = (wpid, wwid) != prev_active
+                    if need_activate:
+                        await self._bring_window_front(wpid, wwid, settle_s=0.06)
                 args.update({
                     "target": {
                         "kind": "window",
@@ -1240,11 +1295,11 @@ class CuaDriverBridge:
                 if hit_win is not None and hit_win.get("pid") and hit_win.get("window_id"):
                     self.active_pid = int(hit_win["pid"])
                     self.active_window_id = int(hit_win["window_id"])
-                # On macOS & Windows foreground/Drive clicks, activate an inactive/background target
-                # window first so click #1 isn't eaten just to raise/focus the window (without
-                # disturbing already-focused windows that may have open menus/popovers).
+                # On Windows, Ubuntu/Linux, and macOS foreground/Drive clicks, activate an
+                # inactive/background target window first so click #1 isn't eaten just to raise/focus
+                # the window (without disturbing already-focused windows that may have open popups).
                 if (
-                    sys.platform in ("darwin", "win32")
+                    (sys.platform in ("darwin", "win32") or sys.platform.startswith("linux"))
                     and delivery_mode == "foreground"
                     and hit_win is not None
                     and hit_win.get("pid")
@@ -1255,26 +1310,20 @@ class CuaDriverBridge:
                     if sys.platform == "darwin":
                         front_pid = await asyncio.to_thread(_macos_frontmost_pid)
                         need_focus = front_pid is not None and front_pid != target_pid
-                    else:
+                    elif sys.platform == "win32":
                         front_win = await asyncio.to_thread(windows_focus.foreground_window)
                         need_focus = front_win is not None and (
                             front_win.pid != target_pid
-                            or (front_win.window_id and front_win.window_id != target_wid)
+                            or (bool(front_win.window_id) and front_win.window_id != target_wid)
+                        )
+                    else:
+                        front_focus = await self.focused_window() or desktop_focus.recorded_focus(self.windows)
+                        need_focus = front_focus is not None and (
+                            front_focus.identity.pid != target_pid
+                            or (bool(front_focus.identity.window_id) and front_focus.identity.window_id != target_wid)
                         )
                     if need_focus:
-                        try:
-                            await self.call_tool(
-                                "bring_to_front",
-                                {
-                                    "pid": target_pid,
-                                    "window_id": target_wid,
-                                    "session": self.session_label,
-                                },
-                                timeout=3.0,
-                            )
-                            await asyncio.sleep(0.08)
-                        except Exception:
-                            pass
+                        await self._bring_window_front(target_pid, target_wid, settle_s=0.08)
                 args.update({
                     "x": sx,
                     "y": sy,

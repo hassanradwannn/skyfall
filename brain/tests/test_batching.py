@@ -1025,3 +1025,45 @@ async def test_windows_primary_click_activates_unfocused_background_window(monke
     assert res.ok is True
     assert [name for name, _ in calls] == ["bring_to_front", "click"]
     assert calls[0][1]["pid"] == 5555 and calls[0][1]["window_id"] == 6666
+
+
+@pytest.mark.asyncio
+async def test_linux_primary_click_activates_unfocused_background_window(monkeypatch):
+    """Clicking an unfocused/background window on Ubuntu/Linux brings it forward before clicking."""
+    from skyfall_brain.commands import parse_line
+    from skyfall_brain.driver import cua_bridge as cb_mod
+    from skyfall_brain.driver.cua_bridge import CuaDriverBridge
+    from skyfall_brain.types import FocusedWindow, WindowIdentity
+
+    bridge = CuaDriverBridge(binary="cua-driver", dry_fallback=True)
+    monkeypatch.setattr(cb_mod.sys, "platform", "linux")
+
+    async def fake_focused_window(_fresh=None):
+        return FocusedWindow(WindowIdentity(window_id=2222, pid=1111))
+
+    bridge.focused_window = fake_focused_window  # type: ignore[method-assign]
+    bridge.connected = True
+    bridge._tools = {"click", "bring_to_front"}
+    bridge._tool_props = {
+        "click": {"button", "target", "x", "y", "delivery_mode", "coordinate_space"},
+    }
+    bridge.screen_width = 1920
+    bridge.screen_height = 1080
+    bridge.windows = [
+        {"pid": 5555, "window_id": 6666, "is_on_screen": True, "bounds": {"x": 0, "y": 0, "width": 1920, "height": 1080}},
+    ]
+    bridge._desktop_primed = True
+
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_call_tool(name: str, args: dict, timeout: float = 20.0):
+        calls.append((name, dict(args)))
+        return {"isError": False, "structuredContent": {"route": "foreground", "effect": "confirmed"}}
+
+    bridge.call_tool = fake_call_tool  # type: ignore[method-assign]
+    cmd = parse_line("click 600 950 left")
+    assert cmd is not None
+    res = await bridge.execute(cmd, delivery_mode="foreground")
+    assert res.ok is True
+    assert [name for name, _ in calls] == ["bring_to_front", "click"]
+    assert calls[0][1]["pid"] == 5555 and calls[0][1]["window_id"] == 6666
