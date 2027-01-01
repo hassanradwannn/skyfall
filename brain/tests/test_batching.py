@@ -993,14 +993,13 @@ async def test_windows_primary_click_activates_unfocused_background_window(monke
     from skyfall_brain.driver.cua_bridge import CuaDriverBridge
     from skyfall_brain.types import WindowIdentity
 
+    bridge = CuaDriverBridge(binary="cua-driver", dry_fallback=True)
     monkeypatch.setattr(cb_mod.sys, "platform", "win32")
     monkeypatch.setattr(
         cb_mod.windows_focus,
         "foreground_window",
         lambda: WindowIdentity(pid=1111, window_id=2222),
     )
-
-    bridge = CuaDriverBridge(dry_fallback=True)
     bridge.connected = True
     bridge._tools = {"click", "bring_to_front"}
     bridge._tool_props = {
