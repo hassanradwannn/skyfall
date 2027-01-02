@@ -258,6 +258,7 @@ async def handle_session(
     steer_capture: asyncio.Future[None] | None = None
     steer_wake_event = asyncio.Event()
     installing_vendors: set[str] = set()
+    login_watch_task: asyncio.Task[None] | None = None
     pcm_buffer = bytearray()
 
     async def emit(event_type: str, data: dict[str, Any]) -> None:
@@ -933,6 +934,35 @@ async def handle_session(
                         "provider.cli.progress",
                         {"vendor": v, "active": False, "stage": "login" if ok else "error", "message": msg_txt},
                     )
+                    if ok and v == "antigravity":
+                        if login_watch_task and not login_watch_task.done():
+                            login_watch_task.cancel()
+
+                        async def _watch_agy_signin() -> None:
+                            try:
+                                for _ in range(72):
+                                    await asyncio.sleep(2.5)
+                                    res = await list_models_for_vendor("antigravity", config)
+                                    if res.source == "live" and res.models:
+                                        await emit("models.state", res.to_dict())
+                                        await emit(
+                                            "provider.cli.progress",
+                                            {
+                                                "vendor": "antigravity",
+                                                "active": False,
+                                                "stage": "signed_in",
+                                                "message": f"Signed in to Google Antigravity ({res.note}).",
+                                            },
+                                        )
+                                        schedule_diagnostics(force=True)
+                                        asyncio.create_task(prewarm_provider(loop.provider_spec))
+                                        return
+                            except asyncio.CancelledError:
+                                return
+                            except Exception:
+                                return
+
+                        login_watch_task = asyncio.create_task(_watch_agy_signin())
             elif mtype == "voice.models.install":
                 async def _install_voice_models() -> None:
                     ev_loop = asyncio.get_running_loop()
@@ -958,6 +988,8 @@ async def handle_session(
             elif mtype == "foreground.reply":
                 loop.resolve_foreground(str(data.get("id") or ""), str(data.get("scope") or "deny"))
     finally:
+        if login_watch_task and not login_watch_task.done():
+            login_watch_task.cancel()
         if hub is not None:
             hub.unregister_loop(loop)
         loop.workflows.cancel_lesson()

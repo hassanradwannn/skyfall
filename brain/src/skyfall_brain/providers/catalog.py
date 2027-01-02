@@ -225,7 +225,7 @@ async def _list_models_raw(vendor: str, config: Config) -> ModelListResult:
             parsed = collapse_effort_variants(parse_agy_models_output(out))
             if parsed:
                 return ModelListResult(v, parsed, "live", f"{len(parsed)} live models from Antigravity")
-        return _fallback(v, "Sign in with `agy login` to query live Antigravity models.")
+        return _fallback(v, "Sign in with `agy` to query live Antigravity models.")
 
     # 2. Ollama (local HTTP `/api/tags`)
     if v == "ollama":

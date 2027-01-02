@@ -213,6 +213,19 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   const activeNeedsCli =
     AUTO_INSTALL_VENDORS.has(activeFamily.vendor) && diagnostics !== null && !activeStatus?.ready;
   const activeCliProg = cliProgress && cliProgress.vendor === activeFamily.vendor ? cliProgress : null;
+  const activeAgySignedIn =
+    activeFamily.vendor === "antigravity" &&
+    Boolean(activeStatus?.ready) &&
+    liveCatalog?.source === "live";
+  const activeAgyNeedsSignIn =
+    activeFamily.vendor === "antigravity" &&
+    Boolean(activeStatus?.ready) &&
+    liveCatalog !== undefined &&
+    liveCatalog.source !== "live";
+  const showActiveCliCallout =
+    activeNeedsCli ||
+    activeAgyNeedsSignIn ||
+    Boolean(activeCliProg && (activeCliProg.active || !activeAgySignedIn));
 
   const selectVendor = async (vendor: string) => {
     const fam = PROVIDER_FAMILIES.find((f) => f.vendor === vendor);
@@ -371,13 +384,26 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                   searchPlaceholder="Filter providers…"
                   options={sortedFamilies.map((fam) => {
                     const status = diagnostics?.providers?.[fam.vendor];
-                    const isRec = Boolean(status?.ready) && fam.vendor !== "fake";
+                    const fCat = modelCatalogs[fam.vendor];
+                    const agyKnownLive = fam.vendor === "antigravity" && fCat?.source === "live";
+                    const agyKnownSignedOut =
+                      fam.vendor === "antigravity" &&
+                      Boolean(status?.ready) &&
+                      fCat !== undefined &&
+                      fCat.source !== "live";
+                    const badgeReady = agyKnownSignedOut ? false : status?.ready;
+                    const detail = agyKnownLive
+                      ? "Signed in (agy CLI)"
+                      : agyKnownSignedOut
+                        ? "Sign in required (agy CLI)"
+                        : status?.detail;
+                    const isRec = Boolean(badgeReady) && fam.vendor !== "fake";
                     return {
                       id: fam.vendor,
                       label: fam.name,
                       subtitle: fam.subtitle,
-                      badge: status ? (isRec ? `Recommended · ${status.detail}` : status.detail) : undefined,
-                      badgeReady: status?.ready,
+                      badge: status && detail ? (isRec ? `Recommended · ${detail}` : detail) : undefined,
+                      badgeReady,
                     };
                   })}
                   onChange={selectVendor}
@@ -439,18 +465,22 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                   onChange={selectModel}
                 />
                 {liveCatalog?.note && <div className="sf-hint">{liveCatalog.note}</div>}
-                {(activeNeedsCli || activeCliProg) && (
+                {showActiveCliCallout && (
                   <div className="sf-install-callout">
                     <strong>
                       {activeCliProg?.active
                         ? `Installing ${activeFamily.name} CLI…`
-                        : activeStatus?.ready
-                          ? `${activeFamily.name} CLI ready`
-                          : `${activeFamily.name} CLI not found on this machine.`}
+                        : activeAgyNeedsSignIn
+                          ? `Sign in to ${activeFamily.name}`
+                          : activeStatus?.ready
+                            ? `${activeFamily.name} CLI ready`
+                            : `${activeFamily.name} CLI not found on this machine.`}
                     </strong>
                     <span>
                       {activeCliProg?.message ||
-                        `Skyfall can automatically install ${activeFamily.name} and add it to PATH.`}
+                        (activeAgyNeedsSignIn
+                          ? "Click Sign in to run `agy` in a terminal and connect your account."
+                          : `Skyfall can automatically install ${activeFamily.name} and add it to PATH.`)}
                     </span>
                     <div className="sf-inline-row" style={{ marginTop: 8 }}>
                       {!activeStatus?.ready && (
@@ -464,14 +494,26 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
                         </button>
                       )}
                       {(activeFamily.vendor === "antigravity" || activeFamily.vendor === "chatgpt") &&
-                        activeStatus?.ready && (
-                          <button
-                            type="button"
-                            className="sf-btn-secondary"
-                            onClick={() => onLoginCli(activeFamily.vendor)}
-                          >
-                            Sign in
-                          </button>
+                        activeStatus?.ready &&
+                        !activeAgySignedIn && (
+                          <>
+                            <button
+                              type="button"
+                              className="sf-btn-secondary"
+                              onClick={() => onLoginCli(activeFamily.vendor)}
+                            >
+                              Sign in
+                            </button>
+                            {activeFamily.vendor === "antigravity" && (
+                              <button
+                                type="button"
+                                className="sf-btn-secondary"
+                                onClick={() => onFetchModels(activeFamily.vendor)}
+                              >
+                                Refresh
+                              </button>
+                            )}
+                          </>
                         )}
                     </div>
                   </div>

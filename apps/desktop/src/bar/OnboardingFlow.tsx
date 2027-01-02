@@ -95,6 +95,17 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
   const vendorNeedsCliInstall =
     AUTO_INSTALL_VENDORS.has(vendor) && diagnostics !== null && !vendorStatus?.ready;
   const activeCliProg = cliProgress && cliProgress.vendor === vendor ? cliProgress : null;
+  const agySignedIn =
+    vendor === "antigravity" && Boolean(vendorStatus?.ready) && liveCatalog?.source === "live";
+  const agyNeedsSignIn =
+    vendor === "antigravity" &&
+    Boolean(vendorStatus?.ready) &&
+    liveCatalog !== undefined &&
+    liveCatalog.source !== "live";
+  const showCliCallout =
+    vendorNeedsCliInstall ||
+    agyNeedsSignIn ||
+    Boolean(activeCliProg && (activeCliProg.active || !agySignedIn));
 
   const selectVendor = (v: string) => {
     setUserPickedVendor(true);
@@ -194,13 +205,26 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                 searchPlaceholder="Filter providers…"
                 options={sortedFamilies.map((f) => {
                   const status = diagnostics?.providers?.[f.vendor];
-                  const isRec = Boolean(status?.ready) && f.vendor !== "fake";
+                  const fCat = modelCatalogs[f.vendor];
+                  const agyKnownLive = f.vendor === "antigravity" && fCat?.source === "live";
+                  const agyKnownSignedOut =
+                    f.vendor === "antigravity" &&
+                    Boolean(status?.ready) &&
+                    fCat !== undefined &&
+                    fCat.source !== "live";
+                  const badgeReady = agyKnownSignedOut ? false : status?.ready;
+                  const detail = agyKnownLive
+                    ? "Signed in (agy CLI)"
+                    : agyKnownSignedOut
+                      ? "Sign in required (agy CLI)"
+                      : status?.detail;
+                  const isRec = Boolean(badgeReady) && f.vendor !== "fake";
                   return {
                     id: f.vendor,
                     label: f.name,
                     subtitle: f.subtitle,
-                    badge: status ? (isRec ? `Recommended · ${status.detail}` : status.detail) : undefined,
-                    badgeReady: status?.ready,
+                    badge: status && detail ? (isRec ? `Recommended · ${detail}` : detail) : undefined,
+                    badgeReady,
                   };
                 })}
                 onChange={selectVendor}
@@ -252,18 +276,22 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
               )}
             </div>
 
-            {(vendorNeedsCliInstall || activeCliProg) && (
+            {showCliCallout && (
               <div className="sf-install-callout" style={{ marginTop: 10 }}>
                 <strong>
                   {activeCliProg?.active
                     ? `Installing ${family.name} CLI…`
-                    : vendorStatus?.ready
-                      ? `${family.name} CLI ready`
-                      : `${family.name} CLI not installed yet`}
+                    : agyNeedsSignIn
+                      ? `Sign in to ${family.name}`
+                      : vendorStatus?.ready
+                        ? `${family.name} CLI ready`
+                        : `${family.name} CLI not installed yet`}
                 </strong>
                 <span>
                   {activeCliProg?.message ||
-                    `Skyfall can automatically install the ${family.name} CLI and add it to PATH.`}
+                    (agyNeedsSignIn
+                      ? "Click Sign in to run `agy` in a terminal and connect your account."
+                      : `Skyfall can automatically install the ${family.name} CLI and add it to PATH.`)}
                 </span>
                 <div className="sf-inline-row" style={{ marginTop: 8 }}>
                   {!vendorStatus?.ready && (
@@ -276,15 +304,28 @@ export const OnboardingFlow: React.FC<OnboardingFlowProps> = ({
                       {activeCliProg?.active ? "Installing…" : "Install CLI & add to PATH"}
                     </button>
                   )}
-                  {(vendor === "antigravity" || vendor === "chatgpt") && vendorStatus?.ready && (
-                    <button
-                      type="button"
-                      className="sf-btn-secondary"
-                      onClick={() => onLoginCli(vendor)}
-                    >
-                      Sign in
-                    </button>
-                  )}
+                  {(vendor === "antigravity" || vendor === "chatgpt") &&
+                    vendorStatus?.ready &&
+                    !agySignedIn && (
+                      <>
+                        <button
+                          type="button"
+                          className="sf-btn-secondary"
+                          onClick={() => onLoginCli(vendor)}
+                        >
+                          Sign in
+                        </button>
+                        {vendor === "antigravity" && (
+                          <button
+                            type="button"
+                            className="sf-btn-secondary"
+                            onClick={() => onFetchModels(vendor)}
+                          >
+                            Refresh
+                          </button>
+                        )}
+                      </>
+                    )}
                 </div>
               </div>
             )}

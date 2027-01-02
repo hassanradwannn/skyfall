@@ -3206,3 +3206,48 @@ def test_v0235_all_monitor_wait_open_autofollow_preroute_ttft_and_debounce(monke
         agy_mod.reset_warm_sessions()
 
     asyncio.run(_run_ttft_watchdog())
+
+
+def test_launch_provider_login_runs_plain_agy_across_platforms(monkeypatch, tmp_path):
+    from skyfall_brain.providers import installer as inst
+
+    cfg = Config()
+    launched: list[tuple[list[str], dict[str, Any]]] = []
+    bin_dir = tmp_path / "agy-bin"
+    bin_dir.mkdir()
+    fake_agy = bin_dir / ("agy.exe" if inst.os.name == "nt" else "agy")
+    fake_agy.write_text("", encoding="utf-8")
+
+    def fake_popen(argv, **kwargs):
+        launched.append((list(argv), dict(kwargs)))
+        return object()
+
+    monkeypatch.setattr(inst, "add_dir_to_user_path", lambda _p: True)
+    monkeypatch.setattr(inst, "find_agy", lambda _b="": str(fake_agy))
+    monkeypatch.setattr(inst.subprocess, "Popen", fake_popen)
+
+    # 1. Windows: opens a fresh console running plain `agy` (no quoted exe path or `login` arg!)
+    monkeypatch.setattr(inst.sys, "platform", "win32")
+    ok, msg = inst.launch_provider_login("antigravity", cfg)
+    assert ok is True
+    assert "`agy`" in msg
+    assert launched[-1][0] == ["cmd.exe", "/k", "agy"]
+    assert str(bin_dir) in launched[-1][1]["env"]["PATH"]
+
+    # 2. macOS: Terminal.app runs plain `agy`
+    launched.clear()
+    monkeypatch.setattr(inst.sys, "platform", "darwin")
+    ok_mac, _ = inst.launch_provider_login("antigravity", cfg)
+    assert ok_mac is True
+    assert launched[-1][0][0] == "osascript"
+    assert any('do script "agy"' in arg for arg in launched[-1][0])
+
+    # 3. Linux: terminal emulator runs plain `agy` with its bin dir on PATH
+    launched.clear()
+    monkeypatch.setattr(inst.sys, "platform", "linux")
+    monkeypatch.setattr(inst.shutil, "which", lambda name: "/usr/bin/gnome-terminal" if name == "gnome-terminal" else None)
+    ok_lin, _ = inst.launch_provider_login("antigravity", cfg)
+    assert ok_lin is True
+    assert launched[-1][0][0] == "gnome-terminal"
+    assert any(arg.startswith("agy;") for arg in launched[-1][0])
+    assert str(bin_dir) in launched[-1][1]["env"]["PATH"]

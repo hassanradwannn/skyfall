@@ -40,7 +40,7 @@ INSTALL_HINT = (
     "You can also switch to Gemini API, OpenRouter, Ollama, or Offline Demo in Settings."
 )
 
-SIGN_IN_HINT = "Run `agy login` in your terminal to sign in with your Google Antigravity account."
+SIGN_IN_HINT = "Run `agy` in your terminal to sign in with your Google Antigravity account."
 
 MODEL_ALIASES: dict[str, str] = {
     "": "hydrogen",

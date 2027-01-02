@@ -185,6 +185,9 @@ export const BarApp: React.FC = () => {
         const cat = d as unknown as LiveModelCatalog;
         if (cat.vendor) {
           setModelCatalogs((prev) => ({ ...prev, [cat.vendor]: cat }));
+          if (cat.source === "live") {
+            setCliProgress((prev) => (prev && prev.vendor === cat.vendor && !prev.active ? null : prev));
+          }
         }
       } else if (msg.type === "task.status") {
         if (d.activity && typeof d.activity === "object") {
@@ -237,7 +240,12 @@ export const BarApp: React.FC = () => {
           message: String(d.message || ""),
         });
       } else if (msg.type === "provider.cli.progress") {
-        setCliProgress(d as unknown as ProviderCliProgress);
+        const prog = d as unknown as ProviderCliProgress;
+        if (prog.stage === "signed_in") {
+          setCliProgress(null);
+        } else {
+          setCliProgress(prog);
+        }
       }
     });
 

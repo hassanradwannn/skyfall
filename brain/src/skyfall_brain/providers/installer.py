@@ -187,7 +187,7 @@ async def install_provider_cli(
                 "done",
                 "Antigravity CLI (agy) installed & added to PATH. Click Sign in to connect your account.",
                 path=found,
-                login_command="agy login",
+                login_command="agy",
             )
         tail = " | ".join(out.splitlines()[-2:]) if out else f"exit code {rc}"
         return await report(False, "error", f"Could not auto-install Antigravity CLI: {tail[:260]}")
@@ -292,38 +292,59 @@ def launch_provider_login(vendor: str, config: Config) -> tuple[bool, str]:
         exe = find_agy(config.agy_bin)
         if not exe:
             return False, "Antigravity CLI is not installed yet."
-        cmd_str = f'"{exe}" login'
+        cmd_args = ["agy"]
+        cmd_display = "agy"
     elif v == "chatgpt":
         exe = find_codex(config.codex_bin)
         if not exe:
             return False, "Codex CLI is not installed yet."
-        cmd_str = f'"{exe}" login'
+        cmd_args = ["codex", "login"]
+        cmd_display = "codex login"
     else:
         return False, f"{v} does not use CLI login."
 
+    bin_dir = Path(exe).parent
+    add_dir_to_user_path(bin_dir)
+    env = os.environ.copy()
+    is_win = sys.platform == "win32"
+    cur_path = env.get("PATH", "")
+    bin_dir_str = str(bin_dir)
+    existing_dirs = [p.strip().lower() if is_win else p.strip() for p in cur_path.split(os.pathsep) if p.strip()]
+    needle = bin_dir_str.lower() if is_win else bin_dir_str
+    if needle not in existing_dirs:
+        env["PATH"] = f"{bin_dir_str}{os.pathsep}{cur_path}" if cur_path else bin_dir_str
+
     try:
-        if os.name == "nt":
+        if is_win:
             subprocess.Popen(
-                ["cmd.exe", "/c", "start", "Skyfall Sign In", "cmd.exe", "/k", cmd_str],
+                ["cmd.exe", "/k", *cmd_args],
+                env=env,
+                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
                 close_fds=True,
             )
-            return True, f"Opened terminal for {cmd_str}"
+            return True, f"Opened terminal for `{cmd_display}`. Complete sign-in there — Skyfall will detect it automatically."
         if sys.platform == "darwin":
-            escaped = cmd_str.replace('"', '\\"')
             subprocess.Popen(
-                ["osascript", "-e", f'tell application "Terminal" to do script "{escaped}"', "-e", 'tell application "Terminal" to activate'],
+                [
+                    "osascript",
+                    "-e",
+                    f'tell application "Terminal" to do script "{cmd_display}"',
+                    "-e",
+                    'tell application "Terminal" to activate',
+                ],
                 close_fds=True,
             )
-            return True, f"Opened Terminal for {cmd_str}"
+            return True, f"Opened Terminal for `{cmd_display}`. Complete sign-in there — Skyfall will detect it automatically."
+        shell_cmd = f"{cmd_display}; echo ''; read -p 'Press Enter to close...'"
         for term, args in (
-            ("x-terminal-emulator", ["-e", "bash", "-lc", f"{cmd_str}; echo ''; read -p 'Press Enter to close...'"]),
-            ("gnome-terminal", ["--", "bash", "-lc", f"{cmd_str}; echo ''; read -p 'Press Enter to close...'"]),
-            ("konsole", ["-e", "bash", "-lc", f"{cmd_str}; echo ''; read -p 'Press Enter to close...'"]),
-            ("xterm", ["-e", "bash", "-lc", f"{cmd_str}; echo ''; read -p 'Press Enter to close...'"]),
+            ("x-terminal-emulator", ["-e", "bash", "-lc", shell_cmd]),
+            ("gnome-terminal", ["--", "bash", "-lc", shell_cmd]),
+            ("konsole", ["-e", "bash", "-lc", shell_cmd]),
+            ("xterm", ["-e", "bash", "-lc", shell_cmd]),
         ):
             if shutil.which(term):
-                subprocess.Popen([term, *args], close_fds=True, start_new_session=True)
-                return True, f"Opened terminal for {cmd_str}"
-        return False, f"Run `{cmd_str}` in your terminal to sign in."
+                subprocess.Popen([term, *args], env=env, close_fds=True, start_new_session=True)
+                return True, f"Opened terminal for `{cmd_display}`. Complete sign-in there — Skyfall will detect it automatically."
+        return False, f"Run `{cmd_display}` in your terminal to sign in."
     except Exception as exc:
         return False, str(exc)
